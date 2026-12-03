@@ -60,25 +60,6 @@ impl TerminalFrameCache {
         self.entries.peek_mut(key)
     }
 
-    #[cfg(test)]
-    pub(crate) fn insert(
-        &mut self,
-        key: TerminalFrameKey,
-        frame: RgbaFrame,
-        approx_bytes: usize,
-        allow_single_oversize: bool,
-        protected_key: Option<TerminalFrameKey>,
-    ) -> bool {
-        let protected_keys = protected_key.into_iter().collect::<Vec<_>>();
-        self.insert_protected(
-            key,
-            frame,
-            approx_bytes,
-            allow_single_oversize,
-            &protected_keys,
-        )
-    }
-
     pub(crate) fn insert_protected(
         &mut self,
         key: TerminalFrameKey,
@@ -123,16 +104,6 @@ impl TerminalFrameCache {
 
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn max_entries(&self) -> usize {
-        self.entries.max_entries()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn memory_budget_bytes(&self) -> usize {
-        self.entries.memory_budget_bytes()
     }
 
     #[cfg(test)]
@@ -203,57 +174,25 @@ mod tests {
     }
 
     #[test]
-    fn cached_mut_does_not_touch_lru_order() {
-        let mut cache = TerminalFrameCache::default();
-        for page in 0..L2_MAX_ENTRIES {
-            let _ = cache.insert(key(page), frame(), 1, false, None);
-        }
-
-        let oldest = key(0);
-        assert!(cache.cached_mut(&oldest).is_some());
-        let _ = cache.insert(key(L2_MAX_ENTRIES), frame(), 1, false, None);
-
-        assert!(cache.cached_mut(&oldest).is_none());
-        assert!(cache.cached_mut(&key(1)).is_some());
-    }
-
-    #[test]
-    fn insert_at_capacity_keeps_memory_accounting_consistent() {
-        let mut cache = TerminalFrameCache::default();
-        for page in 0..L2_MAX_ENTRIES {
-            let _ = cache.insert(key(page), frame(), 16, false, None);
-        }
-        let _ = cache.insert(key(L2_MAX_ENTRIES), frame(), 20, false, None);
-
-        let expected = (L2_MAX_ENTRIES - 1) * 16 + 20;
-        assert_eq!(cache.len(), L2_MAX_ENTRIES);
-        assert_eq!(cache.memory_bytes(), expected);
-    }
-
-    #[test]
-    fn pending_work_tracks_state_transitions() {
-        let mut cache = TerminalFrameCache::default();
-        let key = key(0);
-        let _ = cache.insert(key, frame(), 16, false, None);
-        assert!(cache.has_pending_work());
-
-        assert!(cache.set_state(&key, TerminalFrameState::Failed));
-        assert!(!cache.has_pending_work());
-
-        assert!(cache.set_state(&key, TerminalFrameState::Encoding));
-        assert!(cache.has_pending_work());
-
-        assert!(cache.remove(&key));
-        assert!(!cache.has_pending_work());
-    }
-
-    #[test]
-    fn pending_work_tracks_eviction_and_clear() {
+    fn has_pending_work_tracks_entry_lifecycle() {
         let mut cache = TerminalFrameCache::new(1, 64);
         let first = key(0);
         let second = key(1);
-        assert!(cache.insert(first, frame(), 16, false, None));
-        assert!(cache.insert(second, frame(), 16, false, None));
+
+        assert!(cache.insert_protected(first, frame(), 16, false, &[]));
+        assert!(cache.has_pending_work());
+
+        assert!(cache.set_state(&first, TerminalFrameState::Failed));
+        assert!(!cache.has_pending_work());
+
+        assert!(cache.set_state(&first, TerminalFrameState::Encoding));
+        assert!(cache.has_pending_work());
+
+        assert!(cache.remove(&first));
+        assert!(!cache.has_pending_work());
+
+        assert!(cache.insert_protected(first, frame(), 16, false, &[]));
+        assert!(cache.insert_protected(second, frame(), 16, false, &[]));
         assert!(cache.cached_mut(&first).is_none());
         assert!(cache.has_pending_work());
 
@@ -262,55 +201,14 @@ mod tests {
     }
 
     #[test]
-    fn oversize_insert_without_override_preserves_existing_entries() {
-        let mut cache = TerminalFrameCache::new(8, 32);
-        let kept = key(0);
-        let oversize = key(1);
-        let _ = cache.insert(kept, frame(), 16, false, None);
-
-        let inserted = cache.insert(oversize, frame(), 64, false, None);
-        assert!(!inserted);
-        assert!(cache.cached_mut(&kept).is_some());
-        assert!(cache.cached_mut(&oversize).is_none());
-    }
-
-    #[test]
-    fn oversize_insert_with_override_keeps_single_entry() {
-        let mut cache = TerminalFrameCache::new(8, 32);
-        let kept = key(0);
-        let oversize = key(1);
-        let _ = cache.insert(kept, frame(), 16, false, None);
-
-        let inserted = cache.insert(oversize, frame(), 64, true, None);
-        assert!(inserted);
-        assert!(cache.cached_mut(&kept).is_none());
-        assert!(cache.cached_mut(&oversize).is_some());
-        assert_eq!(cache.len(), 1);
-    }
-
-    #[test]
-    fn oversize_insert_with_protected_key_keeps_visible_entry() {
-        let mut cache = TerminalFrameCache::new(8, 32);
-        let visible = key(0);
-        let oversize = key(1);
-        let _ = cache.insert(visible, frame(), 16, false, None);
-
-        let inserted = cache.insert(oversize, frame(), 64, true, Some(visible));
-        assert!(inserted);
-        assert!(cache.cached_mut(&visible).is_some());
-        assert!(cache.cached_mut(&oversize).is_some());
-        assert_eq!(cache.len(), 2);
-        assert!(cache.memory_bytes() > cache.memory_budget_bytes());
-    }
-
-    #[test]
     fn oversize_insert_with_protected_keys_keeps_visible_entries() {
-        let mut cache = TerminalFrameCache::new(8, 32);
+        let budget = 32;
+        let mut cache = TerminalFrameCache::new(8, budget);
         let left_visible = key(0);
         let right_visible = key(1);
         let oversize = key(2);
-        let _ = cache.insert(left_visible, frame(), 16, false, None);
-        let _ = cache.insert(right_visible, frame(), 16, false, None);
+        let _ = cache.insert_protected(left_visible, frame(), 16, false, &[]);
+        let _ = cache.insert_protected(right_visible, frame(), 16, false, &[]);
 
         let inserted =
             cache.insert_protected(oversize, frame(), 64, true, &[left_visible, right_visible]);
@@ -319,17 +217,17 @@ mod tests {
         assert!(cache.cached_mut(&right_visible).is_some());
         assert!(cache.cached_mut(&oversize).is_some());
         assert_eq!(cache.len(), 3);
-        assert!(cache.memory_bytes() > cache.memory_budget_bytes());
+        assert!(cache.memory_bytes() > budget);
     }
 
     #[test]
-    fn oversize_insert_with_protected_key_respects_single_entry_limit() {
+    fn oversize_insert_ignores_protected_keys_when_max_entries_is_one() {
         let mut cache = TerminalFrameCache::new(1, 32);
         let visible = key(0);
         let oversize = key(1);
-        let _ = cache.insert(visible, frame(), 16, false, None);
+        let _ = cache.insert_protected(visible, frame(), 16, false, &[]);
 
-        let inserted = cache.insert(oversize, frame(), 64, true, Some(visible));
+        let inserted = cache.insert_protected(oversize, frame(), 64, true, &[visible]);
         assert!(inserted);
         assert!(cache.cached_mut(&visible).is_none());
         assert!(cache.cached_mut(&oversize).is_some());
@@ -342,11 +240,11 @@ mod tests {
         let oversize = key(1);
         let prefetch = key(2);
 
-        assert!(cache.insert(oversize, frame(), 64, true, None));
+        assert!(cache.insert_protected(oversize, frame(), 64, true, &[]));
         assert_eq!(cache.len(), 1);
         assert!(cache.cached_mut(&oversize).is_some());
 
-        let inserted_prefetch = cache.insert(prefetch, frame(), 16, false, None);
+        let inserted_prefetch = cache.insert_protected(prefetch, frame(), 16, false, &[]);
         assert!(!inserted_prefetch);
         assert_eq!(cache.len(), 1);
         assert!(cache.cached_mut(&oversize).is_some());

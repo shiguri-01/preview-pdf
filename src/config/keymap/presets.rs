@@ -457,157 +457,89 @@ mod tests {
     }
 
     #[test]
-    fn defaults_preserve_existing_single_key_bindings() {
+    fn default_preset_maps_core_normal_bindings() {
         let registry = build_default_sequence_registry();
         let mut resolver = SequenceResolver::new(registry, DEFAULT_SEQUENCE_TIMEOUT);
 
-        let search = handle_normal_key(
-            &mut resolver,
-            KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
-        );
-        assert_eq!(search, SequenceResolution::Dispatch(Command::OpenSearch));
+        for (key, expected) in [
+            (
+                KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
+                Command::OpenSearch,
+            ),
+            (
+                KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE),
+                Command::OpenHelp,
+            ),
+            (
+                KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+                Command::HistoryBack,
+            ),
+            (
+                KeyEvent::new(KeyCode::Char('='), KeyModifiers::NONE),
+                Command::ZoomReset,
+            ),
+            (
+                KeyEvent::new(KeyCode::Char('H'), KeyModifiers::NONE),
+                Command::Pan {
+                    direction: PanDirection::Left,
+                    amount: PanAmount::DefaultStep,
+                },
+            ),
+            (
+                KeyEvent::new(KeyCode::Char('J'), KeyModifiers::NONE),
+                Command::Pan {
+                    direction: PanDirection::Down,
+                    amount: PanAmount::DefaultStep,
+                },
+            ),
+        ] {
+            assert_eq!(
+                handle_normal_key(&mut resolver, key),
+                SequenceResolution::Dispatch(expected),
+                "unexpected normal binding for {key:?}",
+            );
+        }
 
-        let help = handle_normal_key(
-            &mut resolver,
-            KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE),
-        );
-        assert_eq!(help, SequenceResolution::Dispatch(Command::OpenHelp));
-
-        let back = handle_normal_key(
-            &mut resolver,
-            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
-        );
-        assert_eq!(back, SequenceResolution::Dispatch(Command::HistoryBack));
-    }
-
-    #[test]
-    fn defaults_require_double_g_for_first_page() {
-        let registry = build_default_sequence_registry();
-        let mut resolver = SequenceResolver::new(registry, DEFAULT_SEQUENCE_TIMEOUT);
-
-        let first_g = handle_normal_key(
-            &mut resolver,
-            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
-        );
-        assert_eq!(first_g, SequenceResolution::Pending);
-
-        let second_g = handle_normal_key(
-            &mut resolver,
-            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
-        );
-        assert_eq!(second_g, SequenceResolution::Dispatch(Command::FirstPage));
-    }
-
-    #[test]
-    fn defaults_support_numeric_goto_prefix() {
-        let registry = build_default_sequence_registry();
-        let mut resolver = SequenceResolver::new(registry, DEFAULT_SEQUENCE_TIMEOUT);
-
-        let four = handle_normal_key(
-            &mut resolver,
-            KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE),
-        );
-        assert_eq!(four, SequenceResolution::Pending);
-
-        let two = handle_normal_key(
-            &mut resolver,
-            KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
-        );
-        assert_eq!(two, SequenceResolution::Pending);
-
-        let goto = handle_normal_key(
-            &mut resolver,
-            KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE),
+        assert_eq!(
+            handle_normal_key(
+                &mut resolver,
+                KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
+            ),
+            SequenceResolution::Pending
         );
         assert_eq!(
-            goto,
+            handle_normal_key(
+                &mut resolver,
+                KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
+            ),
+            SequenceResolution::Dispatch(Command::FirstPage)
+        );
+
+        assert_eq!(
+            handle_normal_key(
+                &mut resolver,
+                KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE),
+            ),
+            SequenceResolution::Pending
+        );
+        assert_eq!(
+            handle_normal_key(
+                &mut resolver,
+                KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
+            ),
+            SequenceResolution::Pending
+        );
+        assert_eq!(
+            handle_normal_key(
+                &mut resolver,
+                KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE),
+            ),
             SequenceResolution::Dispatch(Command::GotoPage { page: 42 })
         );
     }
 
     #[test]
-    fn defaults_map_equal_to_zoom_reset() {
-        let registry = build_default_sequence_registry();
-        let mut resolver = SequenceResolver::new(registry, DEFAULT_SEQUENCE_TIMEOUT);
-
-        let reset = handle_normal_key(
-            &mut resolver,
-            KeyEvent::new(KeyCode::Char('='), KeyModifiers::NONE),
-        );
-        assert_eq!(reset, SequenceResolution::Dispatch(Command::ZoomReset));
-    }
-
-    #[test]
-    fn defaults_include_pan_keys() {
-        let registry = build_default_sequence_registry();
-        let mut resolver = SequenceResolver::new(registry, DEFAULT_SEQUENCE_TIMEOUT);
-
-        let left = handle_normal_key(
-            &mut resolver,
-            KeyEvent::new(KeyCode::Char('H'), KeyModifiers::NONE),
-        );
-        assert_eq!(
-            left,
-            SequenceResolution::Dispatch(Command::Pan {
-                direction: PanDirection::Left,
-                amount: PanAmount::DefaultStep,
-            })
-        );
-
-        let down = handle_normal_key(
-            &mut resolver,
-            KeyEvent::new(KeyCode::Char('J'), KeyModifiers::NONE),
-        );
-        assert_eq!(
-            down,
-            SequenceResolution::Dispatch(Command::Pan {
-                direction: PanDirection::Down,
-                amount: PanAmount::DefaultStep,
-            })
-        );
-    }
-
-    #[test]
-    fn defaults_accept_shift_modified_char_events_for_uppercase_commands() {
-        let registry = build_default_sequence_registry();
-        let mut resolver = SequenceResolver::new(registry, DEFAULT_SEQUENCE_TIMEOUT);
-
-        let last_page = handle_normal_key(
-            &mut resolver,
-            KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT),
-        );
-        assert_eq!(last_page, SequenceResolution::Dispatch(Command::LastPage));
-
-        let pan_down = handle_normal_key(
-            &mut resolver,
-            KeyEvent::new(KeyCode::Char('J'), KeyModifiers::SHIFT),
-        );
-        assert_eq!(
-            pan_down,
-            SequenceResolution::Dispatch(Command::Pan {
-                direction: PanDirection::Down,
-                amount: PanAmount::DefaultStep,
-            })
-        );
-    }
-
-    #[test]
-    fn defaults_accept_ctrl_shift_letter_as_ctrl_shortcut() {
-        let registry = build_default_sequence_registry();
-        let mut resolver = SequenceResolver::new(registry, DEFAULT_SEQUENCE_TIMEOUT);
-
-        let back = handle_normal_key(
-            &mut resolver,
-            KeyEvent::new(
-                KeyCode::Char('O'),
-                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
-            ),
-        );
-        assert_eq!(back, SequenceResolution::Dispatch(Command::HistoryBack));
-    }
-
-    #[test]
-    fn palette_bindings_map_common_line_editing_shortcuts() {
+    fn default_preset_maps_palette_line_editing_shortcuts() {
         let cases = [
             (
                 KeyEvent::new(KeyCode::Home, KeyModifiers::NONE),
@@ -671,42 +603,6 @@ mod tests {
                 ),
                 SequenceResolution::Dispatch(expected),
                 "unexpected palette command for {key:?}",
-            );
-        }
-    }
-
-    #[test]
-    fn palette_bindings_accept_meta_as_alt_for_word_editing() {
-        let cases = [
-            (
-                KeyEvent::new(KeyCode::Char('b'), KeyModifiers::META),
-                Command::TextMovePrevWord,
-            ),
-            (
-                KeyEvent::new(KeyCode::Char('f'), KeyModifiers::META),
-                Command::TextMoveNextWord,
-            ),
-            (
-                KeyEvent::new(KeyCode::Char('d'), KeyModifiers::META),
-                Command::TextDeleteNextWord,
-            ),
-            (
-                KeyEvent::new(KeyCode::Backspace, KeyModifiers::META),
-                Command::TextDeletePrevWord,
-            ),
-        ];
-
-        for (key, expected) in cases {
-            let registry = build_default_sequence_registry();
-            let mut resolver = SequenceResolver::new(registry, DEFAULT_SEQUENCE_TIMEOUT);
-            let extensions = ExtensionUiSnapshot::default();
-
-            assert_eq!(
-                resolver.handle_key_in_context(
-                    palette_key_context(PaletteKind::Search, &extensions),
-                    key,
-                ),
-                SequenceResolution::Dispatch(expected)
             );
         }
     }

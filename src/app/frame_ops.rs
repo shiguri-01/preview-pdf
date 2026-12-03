@@ -273,7 +273,7 @@ mod tests {
     use crate::presenter::{PanOffset, Viewport};
 
     #[test]
-    fn apply_highlight_overlay_without_visible_span_returns_unchanged_frame() {
+    fn apply_highlight_overlay_ignores_spans_for_other_pages() {
         let frame = RgbaFrame {
             width: 2,
             height: 2,
@@ -403,7 +403,7 @@ mod tests {
     }
 
     #[test]
-    fn prepare_presenter_frame_without_crop_returns_unchanged_frame() {
+    fn prepare_presenter_frame_resets_pan_and_skips_crop_when_crop_disabled() {
         let frame = RgbaFrame {
             width: 2,
             height: 2,

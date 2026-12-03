@@ -676,61 +676,6 @@ mod tests {
         }
     }
 
-    struct HighlightUnavailableBackend {
-        path: PathBuf,
-        page: TextPage,
-    }
-
-    impl HighlightUnavailableBackend {
-        fn new(text: &str) -> Self {
-            Self {
-                path: PathBuf::from("highlight-unavailable.pdf"),
-                page: TextPage {
-                    width_pt: 612.0,
-                    height_pt: 792.0,
-                    glyphs: text
-                        .chars()
-                        .map(|ch| crate::backend::TextGlyph { ch, bbox: None })
-                        .collect(),
-                    dropped_glyphs: text.chars().count(),
-                },
-            }
-        }
-    }
-
-    impl PdfBackend for HighlightUnavailableBackend {
-        fn path(&self) -> &Path {
-            &self.path
-        }
-
-        fn doc_id(&self) -> u64 {
-            10
-        }
-
-        fn page_count(&self) -> usize {
-            1
-        }
-
-        fn page_dimensions(&self, _page: usize) -> crate::error::AppResult<(f32, f32)> {
-            Ok((612.0, 792.0))
-        }
-
-        fn render_page(&self, _page: usize, _scale: f32) -> crate::error::AppResult<RgbaFrame> {
-            Ok(RgbaFrame {
-                width: 1,
-                height: 1,
-                pixels: vec![0, 0, 0, 0].into(),
-            })
-        }
-        fn extract_text_page(&self, _page: usize) -> crate::error::AppResult<TextPage> {
-            Ok(self.page.clone())
-        }
-
-        fn extract_outline(&self) -> crate::error::AppResult<Vec<crate::backend::OutlineNode>> {
-            Ok(Vec::new())
-        }
-    }
-
     #[test]
     fn submit_search_marks_search_active() {
         let mut state = test_state();
@@ -778,21 +723,16 @@ mod tests {
     }
 
     #[test]
-    fn open_results_palette_requires_active_search() {
-        let mut state = test_state();
+    fn open_results_palette_requires_active_search_and_allows_zero_hits() {
+        let mut inactive = test_state();
+        assert_eq!(inactive.open_results_palette(), None);
 
-        assert_eq!(state.open_results_palette(), None);
-    }
-
-    #[test]
-    fn open_results_palette_is_available_with_zero_hits_when_search_is_active() {
-        let mut state = SearchState {
+        let mut active = SearchState {
             query: "needle".to_string(),
             ..SearchState::default()
         };
-
         assert_eq!(
-            state.open_results_palette(),
+            active.open_results_palette(),
             Some(PaletteRequest::Open {
                 kind: PaletteKind::SearchResults,
                 options: PaletteOpenOptions::default(),
@@ -861,49 +801,47 @@ mod tests {
     }
 
     #[test]
-    fn goto_result_moves_to_selected_page() {
-        let mut state = SearchState {
+    fn goto_result_navigates_and_normalizes_spread_page_selection() {
+        let mut single_state = SearchState {
             query: "needle".to_string(),
             hits: vec![page_hit(1), page_hit(4)],
             ..SearchState::default()
         };
-        let mut app = AppState::default();
+        let mut single_app = AppState::default();
 
-        let (outcome, notice) = state
-            .goto_result(&mut app, 10, 5)
+        let (outcome, notice) = single_state
+            .goto_result(&mut single_app, 10, 5)
             .expect("goto result should succeed");
-
         assert_eq!(outcome, CommandOutcome::Applied);
         assert_eq!(notice, NoticeAction::Clear);
-        assert_eq!(app.current_page, 4);
-    }
+        assert_eq!(single_app.current_page, 4);
 
-    #[test]
-    fn goto_result_keeps_right_page_hit_selected_in_spread_layout() {
-        let mut state = SearchState {
+        let mut spread_state = SearchState {
             query: "needle".to_string(),
             hits: vec![page_hit(5)],
             hit_pages_progress: 1,
             ..SearchState::default()
         };
-        let mut app = AppState {
+        let mut spread_app = AppState {
             page_layout_mode: PageLayoutMode::Spread,
             ..AppState::default()
         };
 
-        let (outcome, notice) = state
-            .goto_result(&mut app, 10, 6)
-            .expect("goto result should succeed");
-
+        let (outcome, notice) = spread_state
+            .goto_result(&mut spread_app, 10, 6)
+            .expect("spread goto result should succeed");
         assert_eq!(outcome, CommandOutcome::Applied);
         assert_eq!(notice, NoticeAction::Clear);
-        assert_eq!(app.current_page, 4);
-        assert_eq!(state.current_hit, Some(0));
-        assert_eq!(state.status_bar_segment(), Some("SEARCH 1/1".to_string()));
+        assert_eq!(spread_app.current_page, 4);
+        assert_eq!(spread_state.current_hit, Some(0));
+        assert_eq!(
+            spread_state.status_bar_segment(),
+            Some("SEARCH 1/1".to_string())
+        );
     }
 
     #[test]
-    fn status_bar_segment_only_shows_position_after_hit_selection() {
+    fn status_bar_segment_formats_hit_count_and_selected_position() {
         let state = SearchState {
             query: "needle".to_string(),
             hit_pages_progress: 3,
@@ -964,7 +902,7 @@ mod tests {
     fn worker_completion_warns_when_highlight_is_unavailable() {
         let mut state = test_state();
         let mut app = AppState::default();
-        let backend = Arc::new(HighlightUnavailableBackend::new("alpha beta")) as SharedPdfBackend;
+        let backend = Arc::new(StubBackend::new(1)) as SharedPdfBackend;
         let mut engine = test_engine();
 
         state
@@ -1039,50 +977,49 @@ mod tests {
     }
 
     #[test]
-    fn next_hit_keeps_progress_notice_while_search_is_still_running() {
-        let mut state = SearchState {
-            query: "needle".to_string(),
-            in_progress: true,
-            ..SearchState::default()
-        };
-        let mut app = AppState::default();
-        app.set_warning_notice("searching...");
+    fn next_hit_without_hits_reports_search_progress_or_stays_silent() {
+        for (name, query, in_progress, existing_notice, expected_notice) in [
+            (
+                "inactive search stays silent",
+                "",
+                false,
+                None,
+                NoticeAction::Clear,
+            ),
+            (
+                "running search shows progress notice when absent",
+                "needle",
+                true,
+                None,
+                NoticeAction::warning("searching..."),
+            ),
+            (
+                "running search keeps existing progress notice",
+                "needle",
+                true,
+                Some("searching..."),
+                NoticeAction::Keep,
+            ),
+        ] {
+            let mut state = SearchState {
+                query: query.to_string(),
+                in_progress,
+                ..SearchState::default()
+            };
+            let mut app = AppState::default();
+            if let Some(message) = existing_notice {
+                app.set_warning_notice(message);
+            }
 
-        let (outcome, notice) = state.next_hit(&mut app);
+            let (outcome, notice) = state.next_hit(&mut app);
 
-        assert_eq!(outcome, CommandOutcome::Noop);
-        assert_eq!(notice, NoticeAction::Keep);
-        assert_eq!(
-            app.notice.expect("progress notice should stay").message,
-            "searching..."
-        );
-    }
-
-    #[test]
-    fn next_hit_shows_progress_notice_when_search_is_running_without_notice() {
-        let mut state = SearchState {
-            query: "needle".to_string(),
-            in_progress: true,
-            ..SearchState::default()
-        };
-        let mut app = AppState::default();
-
-        let (outcome, notice) = state.next_hit(&mut app);
-
-        assert_eq!(outcome, CommandOutcome::Noop);
-        assert_eq!(notice, NoticeAction::warning("searching..."));
-        assert!(app.notice.is_none());
-    }
-
-    #[test]
-    fn next_hit_stays_silent_when_no_search_is_active() {
-        let mut state = SearchState::default();
-        let mut app = AppState::default();
-
-        let (outcome, notice) = state.next_hit(&mut app);
-
-        assert_eq!(outcome, CommandOutcome::Noop);
-        assert_eq!(notice, NoticeAction::Clear);
-        assert!(app.notice.is_none());
+            assert_eq!(outcome, CommandOutcome::Noop, "{name}");
+            assert_eq!(notice, expected_notice, "{name}");
+            assert_eq!(
+                app.notice.as_ref().map(|notice| notice.message.as_str()),
+                existing_notice,
+                "{name}"
+            );
+        }
     }
 }

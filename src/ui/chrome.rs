@@ -220,15 +220,140 @@ mod tests {
     }
 
     #[test]
-    fn build_status_text_includes_page_zoom_and_file() {
-        let app = AppState {
-            current_page: 2,
-            zoom: 1.5,
+    fn build_status_text_formats_page_layout_and_extension_priority() {
+        for (name, app, page_count, extensions, max_width, expected) in [
+            (
+                "single page zoom and file",
+                AppState {
+                    current_page: 2,
+                    zoom: 1.5,
+                    ..AppState::default()
+                },
+                10,
+                Vec::new(),
+                80,
+                "p. 3/10 | zoom 1.50x | sample.pdf",
+            ),
+            (
+                "last non-empty extension segment",
+                AppState::default(),
+                5,
+                vec![
+                    String::from("SEARCH 2/10"),
+                    String::new(),
+                    String::from("HISTORY 1/3"),
+                ],
+                120,
+                "p.1/5 | zoom 1.00x | sample.pdf | HISTORY 1/3",
+            ),
+            (
+                "spread page segment",
+                AppState {
+                    current_page: 2,
+                    page_layout_mode: PageLayoutMode::Spread,
+                    ..AppState::default()
+                },
+                10,
+                Vec::new(),
+                120,
+                "pp. 3- 4/10 | zoom 1.00x | sample.pdf",
+            ),
+            (
+                "cover solo page segment",
+                AppState {
+                    current_page: 0,
+                    page_layout_mode: PageLayoutMode::Spread,
+                    spread_cover_policy: SpreadCoverPolicy::Cover,
+                    ..AppState::default()
+                },
+                10,
+                Vec::new(),
+                120,
+                "p. 1/10 | zoom 1.00x | sample.pdf",
+            ),
+        ] {
+            let text = build_status_text(
+                &chrome_from_app(&app, page_count),
+                "sample.pdf",
+                page_count,
+                &extensions,
+                max_width,
+            );
+            assert_eq!(text, expected, "{name}");
+        }
+
+        let app9 = AppState {
+            current_page: 8,
             ..AppState::default()
         };
+        let app10 = AppState {
+            current_page: 9,
+            ..AppState::default()
+        };
+        let text9 = build_status_text(&chrome_from_app(&app9, 120), "sample.pdf", 120, &[], 120);
+        let text10 = build_status_text(&chrome_from_app(&app10, 120), "sample.pdf", 120, &[], 120);
+        assert_eq!(display_width(&text9), display_width(&text10));
+        assert!(text9.starts_with("p.  9/120 | zoom 1.00x"));
+        assert!(text10.starts_with("p. 10/120 | zoom 1.00x"));
+    }
 
-        let text = build_status_text(&chrome_from_app(&app, 10), "sample.pdf", 10, &[], 80);
-        assert_eq!(text, "p. 3/10 | zoom 1.50x | sample.pdf");
+    #[test]
+    fn build_status_text_adapts_segments_to_available_width() {
+        let app = AppState::default();
+        let without_filename = "p.1/7 | zoom 1.00x | SEARCH 10/100";
+        let wide_skip_budget = display_width(without_filename) + display_width(" | ") + 1;
+
+        for (name, file_name, page_count, extensions, max_width, expected_exact) in [
+            (
+                "drops filename before extension",
+                "very-long-document-name.pdf",
+                7,
+                vec![String::from("SEARCH 10/100")],
+                38,
+                Some(without_filename),
+            ),
+            (
+                "skips empty elided filename segment",
+                "漢字.pdf",
+                7,
+                vec![String::from("SEARCH 10/100")],
+                wide_skip_budget,
+                Some(without_filename),
+            ),
+            (
+                "truncates base on very narrow width",
+                "sample.pdf",
+                10,
+                vec![String::from("SEARCH 1/1")],
+                8,
+                Some("p. 1/10"),
+            ),
+            (
+                "elides filename in middle on tight width",
+                "very-long-document-name.pdf",
+                7,
+                Vec::new(),
+                28,
+                None,
+            ),
+        ] {
+            let text = build_status_text(
+                &chrome_from_app(&app, page_count),
+                file_name,
+                page_count,
+                &extensions,
+                max_width,
+            );
+            assert!(display_width(&text) <= max_width, "{name}: {text:?}");
+            if let Some(expected) = expected_exact {
+                assert_eq!(text, expected, "{name}");
+            } else {
+                assert!(
+                    text.starts_with("p.1/7 | zoom 1.00x |") && text.contains('…'),
+                    "{name}: {text:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -288,118 +413,5 @@ mod tests {
                 "{name}"
             );
         }
-    }
-
-    #[test]
-    fn build_status_text_uses_last_non_empty_extension_segment() {
-        let app = AppState::default();
-        let text = build_status_text(
-            &chrome_from_app(&app, 5),
-            "sample.pdf",
-            5,
-            &[
-                String::from("SEARCH 2/10"),
-                String::new(),
-                String::from("HISTORY 1/3"),
-            ],
-            120,
-        );
-        assert_eq!(text, "p.1/5 | zoom 1.00x | sample.pdf | HISTORY 1/3");
-    }
-
-    #[test]
-    fn build_status_text_elides_filename_in_middle_on_tight_width() {
-        let app = AppState::default();
-        let text = build_status_text(
-            &chrome_from_app(&app, 7),
-            "very-long-document-name.pdf",
-            7,
-            &[],
-            28,
-        );
-        assert!(text.starts_with("p.1/7 | zoom 1.00x |"));
-        assert!(display_width(&text) <= 28);
-    }
-
-    #[test]
-    fn build_status_text_drops_filename_before_extension() {
-        let app = AppState::default();
-        let text = build_status_text(
-            &chrome_from_app(&app, 7),
-            "very-long-document-name.pdf",
-            7,
-            &[String::from("SEARCH 10/100")],
-            38,
-        );
-        assert_eq!(text, "p.1/7 | zoom 1.00x | SEARCH 10/100");
-    }
-
-    #[test]
-    fn build_status_text_handles_very_narrow_width() {
-        let app = AppState::default();
-        let text = build_status_text(
-            &chrome_from_app(&app, 10),
-            "sample.pdf",
-            10,
-            &[String::from("SEARCH 1/1")],
-            8,
-        );
-        assert_eq!(text, "p. 1/10");
-    }
-
-    #[test]
-    fn build_status_text_keeps_page_segment_width_constant() {
-        let app9 = AppState {
-            current_page: 8,
-            ..AppState::default()
-        };
-        let app10 = AppState {
-            current_page: 9,
-            ..AppState::default()
-        };
-        let text9 = build_status_text(&chrome_from_app(&app9, 120), "sample.pdf", 120, &[], 120);
-        let text10 = build_status_text(&chrome_from_app(&app10, 120), "sample.pdf", 120, &[], 120);
-        assert_eq!(display_width(&text9), display_width(&text10));
-        assert!(text9.starts_with("p.  9/120 | zoom 1.00x"));
-        assert!(text10.starts_with("p. 10/120 | zoom 1.00x"));
-    }
-
-    #[test]
-    fn build_status_text_skips_empty_elided_filename_segment() {
-        let app = AppState::default();
-        let expected = "p.1/7 | zoom 1.00x | SEARCH 10/100";
-        let target_width = display_width(expected) + display_width(" | ") + 1;
-        let text = build_status_text(
-            &chrome_from_app(&app, 7),
-            "漢字.pdf",
-            7,
-            &[String::from("SEARCH 10/100")],
-            target_width,
-        );
-        assert_eq!(text, expected);
-    }
-
-    #[test]
-    fn build_status_text_uses_spread_page_segment() {
-        let app = AppState {
-            current_page: 2,
-            page_layout_mode: PageLayoutMode::Spread,
-            ..AppState::default()
-        };
-        let text = build_status_text(&chrome_from_app(&app, 10), "sample.pdf", 10, &[], 120);
-        assert_eq!(text, "pp. 3- 4/10 | zoom 1.00x | sample.pdf");
-    }
-
-    #[test]
-    fn build_status_text_uses_single_page_segment_for_cover_solo_page() {
-        let app = AppState {
-            current_page: 0,
-            page_layout_mode: PageLayoutMode::Spread,
-            spread_cover_policy: SpreadCoverPolicy::Cover,
-            ..AppState::default()
-        };
-
-        let text = build_status_text(&chrome_from_app(&app, 10), "sample.pdf", 10, &[], 120);
-        assert_eq!(text, "p. 1/10 | zoom 1.00x | sample.pdf");
     }
 }

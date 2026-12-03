@@ -153,27 +153,50 @@ mod tests {
     use super::{fit_downscale_dimensions, fit_resize_dimensions, resize_frame_for_area};
 
     #[test]
-    fn fit_downscale_dimensions_returns_none_when_source_fits() {
-        let dims = fit_downscale_dimensions(640, 480, 1280, 720);
-        assert_eq!(dims, None);
-    }
-
-    #[test]
-    fn fit_downscale_dimensions_preserves_aspect_ratio() {
-        let dims = fit_downscale_dimensions(2400, 3200, 960, 640);
-        assert_eq!(dims, Some((480, 640)));
-    }
-
-    #[test]
-    fn fit_resize_dimensions_upscales_when_allowed() {
-        let dims = fit_resize_dimensions(400, 200, 1200, 900, true);
-        assert_eq!(dims, Some((1200, 600)));
-    }
-
-    #[test]
-    fn fit_resize_dimensions_skips_upscale_when_disallowed() {
-        let dims = fit_resize_dimensions(400, 200, 1200, 900, false);
-        assert_eq!(dims, None);
+    fn fit_resize_dimensions_handles_downscale_and_upscale_policy() {
+        for (name, src, max, allow_upscale, expected) in [
+            (
+                "downscale skips when source fits",
+                (640, 480),
+                (1280, 720),
+                false,
+                None,
+            ),
+            (
+                "downscale preserves aspect ratio",
+                (2400, 3200),
+                (960, 640),
+                false,
+                Some((480, 640)),
+            ),
+            (
+                "upscale when allowed",
+                (400, 200),
+                (1200, 900),
+                true,
+                Some((1200, 600)),
+            ),
+            (
+                "upscale skipped when disallowed",
+                (400, 200),
+                (1200, 900),
+                false,
+                None,
+            ),
+        ] {
+            assert_eq!(
+                fit_resize_dimensions(src.0, src.1, max.0, max.1, allow_upscale),
+                expected,
+                "{name}"
+            );
+            if !allow_upscale {
+                assert_eq!(
+                    fit_downscale_dimensions(src.0, src.1, max.0, max.1),
+                    expected,
+                    "{name}"
+                );
+            }
+        }
     }
 
     #[test]

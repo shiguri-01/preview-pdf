@@ -99,7 +99,7 @@ fn assert_binding_is_invocable(command_id: &str, enabled_when: ConditionExpr, la
 }
 
 #[test]
-fn command_registry_metadata_has_reviewable_public_surface() {
+fn command_registry_metadata_has_non_empty_identifiers() {
     let specs = command_registry();
     assert!(
         !specs.is_empty(),

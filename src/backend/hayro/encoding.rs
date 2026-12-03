@@ -86,3 +86,30 @@ fn decode_pdf_doc_encoding_byte(byte: u8) -> char {
         _ => byte as char,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::decode_pdf_text_string;
+
+    #[test]
+    fn decode_pdf_text_string_decodes_bom_and_pdfdoc_encoding() {
+        let cases: &[(&str, &[u8], &str)] = &[
+            (
+                "UTF-16BE with BOM",
+                &[0xFE, 0xFF, 0x30, 0x42, 0x30, 0x44, 0x30, 0x46, 0x30, 0x48],
+                "あいうえ",
+            ),
+            ("ASCII in PDFDocEncoding without BOM", b"outline", "outline"),
+            (
+                "PDFDocEncoding smart quotes without BOM",
+                &[0x8D, b'A', 0x8E],
+                "\u{201C}A\u{201D}",
+            ),
+            ("PDFDocEncoding control byte 0x16", &[0x16], "\u{0016}"),
+        ];
+
+        for (name, bytes, expected) in cases {
+            assert_eq!(decode_pdf_text_string(bytes), *expected, "{name}");
+        }
+    }
+}

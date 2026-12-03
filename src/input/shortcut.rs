@@ -333,22 +333,19 @@ mod tests {
     }
 
     #[test]
-    fn formats_shortcut_sequences() {
-        let text = format_shortcut_sequence(&[ShortcutKey::char('j'), ShortcutKey::char('k')]);
-        assert_eq!(text, "jk");
-    }
-
-    #[test]
-    fn formats_shortcut_alternatives() {
-        let text = format_shortcut_keys(&[ShortcutKey::ctrl('p'), ShortcutKey::ctrl('n')], " / ");
-        assert_eq!(text, "<c-p> / <c-n>");
-    }
-
-    #[test]
-    fn formats_tight_shortcut_alternatives() {
-        let text =
-            format_shortcut_alternatives_tight(&[ShortcutKey::ctrl('p'), ShortcutKey::ctrl('n')]);
-        assert_eq!(text, "<c-p>/<c-n>");
+    fn formats_shortcut_sequences_and_alternatives() {
+        assert_eq!(
+            format_shortcut_sequence(&[ShortcutKey::char('j'), ShortcutKey::char('k')]),
+            "jk"
+        );
+        assert_eq!(
+            format_shortcut_keys(&[ShortcutKey::ctrl('p'), ShortcutKey::ctrl('n')], " / "),
+            "<c-p> / <c-n>"
+        );
+        assert_eq!(
+            format_shortcut_alternatives_tight(&[ShortcutKey::ctrl('p'), ShortcutKey::ctrl('n')]),
+            "<c-p>/<c-n>"
+        );
     }
 
     #[test]

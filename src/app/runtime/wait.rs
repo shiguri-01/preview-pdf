@@ -294,7 +294,7 @@ mod tests {
     }
 
     #[test]
-    fn wait_next_event_does_not_let_closed_extension_channel_mask_domain_events() {
+    fn wait_next_event_delivers_domain_events_after_extension_channel_closes() {
         let runtime = Builder::new_current_thread()
             .enable_all()
             .build()

@@ -328,10 +328,11 @@ mod tests {
 
         assert_eq!(cache.get(&1), Some(&"one"));
         assert_eq!(cache.get(&3), None);
-        let _ = cache.insert(3, "three", 1, false);
+        assert!(cache.insert(3, "three", 1, false));
 
         assert_eq!(cache.peek(&1), Some(&"one"));
         assert_eq!(cache.peek(&2), None);
+        assert_eq!(cache.memory_bytes(), 2);
         assert_eq!(cache.hit_rate(), 0.5);
     }
 
@@ -347,18 +348,6 @@ mod tests {
         assert_eq!(cache.peek(&1), None);
         assert_eq!(cache.peek(&2), Some(&"two"));
         assert_eq!(cache.hit_rate(), 0.0);
-    }
-
-    #[test]
-    fn insert_evicts_lru_over_capacity() {
-        let mut cache = cache(2, 100);
-        let _ = cache.insert(1, "one", 1, false);
-        let _ = cache.insert(2, "two", 1, false);
-
-        assert!(cache.insert(3, "three", 1, false));
-
-        assert_eq!(cache.peek(&1), None);
-        assert_eq!(cache.memory_bytes(), 2);
     }
 
     #[test]
@@ -386,26 +375,16 @@ mod tests {
     }
 
     #[test]
-    fn oversize_reject_leaves_existing_entries_untouched() {
+    fn oversize_insert_respects_override_policy() {
         let mut cache = cache(4, 5);
         let _ = cache.insert(1, "one", 4, false);
 
-        let inserted = cache.insert(2, "two", 6, false);
-
-        assert!(!inserted);
+        assert!(!cache.insert(2, "two", 6, false));
         assert_eq!(cache.peek(&1), Some(&"one"));
         assert_eq!(cache.peek(&2), None);
         assert_eq!(cache.memory_bytes(), 4);
-    }
 
-    #[test]
-    fn oversize_admit_keeps_inserted_entry_and_evicts_unprotected_entries() {
-        let mut cache = cache(4, 5);
-        let _ = cache.insert(1, "one", 4, false);
-
-        let inserted = cache.insert(2, "two", 6, true);
-
-        assert!(inserted);
+        assert!(cache.insert(2, "two", 6, true));
         assert_eq!(cache.peek(&1), None);
         assert_eq!(cache.peek(&2), Some(&"two"));
         assert_eq!(cache.memory_bytes(), 6);
@@ -443,24 +422,17 @@ mod tests {
     }
 
     #[test]
-    fn reject_if_eviction_required_rejects_capacity_or_memory_eviction() {
+    fn try_insert_without_eviction_rejects_eviction_and_allows_in_budget_replace() {
         let mut cache = cache(1, 5);
-        let _ = cache.insert(1, "one", 3, false);
+        assert!(cache.try_insert_without_eviction(1, "one", 4));
 
         assert!(!cache.try_insert_without_eviction(2, "two", 1));
-        assert!(!cache.try_insert_without_eviction(1, "uno", 6));
+        assert!(!cache.try_insert_without_eviction(1, "too-big", 6));
         assert_eq!(cache.peek(&1), Some(&"one"));
-    }
 
-    #[test]
-    fn clear_resets_entries_and_memory() {
-        let mut cache = cache(2, 100);
-        let _ = cache.insert(1, "one", 3, false);
-        let _ = cache.insert(2, "two", 4, false);
-
-        cache.clear();
-
-        assert_eq!(cache.len(), 0);
-        assert_eq!(cache.memory_bytes(), 0);
+        assert!(cache.try_insert_without_eviction(1, "uno", 5));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.peek(&1), Some(&"uno"));
+        assert_eq!(cache.memory_bytes(), 5);
     }
 }

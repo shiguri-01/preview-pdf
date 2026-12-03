@@ -177,24 +177,17 @@ mod tests {
         extract_text_page_with_device(&pdf.pages()[0])
     }
 
-    fn assert_single_text_run_with_original_bounds(mode: u8) {
+    #[test]
+    fn fill_and_stroke_rendering_modes_extract_text_once_with_original_bounds() {
         let fill = extract_stream("BT /F1 14 Tf 36 260 Td (hello) Tj ET");
         assert_eq!(fill.plain_text(), "hello");
 
-        let page = extract_stream(&format!("BT /F1 14 Tf {mode} Tr 36 260 Td (hello) Tj ET"));
-        assert_eq!(page.plain_text(), "hello", "rendering mode {mode}");
-        assert_eq!(page.glyphs, fill.glyphs, "rendering mode {mode}");
-        assert_eq!(page.dropped_glyphs, fill.dropped_glyphs);
-    }
-
-    #[test]
-    fn fill_and_stroke_text_is_extracted_once_with_original_bounds() {
-        assert_single_text_run_with_original_bounds(2);
-    }
-
-    #[test]
-    fn clipped_fill_and_stroke_text_is_extracted_once_with_original_bounds() {
-        assert_single_text_run_with_original_bounds(6);
+        for mode in [2, 6] {
+            let page = extract_stream(&format!("BT /F1 14 Tf {mode} Tr 36 260 Td (hello) Tj ET"));
+            assert_eq!(page.plain_text(), "hello", "rendering mode {mode}");
+            assert_eq!(page.glyphs, fill.glyphs, "rendering mode {mode}");
+            assert_eq!(page.dropped_glyphs, fill.dropped_glyphs);
+        }
     }
 
     #[test]

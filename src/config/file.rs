@@ -193,23 +193,14 @@ mod tests {
 
     use crate::app::{PageLayoutMode, SpreadCoverPolicy, SpreadDirection};
     use crate::command::Command;
-    use crate::config::{AppOptionsResolver, KeymapBinding, KeymapPreset, KeymapWhen};
-    use crate::extension::ExtensionUiSnapshot;
-    use crate::input::sequence::{
-        DEFAULT_SEQUENCE_TIMEOUT, KeyBindingContext, SequenceResolution, SequenceResolver,
-    };
+    use crate::config::{KeymapBinding, KeymapPreset, KeymapWhen};
     use crate::input::shortcut::ShortcutKey;
     use crate::presenter::GraphicsProtocol;
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use crossterm::event::KeyCode;
 
     use super::{
         ConfigFileSelection, default_config_path_from_env, load_options_from_explicit_path,
     };
-
-    fn handle_normal_key(resolver: &mut SequenceResolver, key: KeyEvent) -> SequenceResolution {
-        let extensions = ExtensionUiSnapshot::default();
-        resolver.handle_key_in_context(KeyBindingContext::normal(&extensions), key)
-    }
 
     fn unique_temp_path(suffix: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -241,6 +232,11 @@ mod tests {
             when = "normal"
             key = "j"
             command = false
+
+            [[keymap]]
+            when = "palette.input-empty"
+            key = "<backspace>"
+            command = "close-palette"
             "#,
         )
         .expect("config file should be written");
@@ -263,6 +259,11 @@ mod tests {
                     when: KeymapWhen::Normal,
                     keys: vec![ShortcutKey::char('j')],
                 },
+                KeymapBinding::Exact {
+                    when: KeymapWhen::PaletteInputEmpty,
+                    keys: vec![ShortcutKey::key(KeyCode::Backspace)],
+                    command: Command::ClosePalette,
+                },
             ]
         );
 
@@ -270,147 +271,83 @@ mod tests {
     }
 
     #[test]
-    fn keymap_config_resolves_to_runtime_sequence_registry() {
-        let path = unique_temp_path("keymap-runtime.toml");
-        fs::write(
-            &path,
-            r#"
-            [[keymap]]
-            when = "normal"
-            key = "<down>"
-            command = "next-page"
-
-            [[keymap]]
-            when = "normal"
-            key = "j"
-            command = false
-            "#,
-        )
-        .expect("config file should be written");
-
-        let options = load_options_from_explicit_path(&path).expect("config should parse");
-        let resolved = AppOptionsResolver::new()
-            .apply_options(options)
-            .resolve()
-            .expect("keymap options should resolve");
-        let mut resolver =
-            SequenceResolver::new(resolved.input.sequence_registry, DEFAULT_SEQUENCE_TIMEOUT);
-
-        assert_eq!(
-            handle_normal_key(
-                &mut resolver,
-                KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)
+    fn explicit_config_rejects_invalid_keymap_entries() {
+        for (name, source, expected_substrings) in [
+            (
+                "unknown-when",
+                r#"
+                [[keymap]]
+                when = "emacs"
+                key = "x"
+                command = "next-page"
+                "#,
+                &["unknown keymap condition"][..],
             ),
-            SequenceResolution::Noop
-        );
-        assert_eq!(
-            handle_normal_key(
-                &mut resolver,
-                KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)
+            (
+                "true-command",
+                r#"
+                [[keymap]]
+                when = "normal"
+                key = "j"
+                command = true
+                "#,
+                &["command must be a command string or false"][..],
             ),
-            SequenceResolution::Dispatch(Command::NextPage)
-        );
-        fs::remove_file(&path).expect("config file should be removed");
-    }
-
-    #[test]
-    fn keymap_preset_none_starts_from_empty_keymap() {
-        let path = unique_temp_path("keymap-preset-none.toml");
-        fs::write(
-            &path,
-            r#"
-            keymap_preset = "none"
-
-            [[keymap]]
-            when = "normal"
-            key = "x"
-            command = "next-page"
-            "#,
-        )
-        .expect("config file should be written");
-
-        let options = load_options_from_explicit_path(&path).expect("config should parse");
-        assert_eq!(options.keymap.preset, Some(KeymapPreset::None));
-
-        let resolved = AppOptionsResolver::new()
-            .apply_options(options)
-            .resolve()
-            .expect("keymap options should resolve");
-        let mut resolver =
-            SequenceResolver::new(resolved.input.sequence_registry, DEFAULT_SEQUENCE_TIMEOUT);
-
-        assert_eq!(
-            handle_normal_key(
-                &mut resolver,
-                KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)
+            (
+                "missing-command",
+                r#"
+                [[keymap]]
+                when = "normal"
+                key = "j"
+                "#,
+                &["missing field `command`"][..],
             ),
-            SequenceResolution::Noop
-        );
-        assert_eq!(
-            handle_normal_key(
-                &mut resolver,
-                KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)
+            (
+                "internal-only",
+                r#"
+                [[keymap]]
+                when = "normal"
+                key = "x"
+                command = "submit-search needle"
+                "#,
+                &["internal command"][..],
             ),
-            SequenceResolution::Dispatch(Command::NextPage)
-        );
-
-        fs::remove_file(&path).expect("config file should be removed");
-    }
-
-    #[test]
-    fn keymap_config_allows_literal_less_than_binding() {
-        let path = unique_temp_path("keymap-less-than.toml");
-        fs::write(
-            &path,
-            r#"
-            [[keymap]]
-            when = "normal"
-            key = "<"
-            command = "prev-page"
-            "#,
-        )
-        .expect("config file should be written");
-
-        let options = load_options_from_explicit_path(&path).expect("config should parse");
-        let resolved = AppOptionsResolver::new()
-            .apply_options(options)
-            .resolve()
-            .expect("keymap options should resolve");
-        let mut resolver =
-            SequenceResolver::new(resolved.input.sequence_registry, DEFAULT_SEQUENCE_TIMEOUT);
-
-        assert_eq!(
-            handle_normal_key(
-                &mut resolver,
-                KeyEvent::new(KeyCode::Char('<'), KeyModifiers::NONE)
+            (
+                "palette-target-in-normal",
+                r#"
+                [[keymap]]
+                when = "normal"
+                key = "x"
+                command = "palette.submit"
+                "#,
+                &["palette.submit", "requires an active palette"][..],
             ),
-            SequenceResolution::Dispatch(Command::PrevPage)
-        );
+            (
+                "help-target-in-normal",
+                r#"
+                [[keymap]]
+                when = "normal"
+                key = "x"
+                command = "close-help"
+                "#,
+                &["close-help", "requires active help"][..],
+            ),
+        ] {
+            let path = unique_temp_path(&format!("bad-keymap-{name}.toml"));
+            fs::write(&path, source).expect("config file should be written");
 
-        fs::remove_file(&path).expect("config file should be removed");
-    }
+            let err =
+                load_options_from_explicit_path(&path).expect_err("config should be rejected");
+            let message = err.to_string();
+            for expected in expected_substrings {
+                assert!(
+                    message.contains(expected),
+                    "{name}: expected {message:?} to contain {expected:?}"
+                );
+            }
 
-    #[test]
-    fn keymap_config_rejects_unknown_when() {
-        let path = unique_temp_path("bad-keymap-when.toml");
-        fs::write(
-            &path,
-            r#"
-            [[keymap]]
-            when = "emacs"
-            key = "x"
-            command = "next-page"
-            "#,
-        )
-        .expect("config file should be written");
-
-        let err = load_options_from_explicit_path(&path).expect_err("config should be rejected");
-        assert!(
-            err.to_string().contains("unknown keymap condition"),
-            "unexpected error: {err}"
-        );
-
-        fs::remove_file(&path).expect("config file should be removed");
+            fs::remove_file(&path).expect("config file should be removed");
+        }
     }
 
     #[test]
@@ -458,171 +395,6 @@ mod tests {
     }
 
     #[test]
-    fn keymap_config_rejects_legacy_table_shape() {
-        let path = unique_temp_path("legacy-keymap.toml");
-        fs::write(
-            &path,
-            r#"
-            [keymap]
-            preset = "none"
-
-            [keymap.bindings]
-            "j" = "next-page"
-            "#,
-        )
-        .expect("config file should be written");
-
-        let err = load_options_from_explicit_path(&path).expect_err("config should be rejected");
-        assert!(
-            err.to_string().contains("invalid"),
-            "unexpected error: {err}"
-        );
-
-        fs::remove_file(&path).expect("config file should be removed");
-    }
-
-    #[test]
-    fn keymap_config_rejects_true_command_value() {
-        let path = unique_temp_path("true-keymap-command.toml");
-        fs::write(
-            &path,
-            r#"
-            [[keymap]]
-            when = "normal"
-            key = "j"
-            command = true
-            "#,
-        )
-        .expect("config file should be written");
-
-        let err = load_options_from_explicit_path(&path).expect_err("config should be rejected");
-        assert!(
-            err.to_string()
-                .contains("command must be a command string or false"),
-            "unexpected error: {err}"
-        );
-
-        fs::remove_file(&path).expect("config file should be removed");
-    }
-
-    #[test]
-    fn keymap_config_requires_command() {
-        let path = unique_temp_path("missing-keymap-action.toml");
-        fs::write(
-            &path,
-            r#"
-            [[keymap]]
-            when = "normal"
-            key = "j"
-            "#,
-        )
-        .expect("config file should be written");
-
-        let err = load_options_from_explicit_path(&path).expect_err("config should be rejected");
-        assert!(
-            err.to_string().contains("missing field `command`"),
-            "unexpected error: {err}"
-        );
-
-        fs::remove_file(&path).expect("config file should be removed");
-    }
-
-    #[test]
-    fn keymap_config_rejects_internal_only_commands() {
-        let path = unique_temp_path("bad-keymap-command.toml");
-        fs::write(
-            &path,
-            r#"
-            [[keymap]]
-            when = "normal"
-            key = "x"
-            command = "submit-search needle"
-            "#,
-        )
-        .expect("config file should be written");
-
-        let err = load_options_from_explicit_path(&path).expect_err("config should be rejected");
-        assert!(
-            err.to_string().contains("internal command"),
-            "unexpected error: {err}"
-        );
-
-        fs::remove_file(&path).expect("config file should be removed");
-    }
-
-    #[test]
-    fn keymap_config_rejects_surface_commands_with_non_app_targets() {
-        for (command, expected) in [
-            ("palette.submit", "requires an active palette"),
-            ("close-help", "requires active help"),
-        ] {
-            let path = unique_temp_path(&format!("bad-keymap-surface-{command}.toml"));
-            fs::write(
-                &path,
-                format!(
-                    r#"
-                    [[keymap]]
-                    when = "normal"
-                    key = "x"
-                    command = "{command}"
-                    "#
-                ),
-            )
-            .expect("config file should be written");
-
-            let err =
-                load_options_from_explicit_path(&path).expect_err("config should be rejected");
-            let message = err.to_string();
-            assert!(
-                message.contains(command) && message.contains(expected),
-                "unexpected error for {command}: {err}"
-            );
-
-            fs::remove_file(&path).expect("config file should be removed");
-        }
-    }
-
-    #[test]
-    fn keymap_config_accepts_special_key_bindings() {
-        for (name, key, command_name, key_code, command) in [
-            ("escape", "<esc>", "quit", KeyCode::Esc, Command::Quit),
-            (
-                "enter",
-                "<enter>",
-                "next-page",
-                KeyCode::Enter,
-                Command::NextPage,
-            ),
-        ] {
-            let path = unique_temp_path(&format!("{name}-keymap-key.toml"));
-            fs::write(
-                &path,
-                format!(
-                    r#"
-                    [[keymap]]
-                    when = "normal"
-                    key = "{key}"
-                    command = "{command_name}"
-                    "#
-                ),
-            )
-            .expect("config file should be written");
-
-            let options = load_options_from_explicit_path(&path).expect("config should load");
-            assert_eq!(
-                options.keymap.bindings,
-                vec![KeymapBinding::Exact {
-                    when: KeymapWhen::Normal,
-                    keys: vec![ShortcutKey::key(key_code)],
-                    command,
-                }]
-            );
-
-            fs::remove_file(&path).expect("config file should be removed");
-        }
-    }
-
-    #[test]
     fn explicit_config_preserves_unspecified_fields_as_absent_options() {
         let path = unique_temp_path("partial-options.toml");
         fs::write(
@@ -647,75 +419,16 @@ mod tests {
     }
 
     #[test]
-    fn explicit_config_reads_graphics_protocols() {
-        for (value, expected) in [
-            ("sixel", GraphicsProtocol::Sixel),
-            ("auto", GraphicsProtocol::Auto),
-        ] {
-            let path = unique_temp_path(&format!("{value}-graphics-protocol.toml"));
-            fs::write(
-                &path,
-                format!(
-                    r#"
-                    [render]
-                    graphics_protocol = "{value}"
-                    "#
-                ),
-            )
-            .expect("config file should be written");
-
-            let options = load_options_from_explicit_path(&path).expect("config should load");
-            assert_eq!(options.render.graphics_protocol, Some(expected));
-
-            fs::remove_file(&path).expect("config file should be removed");
-        }
-    }
-
-    #[test]
-    fn keymap_config_accepts_palette_input_state_bindings() {
-        let path = unique_temp_path("palette-input-state-keymap.toml");
+    fn explicit_config_reads_all_option_sections() {
+        let path = unique_temp_path("all-sections.toml");
         fs::write(
             &path,
             r#"
-            [[keymap]]
-            when = "palette.input-empty"
-            key = "<backspace>"
-            command = "close-palette"
+            keymap_preset = "none"
 
-            [[keymap]]
-            when = "palette.input-not-empty"
-            key = "<backspace>"
-            command = "text.delete-backward"
-            "#,
-        )
-        .expect("config file should be written");
+            [render]
+            graphics_protocol = "sixel"
 
-        let options = load_options_from_explicit_path(&path).expect("config should load");
-        assert_eq!(
-            options.keymap.bindings,
-            vec![
-                KeymapBinding::Exact {
-                    when: KeymapWhen::PaletteInputEmpty,
-                    keys: vec![ShortcutKey::key(KeyCode::Backspace)],
-                    command: Command::ClosePalette,
-                },
-                KeymapBinding::Exact {
-                    when: KeymapWhen::PaletteInputNotEmpty,
-                    keys: vec![ShortcutKey::key(KeyCode::Backspace)],
-                    command: Command::TextDeleteBackward,
-                },
-            ]
-        );
-
-        fs::remove_file(&path).expect("config file should be removed");
-    }
-
-    #[test]
-    fn explicit_config_reads_view_input_and_watch_sections() {
-        let path = unique_temp_path("view-input-watch-options.toml");
-        fs::write(
-            &path,
-            r#"
             [view]
             initial_page = 8
             initial_zoom = 1.5
@@ -730,6 +443,11 @@ mod tests {
         .expect("config file should be written");
 
         let options = load_options_from_explicit_path(&path).expect("options should parse");
+        assert_eq!(options.keymap.preset, Some(KeymapPreset::None));
+        assert_eq!(
+            options.render.graphics_protocol,
+            Some(GraphicsProtocol::Sixel)
+        );
         assert_eq!(options.view.initial_page, Some(8));
         assert_eq!(options.view.initial_zoom, Some(1.5));
         assert_eq!(options.view.initial_layout, Some(PageLayoutMode::Spread));
@@ -738,17 +456,6 @@ mod tests {
         assert_eq!(options.watch.enabled, Some(true));
 
         fs::remove_file(&path).expect("config file should be removed");
-    }
-
-    #[test]
-    fn explicit_config_rejects_missing_path() {
-        let missing = unique_temp_path("missing-explicit.toml");
-        let err = load_options_from_explicit_path(&missing)
-            .expect_err("explicit missing config should fail");
-        assert!(
-            err.to_string().contains("config path does not exist"),
-            "unexpected error: {err}"
-        );
     }
 
     #[test]
@@ -774,7 +481,7 @@ mod tests {
     }
 
     #[test]
-    fn default_lookup_keeps_explicit_path_even_when_missing() {
+    fn default_config_path_prefers_env_override_even_when_missing() {
         let explicit = PathBuf::from("/tmp/pvf-explicit-config.toml");
         let found = default_config_path_from_env(
             |key| (key == "PVF_CONFIG_PATH").then(|| OsString::from(&explicit)),

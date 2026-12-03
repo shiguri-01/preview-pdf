@@ -379,41 +379,25 @@ mod tests {
     use super::PanOffset;
 
     #[test]
-    fn pan_pixel_bounds_cap_cells_before_signed_overflow() {
-        let mut pan = PanOffset {
+    fn pan_offset_clamps_bounds_and_saturates_origin() {
+        let mut max_pan = PanOffset {
             cells_x: i32::MAX,
             cells_y: i32::MAX,
         };
+        max_pan.clamp_to_pixel_bounds(u32::MAX, u32::MAX, 1, 1);
+        assert_eq!(max_pan.cells_x, i32::MAX);
+        assert_eq!(max_pan.cells_y, i32::MAX);
+        assert_eq!(
+            max_pan.pixel_origin(u32::MAX, u32::MAX, 3, 3),
+            (u32::MAX, u32::MAX)
+        );
 
-        pan.clamp_to_pixel_bounds(u32::MAX, u32::MAX, 1, 1);
-
-        assert_eq!(pan.cells_x, i32::MAX);
-        assert_eq!(pan.cells_y, i32::MAX);
-    }
-
-    #[test]
-    fn pan_pixel_origin_saturates_before_unsigned_overflow() {
-        let pan = PanOffset {
-            cells_x: i32::MAX,
-            cells_y: i32::MAX,
-        };
-
-        let origin = pan.pixel_origin(u32::MAX, u32::MAX, 3, 3);
-
-        assert_eq!(origin, (u32::MAX, u32::MAX));
-    }
-
-    #[test]
-    fn pan_pixel_bounds_clamp_negative_cells_to_zero() {
-        let mut pan = PanOffset {
+        let mut negative_pan = PanOffset {
             cells_x: -1,
             cells_y: -2,
         };
-
-        pan.clamp_to_pixel_bounds(100, 200, 10, 20);
-        let origin = pan.pixel_origin(100, 200, 10, 20);
-
-        assert_eq!(pan, PanOffset::default());
-        assert_eq!(origin, (0, 0));
+        negative_pan.clamp_to_pixel_bounds(100, 200, 10, 20);
+        assert_eq!(negative_pan, PanOffset::default());
+        assert_eq!(negative_pan.pixel_origin(100, 200, 10, 20), (0, 0));
     }
 }

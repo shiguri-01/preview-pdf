@@ -200,15 +200,14 @@ fn resolve_options(options: AppOptions) -> ResolvedAppOptions {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
+    use crate::app::scale::ZOOM_MAX;
     use crate::app::{PageLayoutMode, SpreadCoverPolicy, SpreadDirection};
     use crate::input::sequence::DEFAULT_SEQUENCE_TIMEOUT;
 
     use crate::config::{AppOptions, RenderOptions, ViewOptions, WatchOptions};
     use crate::presenter::GraphicsProtocol;
 
-    use super::AppOptionsResolver;
+    use super::{AppOptionsResolver, EventLoopPolicy, RenderPolicy, ViewPolicy, WatchPolicy};
 
     #[test]
     fn no_option_sources_resolve_to_builtin_defaults() {
@@ -216,15 +215,15 @@ mod tests {
             .resolve()
             .expect("no sources should resolve");
 
-        assert_eq!(resolved.render, super::RenderPolicy::default());
-        assert_eq!(resolved.view, super::ViewPolicy::default());
-        assert_eq!(resolved.event_loop, super::EventLoopPolicy::default());
-        assert_eq!(resolved.watch, super::WatchPolicy::default());
+        assert_eq!(resolved.render, RenderPolicy::default());
+        assert_eq!(resolved.view, ViewPolicy::default());
+        assert_eq!(resolved.event_loop, EventLoopPolicy::default());
+        assert_eq!(resolved.watch, WatchPolicy::default());
         assert_eq!(resolved.input.sequence_timeout, DEFAULT_SEQUENCE_TIMEOUT);
     }
 
     #[test]
-    fn option_layers_preserve_supported_values_and_apply_later_overrides() {
+    fn later_option_layers_override_earlier_values_and_ignore_absent_fields() {
         let resolved = AppOptionsResolver::new()
             .apply_options(AppOptions {
                 render: RenderOptions {
@@ -253,11 +252,14 @@ mod tests {
             Some(GraphicsProtocol::Auto)
         );
         assert!(!resolved.watch.enabled);
-        assert_eq!(resolved.watch.settle_delay, Duration::from_millis(500));
+        assert_eq!(
+            resolved.watch.settle_delay,
+            WatchPolicy::default().settle_delay
+        );
     }
 
     #[test]
-    fn keymap_layers_preserve_unrelated_bindings_and_apply_later_overrides_and_unbinds() {
+    fn keymap_layers_merge_overrides_and_unbinds() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
         use crate::command::Command;
@@ -313,7 +315,7 @@ mod tests {
     }
 
     #[test]
-    fn resolver_applies_defaults_and_sanitizes_without_file_source() {
+    fn resolver_clamps_out_of_range_view_options_and_applies_defaults() {
         let options = AppOptions {
             render: RenderOptions {
                 graphics_protocol: None,
@@ -336,16 +338,17 @@ mod tests {
             .resolve()
             .expect("options should resolve");
 
-        assert_eq!(resolved.render.worker_threads, 3);
-        assert_eq!(resolved.event_loop, super::EventLoopPolicy::default());
-        assert_eq!(resolved.render.max_render_scale, 2.5);
-        assert_eq!(resolved.render.graphics_protocol, None);
+        assert_eq!(resolved.render, RenderPolicy::default());
+        assert_eq!(resolved.event_loop, EventLoopPolicy::default());
         assert_eq!(resolved.view.initial_page_index, 0);
-        assert_eq!(resolved.view.initial_zoom, 4.0);
+        assert_eq!(resolved.view.initial_zoom, ZOOM_MAX);
         assert_eq!(resolved.view.initial_layout, PageLayoutMode::Spread);
         assert_eq!(resolved.view.spread_direction, SpreadDirection::Rtl);
         assert_eq!(resolved.view.spread_cover, SpreadCoverPolicy::Cover);
         assert!(resolved.watch.enabled);
-        assert_eq!(resolved.watch.settle_delay, Duration::from_millis(500));
+        assert_eq!(
+            resolved.watch.settle_delay,
+            WatchPolicy::default().settle_delay
+        );
     }
 }

@@ -573,7 +573,7 @@ mod tests {
     }
 
     #[test]
-    fn cold_start_initial_preview_plan_is_disabled_after_first_image() {
+    fn cold_start_initial_preview_plan_applies_only_on_uncached_cold_start() {
         let slots = VisiblePageSlots {
             anchor_page: 0,
             trailing_page: None,
@@ -581,57 +581,23 @@ mod tests {
             right_page: None,
         };
 
-        let preview =
-            cold_start_initial_preview_plan(true, true, 7, slots, PageLayoutMode::Single, 1.0);
-
-        assert_eq!(preview, None);
-    }
-
-    #[test]
-    fn cold_start_initial_preview_plan_is_available_before_first_image() {
-        let slots = VisiblePageSlots {
-            anchor_page: 0,
-            trailing_page: None,
-            left_page: Some(0),
-            right_page: None,
-        };
-
-        let preview =
-            cold_start_initial_preview_plan(true, false, 7, slots, PageLayoutMode::Single, 1.0);
-
-        assert!(preview.is_some());
-    }
-
-    #[test]
-    fn cold_start_initial_preview_plan_stays_available_until_current_frame_is_cached() {
-        let slots = VisiblePageSlots {
-            anchor_page: 0,
-            trailing_page: Some(1),
-            left_page: Some(0),
-            right_page: Some(1),
-        };
-
-        let preview =
-            cold_start_initial_preview_plan(true, false, 7, slots, PageLayoutMode::Spread, 1.0)
-                .expect("spread cold start should include preview pages");
-
-        assert_eq!(preview.page_keys.len(), 2);
-        assert_eq!(preview.page_keys[0], RenderedPageKey::new(7, 0, 0.25));
-        assert_eq!(preview.page_keys[1], RenderedPageKey::new(7, 1, 0.25));
-    }
-
-    #[test]
-    fn cold_start_initial_preview_plan_is_disabled_after_navigation_begins() {
-        let slots = VisiblePageSlots {
-            anchor_page: 0,
-            trailing_page: None,
-            left_page: Some(0),
-            right_page: None,
-        };
-
-        let preview =
-            cold_start_initial_preview_plan(false, false, 7, slots, PageLayoutMode::Single, 1.0);
-
-        assert_eq!(preview, None);
+        assert!(
+            cold_start_initial_preview_plan(true, false, 7, slots, PageLayoutMode::Single, 1.0)
+                .is_some()
+        );
+        for (is_cold_start, current_cached) in [(true, true), (false, false), (false, true)] {
+            assert_eq!(
+                cold_start_initial_preview_plan(
+                    is_cold_start,
+                    current_cached,
+                    7,
+                    slots,
+                    PageLayoutMode::Single,
+                    1.0,
+                ),
+                None,
+                "case ({is_cold_start}, {current_cached})"
+            );
+        }
     }
 }

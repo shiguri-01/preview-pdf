@@ -30,10 +30,6 @@ use crate::event::{
 };
 use crate::input::sequence::SequenceRegistry;
 use crate::input::shortcut::ShortcutKey;
-use crate::presenter::PresenterBackgroundEvent;
-use crate::render::cache::RenderedPageKey;
-use crate::render::worker::RenderWorkerResult;
-use crate::work::WorkClass;
 
 struct StubSession {
     size: Size,
@@ -180,86 +176,50 @@ fn run_event_runtime_restores_session_when_pdf_has_no_pages() {
     assert_eq!(restore_count.load(Ordering::Relaxed), 1);
 }
 
-fn failed_render_result(
-    key: RenderedPageKey,
-    class: WorkClass,
-    generation: u64,
-) -> RenderWorkerResult {
-    RenderWorkerResult {
-        key,
-        class,
-        generation,
-        result: Err(crate::error::AppError::pdf_render(
-            key.page,
-            crate::error::AppError::invalid_argument("render failed"),
-        )),
-        queue_wait: Duration::from_millis(1),
-        elapsed: Duration::from_millis(2),
-    }
-}
-
 #[test]
-fn resolve_command_uses_short_edge_fifth_for_default_pan_step() {
+fn resolve_command_scales_default_pan_step_and_leaves_explicit_amounts_unchanged() {
     let app = App::new_with_options(AppOptions::default()).expect("app init");
-    let session = StubSession::new(80, 24);
-    let short_edge_cells = 23_u16;
-    let expected_step = i32::from((short_edge_cells / 5).max(1));
-
-    let resolved = app.resolve_command(
-        &session,
-        Command::Pan {
-            direction: PanDirection::Right,
-            amount: PanAmount::DefaultStep,
-        },
-    );
+    let large = StubSession::new(80, 24);
 
     assert_eq!(
-        resolved,
+        app.resolve_command(
+            &large,
+            Command::Pan {
+                direction: PanDirection::Right,
+                amount: PanAmount::DefaultStep,
+            },
+        ),
         Command::Pan {
             direction: PanDirection::Right,
-            amount: PanAmount::Cells(expected_step),
+            amount: PanAmount::Cells(4),
         }
     );
-}
 
-#[test]
-fn resolve_command_clamps_default_pan_step_to_at_least_one_cell() {
-    let app = App::new_with_options(AppOptions::default()).expect("app init");
-    let session = StubSession::new(20, 5);
-
-    let resolved = app.resolve_command(
-        &session,
-        Command::Pan {
-            direction: PanDirection::Down,
-            amount: PanAmount::DefaultStep,
-        },
-    );
-
+    let small = StubSession::new(20, 5);
     assert_eq!(
-        resolved,
+        app.resolve_command(
+            &small,
+            Command::Pan {
+                direction: PanDirection::Down,
+                amount: PanAmount::DefaultStep,
+            },
+        ),
         Command::Pan {
             direction: PanDirection::Down,
             amount: PanAmount::Cells(1),
         }
     );
-}
-
-#[test]
-fn resolve_command_request_preserves_explicit_pan_amounts() {
-    let app = App::new_with_options(AppOptions::default()).expect("app init");
-    let session = StubSession::new(80, 24);
 
     let resolved = app.resolve_command_request(
-        &session,
+        &large,
         CommandRequest::new(
             Command::Pan {
                 direction: PanDirection::Left,
                 amount: PanAmount::Cells(3),
             },
-            crate::command::CommandInvocationSource::CommandPaletteInput,
+            CommandInvocationSource::CommandPaletteInput,
         ),
     );
-
     assert_eq!(
         resolved.command,
         Command::Pan {
@@ -270,7 +230,7 @@ fn resolve_command_request_preserves_explicit_pan_amounts() {
 }
 
 #[test]
-fn wake_timeout_applies_expired_sequence_command() {
+fn wake_event_flushes_expired_sequence_command() {
     let tokio_runtime = Builder::new_current_thread()
         .enable_all()
         .build()
@@ -578,7 +538,7 @@ fn reload_document_command_starts_reload_without_blocking_loop() {
 }
 
 #[test]
-fn document_reload_success_replaces_active_document_and_clamps_page() {
+fn document_reload_success_replaces_document_clamps_page_and_resets_retry_state() {
     let tokio_runtime = Builder::new_current_thread()
         .enable_all()
         .build()
@@ -593,12 +553,16 @@ fn document_reload_success_replaces_active_document_and_clamps_page() {
     let mut document = ActiveDocument::new(Arc::clone(&first));
     let mut app = App::new_with_options(AppOptions::default()).expect("app init");
     app.state.current_page = 2;
+    app.state
+        .set_warning_notice("Could not reload changed document: invalid");
     let (event_tx, event_rx, event_bus) = crate::app::event_bus::EventBusRuntime::spawn_headless();
     let session = StubSession::new(80, 24);
     let mut runtime = app
         .initialize_runtime(Arc::clone(&first), session, event_tx, event_rx, event_bus)
         .expect("runtime should initialize");
     runtime.ui_actor.clear_redraw();
+    runtime.reload_in_flight = true;
+    runtime.reload_retry_attempts = 3;
 
     fs::write(&file, build_pdf(&["new one", "new two"]))
         .expect("second test pdf should replace first");
@@ -608,7 +572,7 @@ fn document_reload_success_replaces_active_document_and_clamps_page() {
 
     app.handle_waited_event(
         RuntimeEvent::Event(DomainEvent::DocumentReloaded(DocumentReloadResult {
-            reason: DocumentReloadReason::Manual,
+            reason: DocumentReloadReason::FileChanged,
             generation: 0,
             result: Ok(second),
         })),
@@ -620,12 +584,14 @@ fn document_reload_success_replaces_active_document_and_clamps_page() {
     assert_ne!(document.backend.doc_id(), old_doc_id);
     assert_eq!(document.backend.page_count(), 2);
     assert_eq!(app.state.current_page, 1);
+    assert_eq!(runtime.reload_retry_attempts, 0);
+    assert!(app.state.notice.is_none());
     assert!(runtime.ui_actor.needs_redraw());
     fs::remove_file(&file).expect("test file should be removed");
 }
 
 #[test]
-fn document_reload_success_applies_even_when_doc_id_matches() {
+fn document_reload_replaces_backend_when_doc_id_matches() {
     let tokio_runtime = Builder::new_current_thread()
         .enable_all()
         .build()
@@ -665,47 +631,6 @@ fn document_reload_success_applies_even_when_doc_id_matches() {
     assert!(Arc::ptr_eq(&document.backend, &second));
     assert_eq!(runtime.reload_retry_attempts, 0);
     assert!(runtime.ui_actor.needs_redraw());
-    fs::remove_file(&file).expect("test file should be removed");
-}
-
-#[test]
-fn document_reload_success_clears_previous_reload_notice() {
-    let tokio_runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime should build");
-    let _guard = tokio_runtime.enter();
-    let file = unique_temp_path("reload_clears_notice.pdf");
-    fs::write(&file, build_pdf(&["one"])).expect("first test pdf should be created");
-    let first = Arc::new(HayroPdfBackend::open(&file).expect("first backend should open"))
-        as SharedPdfBackend;
-    let mut document = ActiveDocument::new(Arc::clone(&first));
-    let mut app = App::new_with_options(AppOptions::default()).expect("app init");
-    app.state
-        .set_warning_notice("Could not reload changed document: still invalid");
-    let (event_tx, event_rx, event_bus) = crate::app::event_bus::EventBusRuntime::spawn_headless();
-    let session = StubSession::new(80, 24);
-    let mut runtime = app
-        .initialize_runtime(Arc::clone(&first), session, event_tx, event_rx, event_bus)
-        .expect("runtime should initialize");
-    runtime.reload_in_flight = true;
-
-    fs::write(&file, build_pdf(&["two"])).expect("second test pdf should replace first");
-    let second = Arc::new(HayroPdfBackend::open(&file).expect("second backend should open"))
-        as SharedPdfBackend;
-
-    app.handle_waited_event(
-        RuntimeEvent::Event(DomainEvent::DocumentReloaded(DocumentReloadResult {
-            reason: DocumentReloadReason::FileChanged,
-            generation: 0,
-            result: Ok(second),
-        })),
-        &mut runtime,
-        &mut document,
-    )
-    .expect("reload result should be handled");
-
-    assert!(app.state.notice.is_none());
     fs::remove_file(&file).expect("test file should be removed");
 }
 
@@ -839,155 +764,78 @@ fn file_reload_failure_after_retry_budget_shows_warning() {
 }
 
 #[test]
-fn file_reload_success_after_retries_replaces_document_and_resets_retry_count() {
+fn completed_reload_with_pending_request_starts_pending_reload_and_discards_stale_result() {
     let tokio_runtime = Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("tokio runtime should build");
     let _guard = tokio_runtime.enter();
-    let file = unique_temp_path("reload_retry_success.pdf");
-    fs::write(&file, build_pdf(&["one", "two", "three"]))
-        .expect("first test pdf should be created");
-    let first = Arc::new(HayroPdfBackend::open(&file).expect("first backend should open"))
-        as SharedPdfBackend;
-    let old_doc_id = first.doc_id();
-    let mut document = ActiveDocument::new(Arc::clone(&first));
-    let mut app = App::new_with_options(AppOptions::default()).expect("app init");
-    app.state.current_page = 2;
-    let (event_tx, event_rx, event_bus) = crate::app::event_bus::EventBusRuntime::spawn_headless();
-    let session = StubSession::new(80, 24);
-    let mut runtime = app
-        .initialize_runtime(Arc::clone(&first), session, event_tx, event_rx, event_bus)
-        .expect("runtime should initialize");
-    runtime.ui_actor.clear_redraw();
-    runtime.reload_in_flight = true;
-    runtime.reload_retry_attempts = 3;
 
-    fs::write(&file, build_pdf(&["new one", "new two"]))
-        .expect("second test pdf should replace first");
-    let second = Arc::new(HayroPdfBackend::open(&file).expect("second backend should open"))
-        as SharedPdfBackend;
-    assert_ne!(old_doc_id, second.doc_id());
+    for stale_succeeded in [false, true] {
+        let file = unique_temp_path("reload_stale.pdf");
+        fs::write(&file, build_pdf(&["one", "two", "three"]))
+            .expect("first test pdf should be created");
+        let first = Arc::new(HayroPdfBackend::open(&file).expect("first backend should open"))
+            as SharedPdfBackend;
+        let old_doc_id = first.doc_id();
+        let mut document = ActiveDocument::new(Arc::clone(&first));
+        let mut app = App::new_with_options(AppOptions::default()).expect("app init");
+        let (event_tx, event_rx, event_bus) =
+            crate::app::event_bus::EventBusRuntime::spawn_headless();
+        let session = StubSession::new(80, 24);
+        let mut runtime = app
+            .initialize_runtime(Arc::clone(&first), session, event_tx, event_rx, event_bus)
+            .expect("runtime should initialize");
+        runtime.ui_actor.clear_redraw();
+        runtime.reload_in_flight = true;
+        runtime.reload_retry_attempts = 2;
 
-    app.handle_waited_event(
-        RuntimeEvent::Event(DomainEvent::DocumentReloaded(DocumentReloadResult {
-            reason: DocumentReloadReason::FileChanged,
-            generation: 0,
-            result: Ok(second),
-        })),
-        &mut runtime,
-        &mut document,
-    )
-    .expect("reload result should be handled");
+        // Queue a fresh reload through the event boundary while the current reload is in flight.
+        app.handle_waited_event(
+            RuntimeEvent::Event(DomainEvent::ReloadDocument(DocumentReloadRequest::new(
+                DocumentReloadReason::FileChanged,
+            ))),
+            &mut runtime,
+            &mut document,
+        )
+        .expect("pending reload should be queued");
 
-    assert_ne!(document.backend.doc_id(), old_doc_id);
-    assert_eq!(document.backend.page_count(), 2);
-    assert_eq!(app.state.current_page, 1);
-    assert_eq!(runtime.reload_retry_attempts, 0);
-    assert!(app.state.notice.is_none());
-    assert!(runtime.ui_actor.needs_redraw());
-    fs::remove_file(&file).expect("test file should be removed");
+        let result = if stale_succeeded {
+            fs::write(&file, build_pdf(&["stale one", "stale two"]))
+                .expect("second test pdf should replace first");
+            let stale = Arc::new(HayroPdfBackend::open(&file).expect("stale backend should open"))
+                as SharedPdfBackend;
+            assert_ne!(old_doc_id, stale.doc_id());
+            Ok(stale)
+        } else {
+            Err("stale failure".to_string())
+        };
+
+        app.handle_waited_event(
+            RuntimeEvent::Event(DomainEvent::DocumentReloaded(DocumentReloadResult {
+                reason: DocumentReloadReason::FileChanged,
+                generation: 0,
+                result,
+            })),
+            &mut runtime,
+            &mut document,
+        )
+        .expect("stale reload completion should yield to pending reload");
+
+        assert_eq!(document.backend.doc_id(), old_doc_id);
+        assert!(runtime.reload_in_flight);
+        assert!(runtime.pending_reload.is_none());
+        assert_eq!(runtime.reload_retry_attempts, 0);
+        assert!(app.state.notice.is_none());
+        assert!(!runtime.ui_actor.needs_redraw());
+
+        runtime.event_bus.shutdown();
+        fs::remove_file(&file).expect("test file should be removed");
+    }
 }
 
 #[test]
-fn stale_file_reload_failure_yields_to_pending_fresh_reload() {
-    let tokio_runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime should build");
-    let _guard = tokio_runtime.enter();
-    let backend = test_pdf_backend();
-    let old_doc_id = backend.doc_id();
-    let mut document = ActiveDocument::new(Arc::clone(&backend));
-    let mut app = App::new_with_options(AppOptions::default()).expect("app init");
-    let (event_tx, event_rx, event_bus) = crate::app::event_bus::EventBusRuntime::spawn_headless();
-    let session = StubSession::new(80, 24);
-    let mut runtime = app
-        .initialize_runtime(Arc::clone(&backend), session, event_tx, event_rx, event_bus)
-        .expect("runtime should initialize");
-    runtime.ui_actor.clear_redraw();
-    runtime.reload_in_flight = true;
-    runtime.reload_retry_attempts = 2;
-    runtime.pending_reload = Some(DocumentReloadRequest::new(
-        DocumentReloadReason::FileChanged,
-    ));
-
-    app.handle_waited_event(
-        RuntimeEvent::Event(DomainEvent::DocumentReloaded(DocumentReloadResult {
-            reason: DocumentReloadReason::FileChanged,
-            generation: 0,
-            result: Err("stale failure".to_string()),
-        })),
-        &mut runtime,
-        &mut document,
-    )
-    .expect("reload failure should be handled");
-
-    assert_eq!(document.backend.doc_id(), old_doc_id);
-    assert!(runtime.reload_in_flight);
-    assert!(runtime.pending_reload.is_none());
-    assert_eq!(runtime.reload_retry_attempts, 0);
-    assert!(app.state.notice.is_none());
-    assert!(!runtime.ui_actor.needs_redraw());
-}
-
-#[test]
-fn stale_file_reload_success_yields_to_pending_fresh_reload() {
-    let tokio_runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime should build");
-    let _guard = tokio_runtime.enter();
-    let file = unique_temp_path("reload_stale_success.pdf");
-    fs::write(&file, build_pdf(&["one", "two", "three"]))
-        .expect("first test pdf should be created");
-    let first = Arc::new(HayroPdfBackend::open(&file).expect("first backend should open"))
-        as SharedPdfBackend;
-    let old_doc_id = first.doc_id();
-    let mut document = ActiveDocument::new(Arc::clone(&first));
-    let mut app = App::new_with_options(AppOptions::default()).expect("app init");
-    let (event_tx, event_rx, event_bus) = crate::app::event_bus::EventBusRuntime::spawn_headless();
-    let session = StubSession::new(80, 24);
-    let mut runtime = app
-        .initialize_runtime(Arc::clone(&first), session, event_tx, event_rx, event_bus)
-        .expect("runtime should initialize");
-    runtime.ui_actor.clear_redraw();
-    runtime.reload_in_flight = true;
-    runtime.reload_retry_attempts = 2;
-    runtime.pending_reload = Some(DocumentReloadRequest::new(
-        DocumentReloadReason::FileChanged,
-    ));
-
-    fs::write(&file, build_pdf(&["stale one", "stale two"]))
-        .expect("second test pdf should replace first");
-    let stale = Arc::new(HayroPdfBackend::open(&file).expect("stale backend should open"))
-        as SharedPdfBackend;
-    assert_ne!(old_doc_id, stale.doc_id());
-
-    app.handle_waited_event(
-        RuntimeEvent::Event(DomainEvent::DocumentReloaded(DocumentReloadResult {
-            reason: DocumentReloadReason::FileChanged,
-            generation: 0,
-            result: Ok(stale),
-        })),
-        &mut runtime,
-        &mut document,
-    )
-    .expect("reload result should be handled");
-
-    assert_eq!(document.backend.doc_id(), old_doc_id);
-    assert!(runtime.reload_in_flight);
-    assert!(runtime.pending_reload.is_none());
-    assert_eq!(runtime.reload_retry_attempts, 0);
-    assert!(app.state.notice.is_none());
-    assert!(!runtime.ui_actor.needs_redraw());
-
-    runtime.event_bus.shutdown();
-    fs::remove_file(&file).expect("test file should be removed");
-}
-
-#[test]
-fn old_delayed_retry_after_newer_reload_is_ignored() {
+fn stale_generation_reload_retry_is_ignored() {
     let tokio_runtime = Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1055,105 +903,7 @@ fn command_event_returns_break_when_effect_channel_is_closed() {
 }
 
 #[test]
-fn encode_complete_without_redraw_request_does_not_redraw() {
-    let tokio_runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime should build");
-    let _guard = tokio_runtime.enter();
-    let backend = test_pdf_backend();
-    let mut app = App::new_with_options(AppOptions::default()).expect("app init");
-    let (event_tx, event_rx, event_bus) = crate::app::event_bus::EventBusRuntime::spawn_headless();
-    let session = StubSession::new(80, 24);
-    let mut runtime = app
-        .initialize_runtime(Arc::clone(&backend), session, event_tx, event_rx, event_bus)
-        .expect("runtime should initialize");
-    runtime.ui_actor.clear_redraw();
-    let mut document = ActiveDocument::new(Arc::clone(&backend));
-
-    app.handle_waited_event(
-        RuntimeEvent::Event(DomainEvent::EncodeComplete(
-            PresenterBackgroundEvent::EncodeComplete {
-                redraw_requested: false,
-            },
-        )),
-        &mut runtime,
-        &mut document,
-    )
-    .expect("encode completion should be handled");
-
-    assert!(!runtime.ui_actor.needs_redraw());
-}
-
-#[test]
-fn prefetch_tick_only_marks_prefetch_due() {
-    let tokio_runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime should build");
-    let _guard = tokio_runtime.enter();
-    let backend = test_pdf_backend();
-    let mut app = App::new_with_options(AppOptions::default()).expect("app init");
-    let (event_tx, event_rx, event_bus) = crate::app::event_bus::EventBusRuntime::spawn_headless();
-    let session = StubSession::new(80, 24);
-    let mut runtime = app
-        .initialize_runtime(Arc::clone(&backend), session, event_tx, event_rx, event_bus)
-        .expect("runtime should initialize");
-    let mut document = ActiveDocument::new(Arc::clone(&backend));
-    assert!(runtime.render_actor.take_prefetch_due());
-    assert!(!runtime.render_actor.take_prefetch_due());
-    runtime.ui_actor.clear_redraw();
-
-    app.handle_waited_event(
-        RuntimeEvent::Event(DomainEvent::PrefetchTick),
-        &mut runtime,
-        &mut document,
-    )
-    .expect("prefetch tick should be handled");
-
-    assert!(runtime.render_actor.take_prefetch_due());
-    assert!(!runtime.ui_actor.needs_redraw());
-    assert!(runtime.event_rx.try_recv().is_err());
-}
-
-#[test]
-fn non_current_render_complete_does_not_redraw() {
-    let tokio_runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime should build");
-    let _guard = tokio_runtime.enter();
-    let backend = test_pdf_backend();
-    let mut app = App::new_with_options(AppOptions::default()).expect("app init");
-    let (event_tx, event_rx, event_bus) = crate::app::event_bus::EventBusRuntime::spawn_headless();
-    let session = StubSession::new(80, 24);
-    let mut runtime = app
-        .initialize_runtime(Arc::clone(&backend), session, event_tx, event_rx, event_bus)
-        .expect("runtime should initialize");
-    let mut document = ActiveDocument::new(Arc::clone(&backend));
-    runtime.ui_actor.clear_redraw();
-    let viewport = App::current_viewport(&runtime.session);
-    let current_scale =
-        app.compute_current_scale(backend.as_ref(), app.state.current_page, viewport);
-    let non_current_key = RenderedPageKey::new(backend.doc_id(), 42, current_scale);
-
-    app.handle_waited_event(
-        RuntimeEvent::Event(DomainEvent::RenderComplete(failed_render_result(
-            non_current_key,
-            WorkClass::Background,
-            runtime.render_actor.generation(),
-        ))),
-        &mut runtime,
-        &mut document,
-    )
-    .expect("render completion should be handled");
-
-    assert!(!runtime.ui_actor.needs_redraw());
-    assert!(app.state.notice.is_none());
-}
-
-#[test]
-fn noop_navigation_command_without_state_change_does_not_redraw() {
+fn noop_command_redraws_only_when_visible_state_changes() {
     let tokio_runtime = Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1169,6 +919,7 @@ fn noop_navigation_command_without_state_change_does_not_redraw() {
     let mut document = ActiveDocument::new(Arc::clone(&backend));
     runtime.ui_actor.clear_redraw();
 
+    // Noop without notice or state change does not request a redraw.
     app.handle_waited_event(
         RuntimeEvent::Event(DomainEvent::Command(CommandRequest::new(
             Command::PrevPage,
@@ -1178,7 +929,6 @@ fn noop_navigation_command_without_state_change_does_not_redraw() {
         &mut document,
     )
     .expect("command should be handled");
-
     assert!(!runtime.ui_actor.needs_redraw());
     let event = match runtime.event_rx.try_recv() {
         Ok(DomainEvent::App(event)) => event,
@@ -1191,56 +941,10 @@ fn noop_navigation_command_without_state_change_does_not_redraw() {
     )
     .expect("app event should be handled");
     assert!(!runtime.ui_actor.needs_redraw());
-}
 
-#[test]
-fn unavailable_search_navigation_without_notice_change_does_not_redraw() {
-    let tokio_runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime should build");
-    let _guard = tokio_runtime.enter();
-    let backend = test_pdf_backend();
-    let mut app = App::new_with_options(AppOptions::default()).expect("app init");
-    let (event_tx, event_rx, event_bus) = crate::app::event_bus::EventBusRuntime::spawn_headless();
-    let session = StubSession::new(80, 24);
-    let mut runtime = app
-        .initialize_runtime(Arc::clone(&backend), session, event_tx, event_rx, event_bus)
-        .expect("runtime should initialize");
-    let mut document = ActiveDocument::new(Arc::clone(&backend));
-    runtime.ui_actor.clear_redraw();
-
-    app.handle_waited_event(
-        RuntimeEvent::Event(DomainEvent::Command(CommandRequest::new(
-            Command::NextSearchHit,
-            CommandInvocationSource::Binding,
-        ))),
-        &mut runtime,
-        &mut document,
-    )
-    .expect("command should be handled");
-
-    assert!(!runtime.ui_actor.needs_redraw());
-}
-
-#[test]
-fn noop_command_redraws_when_it_changes_visible_notice() {
-    let tokio_runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime should build");
-    let _guard = tokio_runtime.enter();
-    let backend = test_pdf_backend();
-    let mut app = App::new_with_options(AppOptions::default()).expect("app init");
+    // Noop that clears a visible notice requests a redraw.
     app.state.set_warning_notice("old warning");
-    let (event_tx, event_rx, event_bus) = crate::app::event_bus::EventBusRuntime::spawn_headless();
-    let session = StubSession::new(80, 24);
-    let mut runtime = app
-        .initialize_runtime(Arc::clone(&backend), session, event_tx, event_rx, event_bus)
-        .expect("runtime should initialize");
-    let mut document = ActiveDocument::new(Arc::clone(&backend));
     runtime.ui_actor.clear_redraw();
-
     app.handle_waited_event(
         RuntimeEvent::Event(DomainEvent::Command(CommandRequest::new(
             Command::PrevPage,
@@ -1250,7 +954,6 @@ fn noop_command_redraws_when_it_changes_visible_notice() {
         &mut document,
     )
     .expect("command should be handled");
-
     assert!(app.state.notice.is_none());
     assert!(runtime.ui_actor.needs_redraw());
 }

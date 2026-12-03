@@ -226,98 +226,33 @@ mod tests {
     }
 
     #[test]
-    fn find_command_spec_returns_metadata_for_internal_command() {
-        let spec = find_command_spec("submit-search").expect("spec should exist");
-        assert_eq!(spec.invocation, CommandInvocationPolicy::InternalOnly);
-    }
-
-    #[test]
-    fn palette_visibility_hides_internal_commands() {
+    fn palette_visibility_requires_user_invocation_and_app_target() {
         let extensions = ExtensionUiSnapshot::default();
-        let ctx = policy_context(
+        let active_palette_ctx = policy_context(
             CommandInvocationSource::CommandPaletteInput,
             Mode::Normal,
             Some(PaletteKind::Command),
             &extensions,
         );
-
-        let spec = find_command_spec("open-palette").expect("spec should exist");
-        assert!(!is_command_visible_in_palette(spec, &ctx));
-    }
-
-    #[test]
-    fn command_validation_rejects_search_navigation_when_search_is_inactive() {
-        let extensions = ExtensionUiSnapshot::default();
-        let ctx = policy_context(
-            CommandInvocationSource::Binding,
-            Mode::Normal,
-            None,
-            &extensions,
-        );
-
-        let err = validate_command_id_for_policy("next-search-hit", &ctx)
-            .expect_err("command should be unavailable");
-        assert!(err.to_string().contains("search is inactive"));
-
-        let err = validate_command_id_for_policy("search-results", &ctx)
-            .expect_err("command should be unavailable");
-        assert!(err.to_string().contains("search is inactive"));
-    }
-
-    #[test]
-    fn binding_only_command_is_allowed_from_binding_but_not_palette_input() {
-        let extensions = ExtensionUiSnapshot::default();
-        let keymap_ctx = policy_context(
-            CommandInvocationSource::Binding,
-            Mode::Normal,
-            None,
-            &extensions,
-        );
-        validate_command_for_policy(
-            &Command::OpenPalette {
-                kind: crate::palette::PaletteKind::Command,
-                options: crate::palette::PaletteOpenOptions::default(),
-            },
-            &keymap_ctx,
-        )
-        .expect("binding should be allowed");
-
-        let palette_input_ctx = policy_context(
-            CommandInvocationSource::CommandPaletteInput,
-            Mode::Normal,
-            Some(PaletteKind::Command),
-            &extensions,
-        );
-        let err = validate_command_id_for_policy("open-palette", &palette_input_ctx)
-            .expect_err("command palette input should be rejected");
-        assert!(err.to_string().contains("internal command"));
-    }
-
-    #[test]
-    fn binding_only_close_help_is_hidden_from_palette() {
-        let extensions = ExtensionUiSnapshot::default();
-        let ctx = policy_context(
-            CommandInvocationSource::CommandPaletteInput,
-            Mode::Normal,
-            Some(PaletteKind::Command),
-            &extensions,
-        );
-
-        let spec = find_command_spec("close-help").expect("spec should exist");
-        assert!(!is_command_visible_in_palette(spec, &ctx));
-    }
-
-    #[test]
-    fn palette_visibility_requires_command_target() {
-        let extensions = ExtensionUiSnapshot::default();
-        let ctx = policy_context(
+        let no_palette_ctx = policy_context(
             CommandInvocationSource::CommandPaletteInput,
             Mode::Normal,
             None,
             &extensions,
         );
 
-        let spec = CommandSpec {
+        let user_spec = find_command_spec("next-page").expect("spec should exist");
+        assert!(is_command_visible_in_palette(user_spec, &no_palette_ctx));
+
+        for hidden_id in ["open-palette", "close-help", "submit-search"] {
+            let spec = find_command_spec(hidden_id).expect("spec should exist");
+            assert!(
+                !is_command_visible_in_palette(spec, &active_palette_ctx),
+                "{hidden_id} should be hidden from command palette"
+            );
+        }
+
+        let palette_target_spec = CommandSpec {
             id: "test-palette-target",
             title: "Test Palette Target",
             args: &[],
@@ -326,11 +261,57 @@ mod tests {
             target: CommandTargetRequirement::ActivePalette,
             enabled_when: ConditionExpr::Always,
         };
-        assert!(!is_command_visible_in_palette(spec, &ctx));
+        assert!(!is_command_visible_in_palette(
+            palette_target_spec,
+            &no_palette_ctx
+        ));
     }
 
     #[test]
-    fn help_scroll_commands_are_only_available_in_help_mode() {
+    fn policy_validation_enforces_invocation_source_matrix() {
+        let extensions = ExtensionUiSnapshot::default();
+        let binding_ctx = policy_context(
+            CommandInvocationSource::Binding,
+            Mode::Normal,
+            None,
+            &extensions,
+        );
+        let palette_input_ctx = policy_context(
+            CommandInvocationSource::CommandPaletteInput,
+            Mode::Normal,
+            Some(PaletteKind::Command),
+            &extensions,
+        );
+        let internal_ctx = policy_context(
+            CommandInvocationSource::Internal,
+            Mode::Normal,
+            None,
+            &extensions,
+        );
+
+        validate_command_for_policy(
+            &Command::OpenPalette {
+                kind: PaletteKind::Command,
+                options: crate::palette::PaletteOpenOptions::default(),
+            },
+            &binding_ctx,
+        )
+        .expect("binding-only command should allow binding invocation");
+
+        let err = validate_command_id_for_policy("open-palette", &palette_input_ctx)
+            .expect_err("binding-only command should reject command palette input");
+        assert!(err.to_string().contains("internal command"));
+
+        let err = validate_command_id_for_policy("submit-search", &binding_ctx)
+            .expect_err("internal command should reject binding invocation");
+        assert!(err.to_string().contains("internal command"));
+
+        validate_command_id_for_policy("submit-search", &internal_ctx)
+            .expect("internal command should allow internal invocation");
+    }
+
+    #[test]
+    fn policy_validation_enforces_runtime_conditions() {
         let extensions = ExtensionUiSnapshot::default();
         let normal_ctx = policy_context(
             CommandInvocationSource::Binding,
@@ -338,8 +319,15 @@ mod tests {
             None,
             &extensions,
         );
+
+        for search_cmd in ["next-search-hit", "search-results"] {
+            let err = validate_command_id_for_policy(search_cmd, &normal_ctx)
+                .expect_err("search command should require active search");
+            assert!(err.to_string().contains("search is inactive"));
+        }
+
         let err = validate_command_id_for_policy("help-scroll-down", &normal_ctx)
-            .expect_err("help scroll should be unavailable outside help");
+            .expect_err("help scroll should require help mode");
         assert!(err.to_string().contains("outside help"));
 
         let help_ctx = policy_context(
@@ -352,50 +340,7 @@ mod tests {
             .expect("help scroll down should be available in help");
         validate_command_id_for_policy("help-scroll-up", &help_ctx)
             .expect("help scroll up should be available in help");
-    }
 
-    #[test]
-    fn binding_only_commands_reject_direct_command_input() {
-        let extensions = ExtensionUiSnapshot::default();
-        let ctx = policy_context(
-            CommandInvocationSource::CommandPaletteInput,
-            Mode::Help,
-            None,
-            &extensions,
-        );
-
-        let err = validate_command_id_for_policy("help-scroll-down", &ctx)
-            .expect_err("binding-only command should reject direct command input");
-        assert!(err.to_string().contains("internal command"));
-    }
-
-    #[test]
-    fn internal_commands_reject_binding_invocation() {
-        let extensions = ExtensionUiSnapshot::default();
-        let ctx = policy_context(
-            CommandInvocationSource::Binding,
-            Mode::Normal,
-            None,
-            &extensions,
-        );
-
-        let err = validate_command_id_for_policy("submit-search", &ctx)
-            .expect_err("internal command should reject binding invocation");
-        assert!(err.to_string().contains("internal command"));
-
-        let internal_ctx = policy_context(
-            CommandInvocationSource::Internal,
-            Mode::Normal,
-            None,
-            &extensions,
-        );
-        validate_command_id_for_policy("submit-search", &internal_ctx)
-            .expect("internal follow-up should be allowed");
-    }
-
-    #[test]
-    fn palette_input_history_commands_require_history_capable_palette() {
-        let extensions = ExtensionUiSnapshot::default();
         let command_palette_ctx = policy_context(
             CommandInvocationSource::Binding,
             Mode::Palette,

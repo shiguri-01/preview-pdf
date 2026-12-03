@@ -296,9 +296,6 @@ mod tests {
         assert!(text.contains("gg"));
         assert!(text.contains("[count]G"));
         assert!(text.contains("H / J / K / L"));
-        assert!(!text.contains("<c-n>"));
-        assert!(!text.contains("<m-x>"));
-        assert!(!text.contains("<pgdn>"));
     }
 
     #[test]

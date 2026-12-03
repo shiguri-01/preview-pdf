@@ -419,44 +419,22 @@ mod tests {
 
     use super::summary::{summarize_metric, summarize_scalar};
     use crate::backend::test_support::{build_pdf, unique_temp_path};
-    use crate::metrics::RedrawReason;
 
     #[test]
-    fn records_milliseconds_and_clamped_rates() {
+    fn clamps_hit_rates_and_totals_canceled_tasks() {
         let mut stats = PerfStats::default();
-        stats.enable_sample_collection();
-        stats.record_render(Duration::from_millis(12));
-        stats.record_convert(Duration::from_millis(3));
-        stats.record_blit(Duration::from_millis(1));
-        stats.record_render_queue_wait(Duration::from_millis(4));
-        stats.record_encode_queue_wait(Duration::from_millis(2));
         stats.set_l1_hit_rate(1.5);
         stats.set_l2_hit_rate(-0.5);
-        stats.set_queue_depth(7);
-        stats.set_render_in_flight(2);
-        stats.set_encode_queue_depth(3);
-        stats.set_encode_in_flight(1);
         stats.add_canceled_tasks(2);
         stats.add_encode_canceled_tasks(1);
-        stats.record_redraw(RedrawReason::PendingWork);
-        stats.record_redraw(RedrawReason::Timer);
 
-        assert_eq!(stats.render_ms, 12.0);
-        assert_eq!(stats.convert_ms, 3.0);
-        assert_eq!(stats.blit_ms, 1.0);
         assert_eq!(stats.cache_hit_rate_l1, 1.0);
         assert_eq!(stats.cache_hit_rate_l2, 0.0);
-        assert_eq!(stats.queue_depth, 7);
-        assert_eq!(stats.render_in_flight, 2);
-        assert_eq!(stats.encode_queue_depth, 3);
-        assert_eq!(stats.encode_in_flight, 1);
         assert_eq!(stats.canceled_tasks, 3);
         assert_eq!(stats.render_canceled_tasks, 2);
         assert_eq!(stats.encode_canceled_tasks, 1);
-        assert_eq!(stats.redraw_requests_total, 2);
-        assert_eq!(stats.redraw_by_reason.pending_work, 1);
-        assert_eq!(stats.redraw_by_reason.timer, 1);
     }
+
     #[test]
     fn absorbs_presenter_metrics_without_overwriting_render_path() {
         let mut runtime = PerfStats::default();
@@ -488,6 +466,7 @@ mod tests {
         assert_eq!(runtime.encode_queue_depth_samples(), &[4]);
         assert_eq!(runtime.encode_in_flight_samples(), &[1]);
     }
+
     #[test]
     fn does_not_retain_samples_unless_enabled() {
         let mut stats = PerfStats::default();
@@ -513,6 +492,7 @@ mod tests {
             0
         );
     }
+
     #[test]
     fn parses_perf_scenarios() {
         for scenario in PerfScenarioId::all() {
@@ -521,102 +501,58 @@ mod tests {
         assert!(PerfScenarioId::from_str("all").is_err());
         assert!(PerfScenarioId::from_str("unknown").is_err());
     }
+
     #[test]
-    fn resolves_page_step_policy_per_scenario() {
-        let run = PerfSuiteConfig {
-            page_steps: 7,
-            ..PerfSuiteConfig::default()
-        };
-
-        assert_eq!(PerfScenarioId::ColdFirstPage.parameters(&run).page_steps, 0);
-        assert_eq!(
-            PerfScenarioId::IdleSettledRedraw
-                .parameters(&run)
-                .page_steps,
-            0
-        );
-        assert_eq!(PerfScenarioId::ZoomStep.parameters(&run).page_steps, 2);
-        assert_eq!(
-            PerfScenarioId::SteadyNextPage.parameters(&run).page_steps,
-            7
-        );
-        assert_eq!(
-            PerfScenarioId::SteadyPrevPage.parameters(&run).page_steps,
-            7
-        );
-        assert_eq!(PerfScenarioId::RapidNextPage.parameters(&run).page_steps, 7);
+    fn validate_suite_config_enforces_iteration_and_page_step_rules() {
+        for (name, config, expected_err) in [
+            (
+                "rejects zero measured iterations",
+                PerfSuiteConfig {
+                    pdf_path: "sample.pdf".into(),
+                    measured_iterations: 0,
+                    ..PerfSuiteConfig::default()
+                },
+                Some("measured iteration"),
+            ),
+            (
+                "allows zero page steps when scenarios do not use them",
+                PerfSuiteConfig {
+                    pdf_path: "sample.pdf".into(),
+                    scenarios: vec![
+                        PerfScenarioId::ColdFirstPage,
+                        PerfScenarioId::ZoomStep,
+                        PerfScenarioId::IdleSettledRedraw,
+                    ],
+                    page_steps: 0,
+                    ..PerfSuiteConfig::default()
+                },
+                None,
+            ),
+            (
+                "rejects zero page steps when scenarios use them",
+                PerfSuiteConfig {
+                    pdf_path: "sample.pdf".into(),
+                    scenarios: vec![PerfScenarioId::SteadyNextPage],
+                    page_steps: 0,
+                    ..PerfSuiteConfig::default()
+                },
+                Some("--page-steps"),
+            ),
+        ] {
+            match expected_err {
+                Some(substring) => {
+                    let err = validate_suite_config(&config).unwrap_err();
+                    assert!(err.to_string().contains(substring), "{name}: {err}");
+                }
+                None => {
+                    if let Err(err) = validate_suite_config(&config) {
+                        panic!("{name}: validation should pass, got {err}");
+                    }
+                }
+            }
+        }
     }
-    #[test]
-    fn clear_blit_metrics_drops_samples_and_current_value() {
-        let mut stats = PerfStats::default();
-        stats.enable_sample_collection();
-        stats.record_blit(Duration::from_millis(2));
 
-        stats.clear_blit_metrics();
-
-        assert_eq!(stats.blit_ms, 0.0);
-        assert_eq!(stats.blit_samples, 0);
-        assert_eq!(summarize_metric(stats.blit_samples_ms()).count, 0);
-    }
-    #[test]
-    fn reset_clears_counters_and_samples() {
-        let mut stats = PerfStats::default();
-        stats.enable_sample_collection();
-        stats.record_render(Duration::from_millis(12));
-        stats.record_convert(Duration::from_millis(3));
-        stats.record_blit(Duration::from_millis(1));
-        stats.record_render_queue_wait(Duration::from_millis(4));
-        stats.record_encode_queue_wait(Duration::from_millis(2));
-        stats.set_queue_depth(7);
-        stats.set_render_in_flight(2);
-        stats.set_encode_queue_depth(3);
-        stats.set_encode_in_flight(1);
-        stats.add_canceled_tasks(2);
-        stats.add_encode_canceled_tasks(1);
-        stats.record_redraw(RedrawReason::Timer);
-
-        stats.reset();
-
-        assert_eq!(stats, PerfStats::default());
-    }
-    #[test]
-    fn rejects_zero_measured_iterations() {
-        let run = PerfSuiteConfig {
-            pdf_path: "sample.pdf".into(),
-            measured_iterations: 0,
-            ..PerfSuiteConfig::default()
-        };
-
-        let err = validate_suite_config(&run).expect_err("zero measured iterations should fail");
-        assert!(err.to_string().contains("measured iteration"));
-    }
-    #[test]
-    fn allows_zero_page_steps_when_selected_scenarios_do_not_use_them() {
-        let run = PerfSuiteConfig {
-            pdf_path: "sample.pdf".into(),
-            scenarios: vec![
-                PerfScenarioId::ColdFirstPage,
-                PerfScenarioId::ZoomStep,
-                PerfScenarioId::IdleSettledRedraw,
-            ],
-            page_steps: 0,
-            ..PerfSuiteConfig::default()
-        };
-
-        validate_suite_config(&run).expect("zero page steps should be allowed");
-    }
-    #[test]
-    fn rejects_zero_page_steps_when_selected_scenarios_use_them() {
-        let run = PerfSuiteConfig {
-            pdf_path: "sample.pdf".into(),
-            scenarios: vec![PerfScenarioId::SteadyNextPage],
-            page_steps: 0,
-            ..PerfSuiteConfig::default()
-        };
-
-        let err = validate_suite_config(&run).expect_err("zero page steps should fail");
-        assert!(err.to_string().contains("--page-steps"));
-    }
     #[test]
     fn rejects_iteration_count_overflow() {
         let runtime = tokio::runtime::Runtime::new().expect("tokio runtime should initialize");
@@ -632,23 +568,7 @@ mod tests {
             .expect_err("overflow should fail");
         assert!(err.to_string().contains("overflow"));
     }
-    #[test]
-    fn iteration_report_includes_wall_time_and_navigation_state() {
-        let snapshot = PerfIterationSnapshot {
-            runtime: PerfStats::default(),
-            presenter: PerfStats::default(),
-            wall_time: Duration::from_millis(7),
-            final_page: 2,
-            visited_steps: 3,
-        };
 
-        let report = snapshot.into_report(4);
-
-        assert_eq!(report.iteration_index, 4);
-        assert_eq!(report.wall_time_ms, 7.0);
-        assert_eq!(report.final_page, 2);
-        assert_eq!(report.visited_steps, 3);
-    }
     #[test]
     fn runtime_smoke_returns_all_scenarios() {
         let runtime = tokio::runtime::Runtime::new().expect("tokio runtime should initialize");

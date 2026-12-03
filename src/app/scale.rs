@@ -147,65 +147,28 @@ mod tests {
     }
 
     #[test]
-    fn input_poll_timeout_is_idle_without_pending_work() {
-        assert_eq!(
-            select_input_poll_timeout(
-                false,
-                false,
-                false,
-                Duration::from_millis(16),
-                Duration::from_millis(8)
-            ),
-            Duration::from_millis(16)
-        );
-    }
-
-    #[test]
-    fn input_poll_timeout_is_busy_when_render_or_encode_is_pending() {
-        assert_eq!(
-            select_input_poll_timeout(
-                true,
-                false,
-                false,
-                Duration::from_millis(16),
-                Duration::from_millis(8)
-            ),
-            Duration::from_millis(8)
-        );
-        assert_eq!(
-            select_input_poll_timeout(
-                false,
-                true,
-                false,
-                Duration::from_millis(16),
-                Duration::from_millis(8)
-            ),
-            Duration::from_millis(8)
-        );
-        assert_eq!(
-            select_input_poll_timeout(
-                true,
-                true,
-                false,
-                Duration::from_millis(16),
-                Duration::from_millis(8)
-            ),
-            Duration::from_millis(8)
-        );
-    }
-
-    #[test]
-    fn input_poll_timeout_is_busy_when_prefetch_is_pending() {
-        assert_eq!(
-            select_input_poll_timeout(
-                false,
-                false,
-                true,
-                Duration::from_millis(16),
-                Duration::from_millis(8)
-            ),
-            Duration::from_millis(8)
-        );
+    fn select_input_poll_timeout_uses_busy_timeout_when_any_work_is_pending() {
+        let idle = Duration::from_millis(16);
+        let busy = Duration::from_millis(8);
+        let cases = [
+            (false, false, false, idle),
+            (true, false, false, busy),
+            (false, true, false, busy),
+            (false, false, true, busy),
+            (true, true, true, busy),
+        ];
+        for (render_busy, presenter_busy, prefetch_pending, expected) in cases {
+            assert_eq!(
+                select_input_poll_timeout(
+                    render_busy,
+                    presenter_busy,
+                    prefetch_pending,
+                    idle,
+                    busy
+                ),
+                expected
+            );
+        }
     }
 
     #[test]

@@ -1,22 +1,15 @@
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::layout::Rect;
-use tokio::runtime::Builder;
 
 use crate::backend::RgbaFrame;
 use crate::render::cache::RenderedPageKey;
-use crate::render::prefetch::PrefetchQueue;
 use crate::work::WorkClass;
 
-use super::encode::{
-    EncodeLaneKind, EncodeWorkerRequest, enqueue_encode_request, pop_next_encode_task,
-};
 use super::l2_cache::{TerminalFrameKey, TerminalFrameState};
 use super::ratatui::RatatuiImagePresenter;
-use super::terminal_cell::cell_size_from_window_metrics;
 use super::traits::{
     ImagePresenter, PanOffset, PresenterBackgroundEvent, PresenterFeedback, PresenterRenderMode,
     PresenterRenderOptions, Viewport,
@@ -38,19 +31,32 @@ fn first_current_key(presenter: &RatatuiImagePresenter) -> Option<TerminalFrameK
     presenter.state.current_keys.first().copied().flatten()
 }
 
-fn render_until_ready(presenter: &mut RatatuiImagePresenter, area: Rect) {
+async fn render_until_ready(presenter: &mut RatatuiImagePresenter, area: Rect) {
     let backend = TestBackend::new(20, 10);
     let mut terminal = Terminal::new(backend).expect("test terminal should initialize");
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while first_ready_key(presenter).is_none() && Instant::now() < deadline {
-        terminal
-            .draw(|frame| {
-                let _ = presenter.render(frame, area, PresenterRenderOptions::default());
-            })
-            .expect("draw should pass");
-        let _ = presenter.drain_background_events();
-        thread::yield_now();
+    terminal
+        .draw(|frame| {
+            presenter
+                .render(frame, area, PresenterRenderOptions::default())
+                .expect("initial render should pass");
+        })
+        .expect("draw should pass");
+
+    while presenter.has_pending_work() {
+        tokio::time::timeout(Duration::from_secs(2), presenter.recv_background_event())
+            .await
+            .expect("encode completion event timed out")
+            .expect("encode completion event should arrive");
     }
+
+    terminal
+        .draw(|frame| {
+            presenter
+                .render(frame, area, PresenterRenderOptions::default())
+                .expect("ready render should pass");
+        })
+        .expect("draw should pass");
+
     assert!(
         first_ready_key(presenter).is_some(),
         "presenter should have a ready frame for fallback"
@@ -58,14 +64,7 @@ fn render_until_ready(presenter: &mut RatatuiImagePresenter, area: Rect) {
 }
 
 #[test]
-fn presenter_with_cache_limits_applies_l2_cache_limits() {
-    let presenter = RatatuiImagePresenter::with_cache_limits(5, 2048);
-    assert_eq!(presenter.state.l2_cache.max_entries(), 5);
-    assert_eq!(presenter.state.l2_cache.memory_budget_bytes(), 2048);
-}
-
-#[test]
-fn presenter_uses_l2_cache_between_same_frames() {
+fn prepare_caches_by_page_and_overlay_stamp() {
     let mut presenter = RatatuiImagePresenter::new();
     let viewport = Viewport {
         x: 0,
@@ -73,104 +72,39 @@ fn presenter_uses_l2_cache_between_same_frames() {
         width: 80,
         height: 24,
     };
+    let page_zero = RenderedPageKey::new(1, 0, 1.0);
+    let page_one = RenderedPageKey::new(1, 1, 1.0);
 
     presenter
-        .prepare(
-            RenderedPageKey::new(1, 0, 1.0),
-            &frame(),
-            viewport,
-            PanOffset::default(),
-            0,
-            0,
-        )
+        .prepare(page_zero, &frame(), viewport, PanOffset::default(), 0, 0)
         .expect("first prepare should pass");
-    presenter
-        .prepare(
-            RenderedPageKey::new(1, 0, 1.0),
-            &frame(),
-            viewport,
-            PanOffset::default(),
-            0,
-            0,
-        )
-        .expect("second prepare should pass");
-
     assert_eq!(presenter.l2_cache_len(), 1);
+    assert_eq!(presenter.perf_stats().cache_hit_rate_l2, 0.0);
+
+    // Different page with identical pixels must occupy a distinct cache entry.
+    presenter
+        .prepare(page_one, &frame(), viewport, PanOffset::default(), 0, 0)
+        .expect("second page prepare should pass");
+    assert_eq!(presenter.l2_cache_len(), 2);
+    assert_eq!(presenter.perf_stats().cache_hit_rate_l2, 0.0);
+
+    // Different overlay stamp on the same page must also miss and allocate a distinct entry.
+    presenter
+        .prepare(page_zero, &frame(), viewport, PanOffset::default(), 1, 1)
+        .expect("overlay prepare should pass");
+    assert_eq!(presenter.l2_cache_len(), 3);
+    assert_eq!(presenter.perf_stats().cache_hit_rate_l2, 0.0);
+
+    // Repeating an identical key hits the L2 cache without adding an entry.
+    presenter
+        .prepare(page_zero, &frame(), viewport, PanOffset::default(), 1, 1)
+        .expect("repeat prepare should hit cache");
+    assert_eq!(presenter.l2_cache_len(), 3);
     assert!(presenter.perf_stats().cache_hit_rate_l2 > 0.0);
 }
 
-#[test]
-fn presenter_cache_key_distinguishes_pages_even_with_same_pixels() {
-    let mut presenter = RatatuiImagePresenter::new();
-    let viewport = Viewport {
-        x: 0,
-        y: 0,
-        width: 80,
-        height: 24,
-    };
-
-    presenter
-        .prepare(
-            RenderedPageKey::new(1, 0, 1.0),
-            &frame(),
-            viewport,
-            PanOffset::default(),
-            0,
-            0,
-        )
-        .expect("first prepare should pass");
-    presenter
-        .prepare(
-            RenderedPageKey::new(1, 1, 1.0),
-            &frame(),
-            viewport,
-            PanOffset::default(),
-            0,
-            0,
-        )
-        .expect("second page prepare should pass");
-
-    assert_eq!(presenter.l2_cache_len(), 2);
-}
-
-#[test]
-fn presenter_cache_key_distinguishes_overlay_stamps() {
-    let mut presenter = RatatuiImagePresenter::new();
-    let viewport = Viewport {
-        x: 0,
-        y: 0,
-        width: 80,
-        height: 24,
-    };
-    let rendered_page = RenderedPageKey::new(1, 0, 1.0);
-
-    presenter
-        .prepare(
-            rendered_page,
-            &frame(),
-            viewport,
-            PanOffset::default(),
-            1,
-            1,
-        )
-        .expect("first overlay prepare should pass");
-    presenter
-        .prepare(
-            rendered_page,
-            &frame(),
-            viewport,
-            PanOffset::default(),
-            2,
-            2,
-        )
-        .expect("second overlay prepare should pass");
-
-    assert_eq!(presenter.l2_cache_len(), 2);
-    assert_eq!(presenter.perf_stats().cache_hit_rate_l2, 0.0);
-}
-
-#[test]
-fn presenter_renders_after_prepare() {
+#[tokio::test]
+async fn presenter_renders_after_prepare() {
     let mut presenter = RatatuiImagePresenter::new();
     let viewport = Viewport {
         x: 0,
@@ -189,33 +123,13 @@ fn presenter_renders_after_prepare() {
         )
         .expect("prepare should pass");
 
-    let backend = TestBackend::new(20, 10);
-    let mut terminal = Terminal::new(backend).expect("test terminal should initialize");
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline {
-        terminal
-            .draw(|frame| {
-                let _ = presenter
-                    .render(
-                        frame,
-                        Rect::new(1, 1, 12, 7),
-                        PresenterRenderOptions::default(),
-                    )
-                    .expect("render should pass");
-            })
-            .expect("draw should pass");
-        let _ = presenter.drain_background_events();
-        if presenter.perf_stats().blit_samples >= 1 {
-            break;
-        }
-        thread::yield_now();
-    }
+    render_until_ready(&mut presenter, Rect::new(1, 1, 12, 7)).await;
 
     assert!(presenter.perf_stats().blit_samples >= 1);
 }
 
-#[test]
-fn prefetch_encode_advances_entry_to_ready() {
+#[tokio::test]
+async fn prefetch_encode_completes_entry_and_clears_pending_work() {
     let mut presenter = RatatuiImagePresenter::new();
     let viewport = Viewport {
         x: 0,
@@ -243,25 +157,24 @@ fn prefetch_encode_advances_entry_to_ready() {
         )
         .expect("prefetch should pass");
 
-    let mut ready = false;
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline {
-        let _ = presenter.drain_background_events();
-        ready = matches!(
-            presenter
-                .state
-                .l2_cache
-                .cached_mut(&key)
-                .map(|entry| entry.state()),
-            Some(TerminalFrameState::Ready(_))
-        );
-        if ready {
-            break;
-        }
-        thread::yield_now();
+    assert!(presenter.has_pending_work());
+
+    while presenter.has_pending_work() {
+        tokio::time::timeout(Duration::from_secs(2), presenter.recv_background_event())
+            .await
+            .expect("prefetch encode completion timed out")
+            .expect("prefetch encode event should arrive");
     }
 
-    assert!(ready);
+    assert!(!presenter.has_pending_work());
+    assert!(matches!(
+        presenter
+            .state
+            .l2_cache
+            .cached_mut(&key)
+            .map(|entry| entry.state()),
+        Some(TerminalFrameState::Ready(_))
+    ));
 }
 
 #[test]
@@ -296,42 +209,8 @@ fn prefetch_encode_does_not_change_current_key() {
     assert_eq!(first_current_key(&presenter), before);
 }
 
-#[test]
-fn presenter_has_pending_work_tracks_encode_progress() {
-    let mut presenter = RatatuiImagePresenter::new();
-    let viewport = Viewport {
-        x: 0,
-        y: 0,
-        width: 12,
-        height: 7,
-    };
-    let rendered_page = RenderedPageKey::new(4, 1, 1.0);
-
-    presenter
-        .prefetch_encode(
-            rendered_page,
-            &frame(),
-            viewport,
-            PanOffset::default(),
-            0,
-            WorkClass::DirectionalLead,
-            1,
-        )
-        .expect("prefetch should pass");
-
-    assert!(presenter.has_pending_work());
-
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while presenter.has_pending_work() && Instant::now() < deadline {
-        let _ = presenter.drain_background_events();
-        thread::yield_now();
-    }
-
-    assert!(!presenter.has_pending_work());
-}
-
-#[test]
-fn recv_background_event_requests_redraw_for_current_encode_completion() {
+#[tokio::test]
+async fn recv_background_event_requests_redraw_for_current_encode_completion() {
     let mut presenter = RatatuiImagePresenter::new();
     let viewport = Viewport {
         x: 0,
@@ -361,14 +240,8 @@ fn recv_background_event_requests_redraw_for_current_encode_completion() {
         })
         .expect("draw should pass");
 
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime should build");
-    let event = runtime
-        .block_on(async {
-            tokio::time::timeout(Duration::from_secs(2), presenter.recv_background_event()).await
-        })
+    let event = tokio::time::timeout(Duration::from_secs(2), presenter.recv_background_event())
+        .await
         .expect("encode completion event timed out")
         .expect("encode completion event should arrive");
 
@@ -380,8 +253,8 @@ fn recv_background_event_requests_redraw_for_current_encode_completion() {
     );
 }
 
-#[test]
-fn render_pending_keeps_stale_fallback_when_new_oversize_entry_arrives() {
+#[tokio::test]
+async fn render_pending_keeps_stale_fallback_when_new_oversize_entry_arrives() {
     let mut presenter = RatatuiImagePresenter::with_cache_limits(8, 32);
     let viewport = Viewport {
         x: 0,
@@ -402,7 +275,7 @@ fn render_pending_keeps_stale_fallback_when_new_oversize_entry_arrives() {
             1,
         )
         .expect("preview prepare should pass");
-    render_until_ready(&mut presenter, area);
+    render_until_ready(&mut presenter, area).await;
 
     presenter
         .prepare(
@@ -436,9 +309,8 @@ fn render_pending_keeps_stale_fallback_when_new_oversize_entry_arrives() {
     assert!(outcome.used_stale_fallback);
 }
 
-#[test]
-fn render_pending_does_not_use_stale_fallback_when_disallowed() {
-    let mut presenter = RatatuiImagePresenter::new();
+#[tokio::test]
+async fn render_stale_fallback_policy_for_pending_and_failed_entries() {
     let viewport = Viewport {
         x: 0,
         y: 0,
@@ -446,175 +318,90 @@ fn render_pending_does_not_use_stale_fallback_when_disallowed() {
         height: 7,
     };
     let area = Rect::new(1, 1, 12, 7);
-    presenter
-        .prepare(
-            RenderedPageKey::new(9, 1, 1.0),
-            &frame(),
-            viewport,
-            PanOffset::default(),
-            0,
-            1,
-        )
-        .expect("first prepare should pass");
-    render_until_ready(&mut presenter, area);
-    presenter
-        .prepare(
-            RenderedPageKey::new(9, 2, 1.0),
-            &frame(),
-            viewport,
-            PanOffset::default(),
-            0,
-            2,
-        )
-        .expect("second prepare should pass");
 
-    let backend = TestBackend::new(20, 10);
-    let mut terminal = Terminal::new(backend).expect("test terminal should initialize");
-    let mut result = None;
-    terminal
-        .draw(|frame| {
-            result = Some(presenter.render(
-                frame,
-                area,
-                PresenterRenderOptions::new(false, PresenterRenderMode::Full),
-            ));
-        })
-        .expect("draw should pass");
+    for (name, fail_entry, allow_stale_fallback, expected_feedback) in [
+        (
+            "pending with stale fallback allowed",
+            false,
+            true,
+            PresenterFeedback::Pending,
+        ),
+        (
+            "pending with stale fallback disallowed",
+            false,
+            false,
+            PresenterFeedback::Pending,
+        ),
+        (
+            "failed with stale fallback allowed",
+            true,
+            true,
+            PresenterFeedback::Failed,
+        ),
+        (
+            "failed with stale fallback disallowed",
+            true,
+            false,
+            PresenterFeedback::Failed,
+        ),
+    ] {
+        let mut presenter = RatatuiImagePresenter::new();
+        presenter
+            .prepare(
+                RenderedPageKey::new(9, 1, 1.0),
+                &frame(),
+                viewport,
+                PanOffset::default(),
+                0,
+                1,
+            )
+            .expect("first prepare should pass");
+        render_until_ready(&mut presenter, area).await;
 
-    let outcome = result
-        .expect("render result should be captured")
-        .expect("render should succeed");
-    assert_eq!(outcome.feedback, PresenterFeedback::Pending);
-    assert!(!outcome.drew_image);
-    assert!(!outcome.used_stale_fallback);
-}
+        presenter
+            .prepare(
+                RenderedPageKey::new(9, 2, 1.0),
+                &frame(),
+                viewport,
+                PanOffset::default(),
+                0,
+                2,
+            )
+            .expect("second prepare should pass");
+        if fail_entry {
+            let key = first_current_key(&presenter).expect("current key should exist");
+            presenter
+                .state
+                .l2_cache
+                .set_state(&key, TerminalFrameState::Failed);
+        }
 
-#[test]
-fn render_returns_failed_feedback_for_failed_current_entry() {
-    let mut presenter = RatatuiImagePresenter::new();
-    let viewport = Viewport {
-        x: 0,
-        y: 0,
-        width: 12,
-        height: 7,
-    };
-    let area = Rect::new(1, 1, 12, 7);
-    presenter
-        .prepare(
-            RenderedPageKey::new(9, 1, 1.0),
-            &frame(),
-            viewport,
-            PanOffset::default(),
-            0,
-            1,
-        )
-        .expect("prepare should pass");
-    render_until_ready(&mut presenter, area);
-    presenter
-        .prepare(
-            RenderedPageKey::new(9, 2, 1.0),
-            &frame(),
-            viewport,
-            PanOffset::default(),
-            0,
-            2,
-        )
-        .expect("second prepare should pass");
-    let key = presenter
-        .state
-        .current_keys
-        .first()
-        .copied()
-        .flatten()
-        .expect("current key should exist");
-    presenter
-        .state
-        .l2_cache
-        .set_state(&key, TerminalFrameState::Failed);
+        let backend = TestBackend::new(20, 10);
+        let mut terminal = Terminal::new(backend).expect("test terminal should initialize");
+        let mut result = None;
+        terminal
+            .draw(|frame| {
+                result = Some(presenter.render(
+                    frame,
+                    area,
+                    PresenterRenderOptions::new(allow_stale_fallback, PresenterRenderMode::Full),
+                ));
+            })
+            .expect("draw should pass");
 
-    let backend = TestBackend::new(20, 10);
-    let mut terminal = Terminal::new(backend).expect("test terminal should initialize");
-    let mut result = None;
-    terminal
-        .draw(|frame| {
-            result = Some(presenter.render(
-                frame,
-                area,
-                PresenterRenderOptions::new(true, PresenterRenderMode::Full),
-            ));
-        })
-        .expect("draw should pass");
-
-    let outcome = result
-        .expect("render result should be captured")
-        .expect("failed entry should be reported as feedback");
-    assert_eq!(outcome.feedback, PresenterFeedback::Failed);
-    assert!(outcome.drew_image);
-    assert!(outcome.used_stale_fallback);
-}
-
-#[test]
-fn render_failed_does_not_use_stale_fallback_when_disallowed() {
-    let mut presenter = RatatuiImagePresenter::new();
-    let viewport = Viewport {
-        x: 0,
-        y: 0,
-        width: 12,
-        height: 7,
-    };
-    let area = Rect::new(1, 1, 12, 7);
-    presenter
-        .prepare(
-            RenderedPageKey::new(9, 1, 1.0),
-            &frame(),
-            viewport,
-            PanOffset::default(),
-            0,
-            1,
-        )
-        .expect("prepare should pass");
-    render_until_ready(&mut presenter, area);
-    presenter
-        .prepare(
-            RenderedPageKey::new(9, 2, 1.0),
-            &frame(),
-            viewport,
-            PanOffset::default(),
-            0,
-            2,
-        )
-        .expect("second prepare should pass");
-    let key = presenter
-        .state
-        .current_keys
-        .first()
-        .copied()
-        .flatten()
-        .expect("current key should exist");
-    presenter
-        .state
-        .l2_cache
-        .set_state(&key, TerminalFrameState::Failed);
-
-    let backend = TestBackend::new(20, 10);
-    let mut terminal = Terminal::new(backend).expect("test terminal should initialize");
-    let mut result = None;
-    terminal
-        .draw(|frame| {
-            result = Some(presenter.render(
-                frame,
-                area,
-                PresenterRenderOptions::new(false, PresenterRenderMode::Full),
-            ));
-        })
-        .expect("draw should pass");
-
-    let outcome = result
-        .expect("render result should be captured")
-        .expect("render should report failed feedback");
-    assert_eq!(outcome.feedback, PresenterFeedback::Failed);
-    assert!(!outcome.drew_image);
-    assert!(!outcome.used_stale_fallback);
+        let outcome = result
+            .expect("render result should be captured")
+            .expect("render should report feedback");
+        assert_eq!(outcome.feedback, expected_feedback, "{name}");
+        assert_eq!(outcome.drew_image, allow_stale_fallback, "{name}");
+        assert_eq!(outcome.used_stale_fallback, allow_stale_fallback, "{name}");
+        assert_eq!(outcome.slots.len(), 1, "{name}");
+        assert_eq!(outcome.slots[0].area, area, "{name}");
+        assert_eq!(
+            outcome.slots[0].used_stale_fallback, allow_stale_fallback,
+            "{name}"
+        );
+    }
 }
 
 #[test]
@@ -672,183 +459,4 @@ fn render_reports_failed_feedback_when_encode_worker_is_disconnected() {
             .map(|entry| entry.state()),
         Some(TerminalFrameState::Failed)
     ));
-}
-
-#[test]
-fn encode_queue_prioritizes_current_over_prefetch() {
-    let presenter = RatatuiImagePresenter::new();
-    let area = Rect::new(0, 0, 12, 7);
-    let viewport = Viewport {
-        x: 0,
-        y: 0,
-        width: 12,
-        height: 7,
-    };
-    let mut queue = PrefetchQueue::new();
-
-    let low_key_1 = TerminalFrameKey {
-        rendered_page: RenderedPageKey::new(1, 1, 1.0),
-        viewport,
-        pan: PanOffset::default(),
-        overlay_stamp: 0,
-    };
-    let low_key_2 = TerminalFrameKey {
-        rendered_page: RenderedPageKey::new(1, 2, 1.0),
-        viewport,
-        pan: PanOffset::default(),
-        overlay_stamp: 0,
-    };
-    let high_key = TerminalFrameKey {
-        rendered_page: RenderedPageKey::new(1, 3, 1.0),
-        viewport,
-        pan: PanOffset::default(),
-        overlay_stamp: 0,
-    };
-
-    let low_req_1 = EncodeWorkerRequest::Encode {
-        key: low_key_1,
-        picker: presenter.config.picker.clone(),
-        frame: frame(),
-        area,
-        allow_upscale: false,
-        class: WorkClass::DirectionalLead,
-        generation: 1,
-        enqueued_at: Instant::now(),
-    };
-    let low_req_2 = EncodeWorkerRequest::Encode {
-        key: low_key_2,
-        picker: presenter.config.picker.clone(),
-        frame: frame(),
-        area,
-        allow_upscale: false,
-        class: WorkClass::DirectionalLead,
-        generation: 1,
-        enqueued_at: Instant::now(),
-    };
-    let high_req = EncodeWorkerRequest::Encode {
-        key: high_key,
-        picker: presenter.config.picker.clone(),
-        frame: frame(),
-        area,
-        allow_upscale: false,
-        class: WorkClass::GuardReverse,
-        generation: 1,
-        enqueued_at: Instant::now(),
-    };
-
-    assert!(enqueue_encode_request(
-        EncodeLaneKind::Background,
-        low_req_1,
-        &mut queue
-    ));
-    assert!(enqueue_encode_request(
-        EncodeLaneKind::Background,
-        low_req_2,
-        &mut queue
-    ));
-    assert!(enqueue_encode_request(
-        EncodeLaneKind::Background,
-        high_req,
-        &mut queue
-    ));
-
-    let first = pop_next_encode_task(&mut queue).expect("first task should exist");
-    let second = pop_next_encode_task(&mut queue).expect("second task should exist");
-    let third = pop_next_encode_task(&mut queue).expect("third task should exist");
-
-    assert_eq!(first.key, high_key);
-    assert_eq!(second.key, low_key_1);
-    assert_eq!(third.key, low_key_2);
-}
-
-#[test]
-fn current_encode_queue_cancels_stale_generation() {
-    let presenter = RatatuiImagePresenter::new();
-    let area = Rect::new(0, 0, 12, 7);
-    let viewport = Viewport {
-        x: 0,
-        y: 0,
-        width: 12,
-        height: 7,
-    };
-    let mut queue = PrefetchQueue::new();
-
-    let stale_prefetch = EncodeWorkerRequest::Encode {
-        key: TerminalFrameKey {
-            rendered_page: RenderedPageKey::new(1, 1, 1.0),
-            viewport,
-            pan: PanOffset::default(),
-            overlay_stamp: 0,
-        },
-        picker: presenter.config.picker.clone(),
-        frame: frame(),
-        area,
-        allow_upscale: false,
-        class: WorkClass::CriticalCurrent,
-        generation: 1,
-        enqueued_at: Instant::now(),
-    };
-    let stale_background = EncodeWorkerRequest::Encode {
-        key: TerminalFrameKey {
-            rendered_page: RenderedPageKey::new(1, 2, 1.0),
-            viewport,
-            pan: PanOffset::default(),
-            overlay_stamp: 0,
-        },
-        picker: presenter.config.picker.clone(),
-        frame: frame(),
-        area,
-        allow_upscale: false,
-        class: WorkClass::CriticalCurrent,
-        generation: 1,
-        enqueued_at: Instant::now(),
-    };
-    let current = EncodeWorkerRequest::Encode {
-        key: TerminalFrameKey {
-            rendered_page: RenderedPageKey::new(1, 3, 1.0),
-            viewport,
-            pan: PanOffset::default(),
-            overlay_stamp: 0,
-        },
-        picker: presenter.config.picker.clone(),
-        frame: frame(),
-        area,
-        allow_upscale: false,
-        class: WorkClass::CriticalCurrent,
-        generation: 2,
-        enqueued_at: Instant::now(),
-    };
-
-    assert!(enqueue_encode_request(
-        EncodeLaneKind::Current,
-        stale_prefetch,
-        &mut queue
-    ));
-    assert!(enqueue_encode_request(
-        EncodeLaneKind::Current,
-        stale_background,
-        &mut queue
-    ));
-    assert!(enqueue_encode_request(
-        EncodeLaneKind::Current,
-        current,
-        &mut queue
-    ));
-
-    let first = pop_next_encode_task(&mut queue).expect("current should remain");
-    assert_eq!(first.key.rendered_page.page, 3);
-    assert!(pop_next_encode_task(&mut queue).is_none());
-}
-
-#[test]
-fn cell_size_from_window_metrics_divides_pixels_by_cells() {
-    let cell = cell_size_from_window_metrics(1920, 1080, 240, 60);
-    assert_eq!(cell, Some((8, 18)));
-}
-
-#[test]
-fn cell_size_from_window_metrics_rejects_invalid_inputs() {
-    assert_eq!(cell_size_from_window_metrics(0, 1080, 240, 60), None);
-    assert_eq!(cell_size_from_window_metrics(1920, 1080, 0, 60), None);
-    assert_eq!(cell_size_from_window_metrics(10, 10, 240, 60), None);
 }

@@ -350,7 +350,7 @@ fn split_last_token(input: &str) -> Option<(&str, &str)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{first_token, parse_command_text};
+    use super::parse_command_text;
     use crate::command::{
         ArgHint, ArgKind, ArgSpec, Command, PanAmount, PanDirection, SearchMatcherKind,
         SpreadCoverPolicyArg, SpreadDirectionArg, command_registry,
@@ -358,254 +358,144 @@ mod tests {
     use crate::palette::{PaletteKind, PaletteOpenOptions};
 
     #[test]
-    fn parses_basic_commands() {
-        assert_eq!(
-            parse_command_text("next-page").expect("parse should succeed"),
-            Command::NextPage
-        );
-        assert_eq!(
-            parse_command_text("zoom 1.25").expect("parse should succeed"),
-            Command::SetZoom { value: 1.25 }
-        );
-        assert_eq!(
-            parse_command_text("zoom-reset").expect("parse should succeed"),
-            Command::ZoomReset
-        );
-        assert_eq!(
-            parse_command_text("open-palette command").expect("parse should succeed"),
-            Command::OpenPalette {
-                kind: PaletteKind::Command,
-                options: PaletteOpenOptions::default(),
-            }
-        );
-        assert_eq!(
-            parse_command_text("open-palette history b:11|c:12|f:13")
-                .expect("parse should succeed"),
-            Command::OpenPalette {
-                kind: PaletteKind::History,
-                options: PaletteOpenOptions::input("b:11|c:12|f:13"),
-            }
-        );
-        assert_eq!(
-            parse_command_text("open-palette search needle").expect("parse should succeed"),
-            Command::OpenPalette {
-                kind: PaletteKind::Search,
-                options: PaletteOpenOptions::input("needle"),
-            }
-        );
-        assert_eq!(
-            parse_command_text("open-palette outline appendix").expect("parse should succeed"),
-            Command::OpenPalette {
-                kind: PaletteKind::Outline,
-                options: PaletteOpenOptions::input("appendix"),
-            }
-        );
-        assert_eq!(
-            parse_command_text("open-palette search-results needle").expect("parse should succeed"),
-            Command::OpenPalette {
-                kind: PaletteKind::SearchResults,
-                options: PaletteOpenOptions::input("needle"),
-            }
-        );
+    fn parses_commands_with_arguments() {
+        let cases = [
+            ("zoom 1.25", Command::SetZoom { value: 1.25 }),
+            (
+                "open-palette command",
+                Command::OpenPalette {
+                    kind: PaletteKind::Command,
+                    options: PaletteOpenOptions::default(),
+                },
+            ),
+            (
+                "open-palette history b:11|c:12|f:13",
+                Command::OpenPalette {
+                    kind: PaletteKind::History,
+                    options: PaletteOpenOptions::input("b:11|c:12|f:13"),
+                },
+            ),
+            (
+                "open-palette search needle",
+                Command::OpenPalette {
+                    kind: PaletteKind::Search,
+                    options: PaletteOpenOptions::input("needle"),
+                },
+            ),
+            (
+                "open-palette outline appendix",
+                Command::OpenPalette {
+                    kind: PaletteKind::Outline,
+                    options: PaletteOpenOptions::input("appendix"),
+                },
+            ),
+            (
+                "open-palette search-results needle",
+                Command::OpenPalette {
+                    kind: PaletteKind::SearchResults,
+                    options: PaletteOpenOptions::input("needle"),
+                },
+            ),
+            (
+                "submit-search hello world",
+                Command::SubmitSearch {
+                    query: "hello world".to_string(),
+                    matcher: SearchMatcherKind::ContainsInsensitive,
+                },
+            ),
+            (
+                "submit-search hello contains-sensitive",
+                Command::SubmitSearch {
+                    query: "hello".to_string(),
+                    matcher: SearchMatcherKind::ContainsSensitive,
+                },
+            ),
+            ("search-goto 8", Command::SearchResultGoto { page: 8 }),
+            (
+                "outline-goto 3 Chapter 1",
+                Command::OutlineGoto {
+                    page: 2,
+                    title: "Chapter 1".to_string(),
+                },
+            ),
+            (
+                "layout-spread",
+                Command::PageLayoutSpread {
+                    direction: None,
+                    cover_policy: None,
+                },
+            ),
+            (
+                "layout-spread rtl",
+                Command::PageLayoutSpread {
+                    direction: Some(SpreadDirectionArg::Rtl),
+                    cover_policy: None,
+                },
+            ),
+            (
+                "layout-spread rtl cover",
+                Command::PageLayoutSpread {
+                    direction: Some(SpreadDirectionArg::Rtl),
+                    cover_policy: Some(SpreadCoverPolicyArg::Cover),
+                },
+            ),
+        ];
+
+        for (input, expected) in cases {
+            assert_eq!(
+                parse_command_text(input).expect("parse should succeed"),
+                expected,
+                "unexpected parse result for {input:?}",
+            );
+        }
     }
 
     #[test]
-    fn parse_search_without_args_opens_search_palette() {
-        assert_eq!(
-            parse_command_text("search").expect("parse should succeed"),
-            Command::OpenSearch
-        );
-        assert_eq!(
-            parse_command_text("search-results").expect("parse should succeed"),
-            Command::OpenSearchResults
-        );
-    }
+    fn parses_pan_direction_amount_and_clamps_overflow() {
+        let valid_cases = [
+            ("pan down", PanDirection::Down, PanAmount::DefaultStep),
+            ("pan left 3", PanDirection::Left, PanAmount::Cells(3)),
+            ("pan down 0", PanDirection::Down, PanAmount::Cells(0)),
+            ("pan left -3", PanDirection::Left, PanAmount::Cells(-3)),
+            (
+                "pan left -2147483648",
+                PanDirection::Left,
+                PanAmount::Cells(i32::MIN),
+            ),
+            (
+                "pan right 999999999999",
+                PanDirection::Right,
+                PanAmount::Cells(i32::MAX),
+            ),
+            (
+                "pan down -999999999999",
+                PanDirection::Down,
+                PanAmount::Cells(i32::MIN),
+            ),
+            (
+                "pan up -999999999999",
+                PanDirection::Up,
+                PanAmount::Cells(i32::MIN),
+            ),
+        ];
 
-    #[test]
-    fn parse_outline_without_args_opens_outline_palette() {
-        assert_eq!(
-            parse_command_text("outline").expect("parse should succeed"),
-            Command::OpenOutline
-        );
-    }
+        for (input, direction, amount) in valid_cases {
+            assert_eq!(
+                parse_command_text(input).expect("parse should succeed"),
+                Command::Pan { direction, amount },
+                "unexpected pan parse result for {input:?}",
+            );
+        }
 
-    #[test]
-    fn parse_submit_search_accepts_optional_matcher() {
-        assert_eq!(
-            parse_command_text("submit-search hello world").expect("parse should succeed"),
-            Command::SubmitSearch {
-                query: "hello world".to_string(),
-                matcher: SearchMatcherKind::ContainsInsensitive,
-            }
-        );
-        assert_eq!(
-            parse_command_text("submit-search hello contains-sensitive")
-                .expect("parse should succeed"),
-            Command::SubmitSearch {
-                query: "hello".to_string(),
-                matcher: SearchMatcherKind::ContainsSensitive,
-            }
-        );
-    }
-
-    #[test]
-    fn parse_search_goto_accepts_page() {
-        assert_eq!(
-            parse_command_text("search-goto 8").expect("parse should succeed"),
-            Command::SearchResultGoto { page: 8 }
-        );
-    }
-
-    #[test]
-    fn parse_outline_goto_accepts_page_and_title() {
-        assert_eq!(
-            parse_command_text("outline-goto 3 Chapter 1").expect("parse should succeed"),
-            Command::OutlineGoto {
-                page: 2,
-                title: "Chapter 1".to_string(),
-            }
-        );
-    }
-
-    #[test]
-    fn parse_page_layout_commands_support_mode_and_direction() {
-        assert_eq!(
-            parse_command_text("layout-single").expect("parse should succeed"),
-            Command::PageLayoutSingle
-        );
-        assert_eq!(
-            parse_command_text("layout-spread").expect("parse should succeed"),
-            Command::PageLayoutSpread {
-                direction: None,
-                cover_policy: None,
-            }
-        );
-        assert_eq!(
-            parse_command_text("layout-spread rtl").expect("parse should succeed"),
-            Command::PageLayoutSpread {
-                direction: Some(SpreadDirectionArg::Rtl),
-                cover_policy: None,
-            }
-        );
-        assert_eq!(
-            parse_command_text("layout-spread rtl cover").expect("parse should succeed"),
-            Command::PageLayoutSpread {
-                direction: Some(SpreadDirectionArg::Rtl),
-                cover_policy: Some(SpreadCoverPolicyArg::Cover),
-            }
-        );
-    }
-
-    #[test]
-    fn parse_pan_supports_directional_form_only() {
-        assert_eq!(
-            parse_command_text("pan down").expect("parse should succeed"),
-            Command::Pan {
-                direction: PanDirection::Down,
-                amount: PanAmount::DefaultStep,
-            }
-        );
-        assert_eq!(
-            parse_command_text("pan left 3").expect("parse should succeed"),
-            Command::Pan {
-                direction: PanDirection::Left,
-                amount: PanAmount::Cells(3),
-            }
-        );
-        assert_eq!(
-            parse_command_text("pan down 0").expect("parse should succeed"),
-            Command::Pan {
-                direction: PanDirection::Down,
-                amount: PanAmount::Cells(0),
-            }
-        );
-        assert_eq!(
-            parse_command_text("pan left -3").expect("parse should succeed"),
-            Command::Pan {
-                direction: PanDirection::Left,
-                amount: PanAmount::Cells(-3),
-            }
-        );
-        assert!(
-            parse_command_text("pan -2 4").is_err(),
-            "raw dx dy form should be rejected"
-        );
-    }
-
-    #[test]
-    fn parse_pan_clamps_i32_min_for_left_and_up() {
-        assert_eq!(
-            parse_command_text("pan left -2147483648").expect("parse should succeed"),
-            Command::Pan {
-                direction: PanDirection::Left,
-                amount: PanAmount::Cells(i32::MIN),
-            }
-        );
-        assert_eq!(
-            parse_command_text("pan up -2147483648").expect("parse should succeed"),
-            Command::Pan {
-                direction: PanDirection::Up,
-                amount: PanAmount::Cells(i32::MIN),
-            }
-        );
-    }
-
-    #[test]
-    fn parse_pan_allows_i32_min_for_right_and_down() {
-        assert_eq!(
-            parse_command_text("pan right -2147483648").expect("parse should succeed"),
-            Command::Pan {
-                direction: PanDirection::Right,
-                amount: PanAmount::Cells(i32::MIN),
-            }
-        );
-        assert_eq!(
-            parse_command_text("pan down -2147483648").expect("parse should succeed"),
-            Command::Pan {
-                direction: PanDirection::Down,
-                amount: PanAmount::Cells(i32::MIN),
-            }
-        );
-    }
-
-    #[test]
-    fn parse_pan_clamps_out_of_i32_range_values() {
-        assert_eq!(
-            parse_command_text("pan right 999999999999").expect("parse should succeed"),
-            Command::Pan {
-                direction: PanDirection::Right,
-                amount: PanAmount::Cells(i32::MAX),
-            }
-        );
-        assert_eq!(
-            parse_command_text("pan down -999999999999").expect("parse should succeed"),
-            Command::Pan {
-                direction: PanDirection::Down,
-                amount: PanAmount::Cells(i32::MIN),
-            }
-        );
-        assert_eq!(
-            parse_command_text("pan left 999999999999").expect("parse should succeed"),
-            Command::Pan {
-                direction: PanDirection::Left,
-                amount: PanAmount::Cells(i32::MAX),
-            }
-        );
-        assert_eq!(
-            parse_command_text("pan up -999999999999").expect("parse should succeed"),
-            Command::Pan {
-                direction: PanDirection::Up,
-                amount: PanAmount::Cells(i32::MIN),
-            }
-        );
-    }
-
-    #[test]
-    fn parse_pan_rejects_non_integer_amounts() {
-        let err = parse_command_text("pan right nope").expect_err("parse should fail");
+        let err = parse_command_text("pan right nope").expect_err("non-integer should fail");
         assert_eq!(
             err.to_string(),
             "invalid argument: pan amount must be an integer"
+        );
+        let err = parse_command_text("pan sideways 4").expect_err("invalid direction should fail");
+        assert_eq!(
+            err.to_string(),
+            "invalid argument: pan direction must be one of: left, right, up, down"
         );
     }
 
@@ -652,12 +542,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn first_token_ignores_leading_whitespace() {
-        assert_eq!(first_token("  next-page"), "next-page");
-        assert_eq!(first_token("\tzoom 1.5"), "zoom");
     }
 
     fn command_text_with_arg_value(

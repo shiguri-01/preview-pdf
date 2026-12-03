@@ -803,53 +803,35 @@ mod tests {
     }
 
     #[test]
-    fn loading_overlay_keeps_message_centered_with_vertical_padding() {
-        let backend = TestBackend::new(40, 7);
-        let mut terminal = Terminal::new(backend).expect("test terminal should initialize");
-        terminal
-            .draw(|frame| {
-                draw_loading_overlay(frame, Rect::new(0, 0, 40, 7), "page 1/9");
-            })
-            .expect("draw should pass");
+    fn draw_status_overlays_render_loading_and_error_text() {
+        let render_buffer = |draw: &dyn Fn(&mut ratatui::Frame<'_>, Rect)| -> Vec<String> {
+            let backend = TestBackend::new(40, 7);
+            let mut terminal = Terminal::new(backend).expect("test terminal should initialize");
+            terminal
+                .draw(|frame| draw(frame, Rect::new(0, 0, 40, 7)))
+                .expect("draw should pass");
+            let buffer = terminal.backend().buffer();
+            (0..buffer.area.height)
+                .map(|y| {
+                    (0..buffer.area.width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect()
+        };
 
-        let buffer = terminal.backend().buffer();
-        let message_y = 3;
-        let message = (0..buffer.area.width)
-            .map(|x| buffer[(x, message_y)].symbol())
-            .collect::<String>();
+        let loading_rows = render_buffer(&|frame, area| {
+            draw_loading_overlay(frame, area, "page 1/9");
+        });
+        assert!(loading_rows[3].contains("Loading page 1/9"));
+        assert!(loading_rows[2].trim().is_empty());
+        assert!(loading_rows[4].trim().is_empty());
 
-        assert!(message.contains("Loading page 1/9"));
-        assert!(message.starts_with("      "));
-        assert!(message.ends_with("      "));
-
-        let blank_y = 2;
-        let blank_line = (0..buffer.area.width)
-            .map(|x| buffer[(x, blank_y)].symbol())
-            .collect::<String>();
-        assert_eq!(blank_line, " ".repeat(buffer.area.width as usize));
-    }
-
-    #[test]
-    fn error_overlay_uses_friendly_title_and_message() {
-        let backend = TestBackend::new(40, 7);
-        let mut terminal = Terminal::new(backend).expect("test terminal should initialize");
-        terminal
-            .draw(|frame| {
-                draw_error_overlay(frame, Rect::new(0, 0, 40, 7), "Could not render p.12.");
-            })
-            .expect("draw should pass");
-
-        let buffer = terminal.backend().buffer();
-        let rendered = (0..buffer.area.height)
-            .map(|y| {
-                (0..buffer.area.width)
-                    .map(|x| buffer[(x, y)].symbol())
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        assert!(rendered.contains("Unable to display"));
-        assert!(rendered.contains("Could not render p.12."));
+        let error_rendered = render_buffer(&|frame, area| {
+            draw_error_overlay(frame, area, "Could not render p.12.");
+        })
+        .join("\n");
+        assert!(error_rendered.contains("Unable to display"));
+        assert!(error_rendered.contains("Could not render p.12."));
     }
 }

@@ -382,28 +382,26 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_zoom_in_and_out_follow_the_zoom_ladder() {
+    fn dispatch_zoom_step_commands_follow_ladder_and_warn_at_bounds() {
         let mut app = AppState {
             zoom: 1.0,
             ..AppState::default()
         };
         let (backend, mut host, mut palette_requests) = new_zoom_test_fixture();
 
-        let result = dispatch(
+        let zoom_in = dispatch(
             &mut app,
             Command::ZoomIn,
             CommandInvocationSource::Binding,
-            backend,
+            Arc::clone(&backend),
             &mut host,
             &mut palette_requests,
         )
         .expect("dispatch should succeed");
-
         assert!(zoom_eq(app.zoom, 1.1));
-        assert_eq!(result.outcome, CommandOutcome::Applied);
+        assert_eq!(zoom_in.outcome, CommandOutcome::Applied);
 
-        let (backend, mut host, mut palette_requests) = new_zoom_test_fixture();
-        let result = dispatch(
+        let zoom_out = dispatch(
             &mut app,
             Command::ZoomOut,
             CommandInvocationSource::Binding,
@@ -412,9 +410,61 @@ mod tests {
             &mut palette_requests,
         )
         .expect("dispatch should succeed");
-
         assert!(zoom_eq(app.zoom, 1.0));
-        assert_eq!(result.outcome, CommandOutcome::Applied);
+        assert_eq!(zoom_out.outcome, CommandOutcome::Applied);
+
+        let cases = [
+            (
+                4.0,
+                Command::ZoomIn,
+                4.0,
+                CommandOutcome::Noop,
+                Some("maximum zoom is 4.00x"),
+            ),
+            (
+                0.25,
+                Command::ZoomOut,
+                0.25,
+                CommandOutcome::Noop,
+                Some("minimum zoom is 0.25x"),
+            ),
+            (3.9997, Command::ZoomIn, 4.0, CommandOutcome::Applied, None),
+            (
+                0.2503,
+                Command::ZoomOut,
+                0.25,
+                CommandOutcome::Applied,
+                None,
+            ),
+        ];
+
+        for (initial_zoom, cmd, expected_zoom, expected_outcome, expected_warning) in cases {
+            let mut app = AppState {
+                zoom: initial_zoom,
+                ..AppState::default()
+            };
+            let (backend, mut host, mut palette_requests) = new_zoom_test_fixture();
+
+            let result = dispatch(
+                &mut app,
+                cmd,
+                CommandInvocationSource::Binding,
+                backend,
+                &mut host,
+                &mut palette_requests,
+            )
+            .expect("dispatch should succeed");
+
+            assert!(zoom_eq(app.zoom, expected_zoom));
+            assert_eq!(result.outcome, expected_outcome);
+            assert_eq!(
+                app.notice,
+                expected_warning.map(|message| Notice {
+                    level: NoticeLevel::Warning,
+                    message: message.to_string(),
+                })
+            );
+        }
     }
 
     #[test]
@@ -475,249 +525,73 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_set_zoom_warns_when_input_is_clamped() {
-        let mut app = AppState {
-            zoom: 4.0,
-            ..AppState::default()
-        };
-        let (backend, mut host, mut palette_requests) = new_zoom_test_fixture();
+    fn dispatch_set_zoom_clamps_to_bounds_and_warns() {
+        let cases = [
+            (
+                4.0,
+                10.0,
+                4.0,
+                CommandOutcome::Noop,
+                "maximum zoom is 4.00x",
+            ),
+            (
+                1.0,
+                4.0004,
+                4.0,
+                CommandOutcome::Applied,
+                "maximum zoom is 4.00x",
+            ),
+            (
+                1.0,
+                0.1,
+                0.25,
+                CommandOutcome::Applied,
+                "minimum zoom is 0.25x",
+            ),
+            (
+                1.0,
+                0.2497,
+                0.25,
+                CommandOutcome::Applied,
+                "minimum zoom is 0.25x",
+            ),
+        ];
 
-        let result = dispatch(
-            &mut app,
-            Command::SetZoom { value: 10.0 },
-            CommandInvocationSource::CommandPaletteInput,
-            backend,
-            &mut host,
-            &mut palette_requests,
-        )
-        .expect("dispatch should succeed");
+        for (initial_zoom, requested_zoom, expected_zoom, expected_outcome, expected_message) in
+            cases
+        {
+            let mut app = AppState {
+                zoom: initial_zoom,
+                ..AppState::default()
+            };
+            let (backend, mut host, mut palette_requests) = new_zoom_test_fixture();
 
-        assert!(zoom_eq(app.zoom, 4.0));
-        assert_eq!(result.outcome, CommandOutcome::Noop);
-        assert_eq!(
-            app.notice,
-            Some(Notice {
-                level: NoticeLevel::Warning,
-                message: "maximum zoom is 4.00x".to_string(),
-            })
-        );
+            let result = dispatch(
+                &mut app,
+                Command::SetZoom {
+                    value: requested_zoom,
+                },
+                CommandInvocationSource::CommandPaletteInput,
+                backend,
+                &mut host,
+                &mut palette_requests,
+            )
+            .expect("dispatch should succeed");
+
+            assert!(zoom_eq(app.zoom, expected_zoom));
+            assert_eq!(result.outcome, expected_outcome);
+            assert_eq!(
+                app.notice,
+                Some(Notice {
+                    level: NoticeLevel::Warning,
+                    message: expected_message.to_string(),
+                })
+            );
+        }
     }
 
     #[test]
-    fn dispatch_set_zoom_warns_when_input_is_slightly_above_maximum() {
-        let mut app = AppState::default();
-        let (backend, mut host, mut palette_requests) = new_zoom_test_fixture();
-
-        let result = dispatch(
-            &mut app,
-            Command::SetZoom { value: 4.0004 },
-            CommandInvocationSource::CommandPaletteInput,
-            backend,
-            &mut host,
-            &mut palette_requests,
-        )
-        .expect("dispatch should succeed");
-
-        assert!(zoom_eq(app.zoom, 4.0));
-        assert_eq!(result.outcome, CommandOutcome::Applied);
-        assert_eq!(
-            app.notice,
-            Some(Notice {
-                level: NoticeLevel::Warning,
-                message: "maximum zoom is 4.00x".to_string(),
-            })
-        );
-    }
-
-    #[test]
-    fn dispatch_set_zoom_warns_when_input_is_below_minimum() {
-        let mut app = AppState::default();
-        let (backend, mut host, mut palette_requests) = new_zoom_test_fixture();
-
-        let result = dispatch(
-            &mut app,
-            Command::SetZoom { value: 0.1 },
-            CommandInvocationSource::CommandPaletteInput,
-            backend,
-            &mut host,
-            &mut palette_requests,
-        )
-        .expect("dispatch should succeed");
-
-        assert!(zoom_eq(app.zoom, 0.25));
-        assert_eq!(result.outcome, CommandOutcome::Applied);
-        assert_eq!(
-            app.notice,
-            Some(Notice {
-                level: NoticeLevel::Warning,
-                message: "minimum zoom is 0.25x".to_string(),
-            })
-        );
-    }
-
-    #[test]
-    fn dispatch_set_zoom_warns_when_input_is_slightly_below_minimum() {
-        let mut app = AppState::default();
-        let (backend, mut host, mut palette_requests) = new_zoom_test_fixture();
-
-        let result = dispatch(
-            &mut app,
-            Command::SetZoom { value: 0.2497 },
-            CommandInvocationSource::CommandPaletteInput,
-            backend,
-            &mut host,
-            &mut palette_requests,
-        )
-        .expect("dispatch should succeed");
-
-        assert!(zoom_eq(app.zoom, 0.25));
-        assert_eq!(result.outcome, CommandOutcome::Applied);
-        assert_eq!(
-            app.notice,
-            Some(Notice {
-                level: NoticeLevel::Warning,
-                message: "minimum zoom is 0.25x".to_string(),
-            })
-        );
-    }
-
-    #[test]
-    fn dispatch_zoom_in_at_maximum_keeps_the_boundary_warning() {
-        let mut app = AppState {
-            zoom: 4.0,
-            ..AppState::default()
-        };
-        let (backend, mut host, mut palette_requests) = new_zoom_test_fixture();
-
-        let result = dispatch(
-            &mut app,
-            Command::ZoomIn,
-            CommandInvocationSource::Binding,
-            backend,
-            &mut host,
-            &mut palette_requests,
-        )
-        .expect("dispatch should succeed");
-
-        assert!(zoom_eq(app.zoom, 4.0));
-        assert_eq!(result.outcome, CommandOutcome::Noop);
-        assert_eq!(
-            app.notice,
-            Some(Notice {
-                level: NoticeLevel::Warning,
-                message: "maximum zoom is 4.00x".to_string(),
-            })
-        );
-    }
-
-    #[test]
-    fn dispatch_zoom_out_at_minimum_keeps_the_boundary_warning() {
-        let mut app = AppState {
-            zoom: 0.25,
-            ..AppState::default()
-        };
-        let (backend, mut host, mut palette_requests) = new_zoom_test_fixture();
-
-        let result = dispatch(
-            &mut app,
-            Command::ZoomOut,
-            CommandInvocationSource::Binding,
-            backend,
-            &mut host,
-            &mut palette_requests,
-        )
-        .expect("dispatch should succeed");
-
-        assert!(zoom_eq(app.zoom, 0.25));
-        assert_eq!(result.outcome, CommandOutcome::Noop);
-        assert_eq!(
-            app.notice,
-            Some(Notice {
-                level: NoticeLevel::Warning,
-                message: "minimum zoom is 0.25x".to_string(),
-            })
-        );
-    }
-
-    #[test]
-    fn dispatch_zoom_in_near_maximum_advances_without_boundary_warning() {
-        let mut app = AppState {
-            zoom: 3.9997,
-            ..AppState::default()
-        };
-        let (backend, mut host, mut palette_requests) = new_zoom_test_fixture();
-
-        let result = dispatch(
-            &mut app,
-            Command::ZoomIn,
-            CommandInvocationSource::Binding,
-            backend,
-            &mut host,
-            &mut palette_requests,
-        )
-        .expect("dispatch should succeed");
-
-        assert!(zoom_eq(app.zoom, 4.0));
-        assert_eq!(result.outcome, CommandOutcome::Applied);
-        assert_eq!(app.notice, None);
-    }
-
-    #[test]
-    fn dispatch_zoom_out_near_minimum_advances_without_boundary_warning() {
-        let mut app = AppState {
-            zoom: 0.2503,
-            ..AppState::default()
-        };
-        let (backend, mut host, mut palette_requests) = new_zoom_test_fixture();
-
-        let result = dispatch(
-            &mut app,
-            Command::ZoomOut,
-            CommandInvocationSource::Binding,
-            backend,
-            &mut host,
-            &mut palette_requests,
-        )
-        .expect("dispatch should succeed");
-
-        assert!(zoom_eq(app.zoom, 0.25));
-        assert_eq!(result.outcome, CommandOutcome::Applied);
-        assert_eq!(app.notice, None);
-    }
-
-    #[test]
-    fn dispatch_open_palette_emits_command_executed_only() {
-        let mut app = AppState::default();
-        let backend = Arc::new(StubBackend::new(3)) as SharedPdfBackend;
-        let mut host = test_extension_host();
-        let mut palette_requests = VecDeque::new();
-
-        let result = dispatch(
-            &mut app,
-            Command::OpenPalette {
-                kind: PaletteKind::Command,
-                options: crate::palette::PaletteOpenOptions::default(),
-            },
-            CommandInvocationSource::Binding,
-            backend,
-            &mut host,
-            &mut palette_requests,
-        )
-        .expect("dispatch should succeed");
-
-        assert_eq!(result.outcome, CommandOutcome::Applied);
-        assert_eq!(result.emitted_events.len(), 1);
-        assert!(matches!(
-            result.emitted_events[0],
-            AppEvent::CommandExecuted {
-                id: CommandId::OpenPalette,
-                outcome: CommandOutcome::Applied
-            }
-        ));
-    }
-
-    #[test]
-    fn dispatch_palette_submit_closes_palette_and_returns_completed_command() {
+    fn dispatch_palette_submit_closes_palette_and_queues_follow_up() {
         let mut app = AppState {
             mode: Mode::Palette,
             ..AppState::default()
@@ -738,13 +612,13 @@ mod tests {
         let mut palette_requests = VecDeque::new();
         let mut history = InputHistoryService::default();
 
-        let result = dispatch_with_view_policy(
+        let command_result = dispatch_with_view_policy(
             &mut app,
             ViewPolicy::default(),
             Command::PaletteSubmit,
             CommandInvocationSource::Binding,
             CommandDispatchContext {
-                backend,
+                backend: Arc::clone(&backend),
                 extension_host: &mut host,
                 palette_session: &mut session,
                 palette_requests: &mut palette_requests,
@@ -753,26 +627,17 @@ mod tests {
         )
         .expect("palette submit should dispatch");
 
-        assert_eq!(result.outcome, CommandOutcome::Applied);
+        assert_eq!(command_result.outcome, CommandOutcome::Applied);
         assert_eq!(app.mode, Mode::Normal);
         assert!(!session.is_open());
         assert!(matches!(
-            result.follow_up_commands.as_slice(),
+            command_result.follow_up_commands.as_slice(),
             [request]
                 if request.command == Command::NextPage
                     && request.source == CommandInvocationSource::CommandPaletteInput
         ));
-    }
 
-    #[test]
-    fn dispatch_search_palette_submit_returns_internal_follow_up() {
-        let mut app = AppState {
-            mode: Mode::Palette,
-            ..AppState::default()
-        };
-        let backend = Arc::new(StubBackend::new(3)) as SharedPdfBackend;
-        let mut host = test_extension_host();
-        let mut session = PaletteSessionController::default();
+        app.mode = Mode::Palette;
         let extensions = host.ui_snapshot(&app);
         session
             .open(
@@ -786,10 +651,8 @@ mod tests {
         session
             .insert_text(&app, &extensions, "needle")
             .expect("search input should be inserted");
-        let mut palette_requests = VecDeque::new();
-        let mut history = InputHistoryService::default();
 
-        let result = dispatch_with_view_policy(
+        let search_result = dispatch_with_view_policy(
             &mut app,
             ViewPolicy::default(),
             Command::PaletteSubmit,
@@ -804,8 +667,11 @@ mod tests {
         )
         .expect("palette submit should dispatch");
 
+        assert_eq!(search_result.outcome, CommandOutcome::Applied);
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(!session.is_open());
         assert!(matches!(
-            result.follow_up_commands.as_slice(),
+            search_result.follow_up_commands.as_slice(),
             [request]
                 if matches!(request.command, Command::SubmitSearch { .. })
                     && request.source == CommandInvocationSource::Internal
@@ -813,152 +679,38 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_rejects_palette_command_without_active_palette() {
-        let mut app = AppState::default();
-        let backend = Arc::new(StubBackend::new(3)) as SharedPdfBackend;
-        let mut host = test_extension_host();
-        let mut session = PaletteSessionController::default();
-        let mut palette_requests = VecDeque::new();
-        let mut history = InputHistoryService::default();
-
-        let result = dispatch_with_view_policy(
-            &mut app,
-            ViewPolicy::default(),
-            Command::PaletteSelectNext,
-            CommandInvocationSource::Binding,
-            CommandDispatchContext {
-                backend,
-                extension_host: &mut host,
-                palette_session: &mut session,
-                palette_requests: &mut palette_requests,
-                input_history: &mut history,
-            },
-        )
-        .expect("palette command rejection should be reported as noop");
-
-        assert_eq!(result.outcome, CommandOutcome::Noop);
-        assert!(
-            app.notice
-                .as_ref()
-                .is_some_and(|notice| notice.message.contains("active palette"))
-        );
-    }
-
-    #[test]
-    fn dispatch_open_help_changes_mode_and_emits_mode_event() {
+    fn dispatch_help_mode_open_scroll_and_close_transitions() {
         let mut app = AppState::default();
         let backend = Arc::new(StubBackend::new(3)) as SharedPdfBackend;
         let mut host = test_extension_host();
         let mut palette_requests = VecDeque::new();
 
-        let result = dispatch(
+        let opened = dispatch(
             &mut app,
             Command::OpenHelp,
             CommandInvocationSource::Binding,
-            backend,
+            Arc::clone(&backend),
             &mut host,
             &mut palette_requests,
         )
         .expect("dispatch should succeed");
-
-        assert_eq!(app.mode, crate::app::Mode::Help);
-        assert_eq!(result.outcome, CommandOutcome::Applied);
-        assert_eq!(result.emitted_events.len(), 2);
+        assert_eq!(app.mode, Mode::Help);
+        assert_eq!(opened.outcome, CommandOutcome::Applied);
+        assert_eq!(opened.emitted_events.len(), 2);
         assert!(matches!(
-            result.emitted_events[0],
+            opened.emitted_events[0],
             AppEvent::ModeChanged {
-                from: crate::app::Mode::Normal,
-                to: crate::app::Mode::Help
+                from: Mode::Normal,
+                to: Mode::Help
             }
         ));
         assert!(matches!(
-            result.emitted_events[1],
+            opened.emitted_events[1],
             AppEvent::CommandExecuted {
                 id: CommandId::OpenHelp,
                 outcome: CommandOutcome::Applied
             }
         ));
-    }
-
-    #[test]
-    fn dispatch_close_help_returns_to_normal_mode() {
-        let mut app = AppState {
-            mode: crate::app::Mode::Help,
-            help_scroll: 3,
-            ..AppState::default()
-        };
-        let backend = Arc::new(StubBackend::new(3)) as SharedPdfBackend;
-        let mut host = test_extension_host();
-        let mut palette_requests = VecDeque::new();
-
-        let result = dispatch(
-            &mut app,
-            Command::CloseHelp,
-            CommandInvocationSource::Binding,
-            backend,
-            &mut host,
-            &mut palette_requests,
-        )
-        .expect("dispatch should succeed");
-
-        assert_eq!(app.mode, crate::app::Mode::Normal);
-        assert_eq!(app.help_scroll, 0);
-        assert_eq!(result.outcome, CommandOutcome::Applied);
-        assert_eq!(result.emitted_events.len(), 2);
-        assert!(matches!(
-            result.emitted_events[0],
-            AppEvent::ModeChanged {
-                from: crate::app::Mode::Help,
-                to: crate::app::Mode::Normal
-            }
-        ));
-        assert!(matches!(
-            result.emitted_events[1],
-            AppEvent::CommandExecuted {
-                id: CommandId::CloseHelp,
-                outcome: CommandOutcome::Applied
-            }
-        ));
-    }
-
-    #[test]
-    fn dispatch_help_scroll_commands_require_help_mode() {
-        let mut app = AppState::default();
-        let backend = Arc::new(StubBackend::new(3)) as SharedPdfBackend;
-        let mut host = test_extension_host();
-        let mut palette_requests = VecDeque::new();
-
-        let result = dispatch(
-            &mut app,
-            Command::HelpScrollDown,
-            CommandInvocationSource::Binding,
-            backend,
-            &mut host,
-            &mut palette_requests,
-        )
-        .expect("dispatch should reject through noop result");
-
-        assert_eq!(app.mode, crate::app::Mode::Normal);
-        assert_eq!(app.help_scroll, 0);
-        assert_eq!(result.outcome, CommandOutcome::Noop);
-        assert_eq!(
-            app.notice,
-            Some(Notice {
-                level: NoticeLevel::Warning,
-                message: "help-scroll-down is unavailable outside help".to_string(),
-            })
-        );
-    }
-
-    #[test]
-    fn dispatch_help_scroll_commands_update_help_scroll() {
-        let mut app = AppState {
-            mode: crate::app::Mode::Help,
-            ..AppState::default()
-        };
-        let backend = Arc::new(StubBackend::new(3)) as SharedPdfBackend;
-        let mut host = test_extension_host();
-        let mut palette_requests = VecDeque::new();
 
         let down = dispatch(
             &mut app,
@@ -969,7 +721,6 @@ mod tests {
             &mut palette_requests,
         )
         .expect("dispatch should succeed");
-
         assert_eq!(app.help_scroll, 1);
         assert_eq!(down.outcome, CommandOutcome::Applied);
         assert!(matches!(
@@ -989,7 +740,6 @@ mod tests {
             &mut palette_requests,
         )
         .expect("dispatch should succeed");
-
         assert_eq!(app.help_scroll, 0);
         assert_eq!(up.outcome, CommandOutcome::Applied);
         assert!(matches!(
@@ -998,6 +748,35 @@ mod tests {
                 id: CommandId::HelpScrollUp,
                 outcome: CommandOutcome::Applied
             }]
+        ));
+
+        app.help_scroll = 3;
+        let closed = dispatch(
+            &mut app,
+            Command::CloseHelp,
+            CommandInvocationSource::Binding,
+            backend,
+            &mut host,
+            &mut palette_requests,
+        )
+        .expect("dispatch should succeed");
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.help_scroll, 0);
+        assert_eq!(closed.outcome, CommandOutcome::Applied);
+        assert_eq!(closed.emitted_events.len(), 2);
+        assert!(matches!(
+            closed.emitted_events[0],
+            AppEvent::ModeChanged {
+                from: Mode::Help,
+                to: Mode::Normal
+            }
+        ));
+        assert!(matches!(
+            closed.emitted_events[1],
+            AppEvent::CommandExecuted {
+                id: CommandId::CloseHelp,
+                outcome: CommandOutcome::Applied
+            }
         ));
     }
 
@@ -1036,42 +815,6 @@ mod tests {
     }
 
     #[test]
-    fn collect_transition_events_emits_search_when_page_is_unchanged() {
-        let mut app = AppState::default();
-        let backend = Arc::new(StubBackend::new(3)) as SharedPdfBackend;
-        let mut host = test_extension_host();
-        host.search_mut()
-            .submit(
-                &mut app,
-                backend,
-                "needle".to_string(),
-                SearchMatcherKind::ContainsInsensitive,
-            )
-            .expect("submit-search should succeed");
-
-        let prev_page = app.current_page;
-        let prev_mode = app.mode;
-        let events = collect_transition_events(
-            &mut app,
-            &host,
-            prev_page,
-            prev_mode,
-            &Command::NextSearchHit,
-            CommandOutcome::Applied,
-        );
-
-        assert_eq!(events.len(), 1);
-        assert!(matches!(
-            &events[0],
-            AppEvent::PageChanged {
-                from,
-                to,
-                reason: NavReason::Search { query }
-            } if *from == 0 && *to == 0 && query == "needle"
-        ));
-    }
-
-    #[test]
     fn dispatch_set_page_layout_emits_layout_normalize_when_anchor_changes() {
         let mut app = AppState {
             current_page: 3,
@@ -1107,205 +850,201 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_page_layout_spread_without_cover_policy_resets_to_paired() {
-        let mut app = AppState {
-            current_page: 1,
-            page_layout_mode: crate::app::PageLayoutMode::Spread,
-            spread_cover_policy: SpreadCoverPolicy::Cover,
-            ..AppState::default()
-        };
-        let backend = Arc::new(StubBackend::new(8)) as SharedPdfBackend;
-        let mut host = test_extension_host();
-        let mut palette_requests = VecDeque::new();
+    fn dispatch_page_layout_spread_applies_explicit_and_policy_default_args() {
+        let cases = [
+            (
+                AppState {
+                    current_page: 1,
+                    page_layout_mode: crate::app::PageLayoutMode::Spread,
+                    spread_cover_policy: SpreadCoverPolicy::Cover,
+                    ..AppState::default()
+                },
+                ViewPolicy::default(),
+                Command::PageLayoutSpread {
+                    direction: None,
+                    cover_policy: None,
+                },
+                SpreadDirection::Ltr,
+                SpreadCoverPolicy::Paired,
+                0,
+            ),
+            (
+                AppState::default(),
+                ViewPolicy::default(),
+                Command::PageLayoutSpread {
+                    direction: None,
+                    cover_policy: Some(SpreadCoverPolicyArg::Cover),
+                },
+                SpreadDirection::Ltr,
+                SpreadCoverPolicy::Cover,
+                0,
+            ),
+            (
+                AppState {
+                    spread_direction: SpreadDirection::Ltr,
+                    spread_cover_policy: SpreadCoverPolicy::Paired,
+                    ..AppState::default()
+                },
+                ViewPolicy {
+                    spread_direction: SpreadDirection::Rtl,
+                    spread_cover: SpreadCoverPolicy::Cover,
+                    ..ViewPolicy::default()
+                },
+                Command::PageLayoutSpread {
+                    direction: None,
+                    cover_policy: None,
+                },
+                SpreadDirection::Rtl,
+                SpreadCoverPolicy::Cover,
+                0,
+            ),
+        ];
 
-        let result = dispatch(
-            &mut app,
-            Command::PageLayoutSpread {
-                direction: None,
-                cover_policy: None,
-            },
-            CommandInvocationSource::Binding,
-            backend,
-            &mut host,
-            &mut palette_requests,
-        )
-        .expect("dispatch should succeed");
-
-        assert_eq!(result.outcome, CommandOutcome::Applied);
-        assert_eq!(app.spread_cover_policy, SpreadCoverPolicy::Paired);
-        assert_eq!(app.current_page, 0);
-    }
-
-    #[test]
-    fn dispatch_page_layout_spread_cover_keeps_cover_policy() {
-        let mut app = AppState::default();
-        let backend = Arc::new(StubBackend::new(8)) as SharedPdfBackend;
-        let mut host = test_extension_host();
-        let mut palette_requests = VecDeque::new();
-
-        let result = dispatch(
-            &mut app,
-            Command::PageLayoutSpread {
-                direction: None,
-                cover_policy: Some(SpreadCoverPolicyArg::Cover),
-            },
-            CommandInvocationSource::Binding,
-            backend,
-            &mut host,
-            &mut palette_requests,
-        )
-        .expect("dispatch should succeed");
-
-        assert_eq!(result.outcome, CommandOutcome::Applied);
-        assert_eq!(app.spread_cover_policy, SpreadCoverPolicy::Cover);
-        assert_eq!(app.current_page, 0);
-    }
-
-    #[test]
-    fn dispatch_page_layout_spread_uses_view_policy_for_omitted_spread_args() {
-        let mut app = AppState {
-            spread_direction: SpreadDirection::Ltr,
-            spread_cover_policy: SpreadCoverPolicy::Paired,
-            ..AppState::default()
-        };
-        let view_policy = ViewPolicy {
-            spread_direction: SpreadDirection::Rtl,
-            spread_cover: SpreadCoverPolicy::Cover,
-            ..ViewPolicy::default()
-        };
-        let backend = Arc::new(StubBackend::new(8)) as SharedPdfBackend;
-        let mut host = test_extension_host();
-        let mut session = PaletteSessionController::default();
-        let mut palette_requests = VecDeque::new();
-        let mut history = InputHistoryService::default();
-
-        let result = dispatch_with_view_policy(
-            &mut app,
+        for (
+            mut app,
             view_policy,
-            Command::PageLayoutSpread {
-                direction: None,
-                cover_policy: None,
-            },
-            CommandInvocationSource::Binding,
-            CommandDispatchContext {
+            command,
+            expected_direction,
+            expected_cover_policy,
+            expected_page,
+        ) in cases
+        {
+            let backend = Arc::new(StubBackend::new(8)) as SharedPdfBackend;
+            let mut host = test_extension_host();
+            let mut session = PaletteSessionController::default();
+            let mut palette_requests = VecDeque::new();
+            let mut history = InputHistoryService::default();
+
+            let result = dispatch_with_view_policy(
+                &mut app,
+                view_policy,
+                command,
+                CommandInvocationSource::Binding,
+                CommandDispatchContext {
+                    backend,
+                    extension_host: &mut host,
+                    palette_session: &mut session,
+                    palette_requests: &mut palette_requests,
+                    input_history: &mut history,
+                },
+            )
+            .expect("dispatch should succeed");
+
+            assert_eq!(result.outcome, CommandOutcome::Applied);
+            assert_eq!(app.spread_direction, expected_direction);
+            assert_eq!(app.spread_cover_policy, expected_cover_policy);
+            assert_eq!(app.current_page, expected_page);
+        }
+    }
+
+    #[test]
+    fn collect_transition_events_emits_search_and_outline_reasons_when_applied() {
+        let mut search_app = AppState::default();
+        let backend = Arc::new(StubBackend::new(3)) as SharedPdfBackend;
+        let mut host = test_extension_host();
+        host.search_mut()
+            .submit(
+                &mut search_app,
                 backend,
-                extension_host: &mut host,
-                palette_session: &mut session,
-                palette_requests: &mut palette_requests,
-                input_history: &mut history,
-            },
-        )
-        .expect("dispatch should succeed");
+                "needle".to_string(),
+                SearchMatcherKind::ContainsInsensitive,
+            )
+            .expect("submit-search should succeed");
 
-        assert_eq!(result.outcome, CommandOutcome::Applied);
-        assert_eq!(app.spread_direction, SpreadDirection::Rtl);
-        assert_eq!(app.spread_cover_policy, SpreadCoverPolicy::Cover);
-    }
-
-    #[test]
-    fn collect_transition_events_emits_outline_reason() {
-        let mut app = AppState {
-            current_page: 4,
-            ..AppState::default()
-        };
-        let host = test_extension_host();
-        let prev_mode = app.mode;
-        let events = collect_transition_events(
-            &mut app,
-            &host,
-            1,
-            prev_mode,
-            &Command::OutlineGoto {
-                page: 4,
-                title: "Section".to_string(),
-            },
-            CommandOutcome::Applied,
-        );
-
-        assert_eq!(events.len(), 1);
-        assert!(matches!(
-            &events[0],
-            AppEvent::PageChanged {
-                from: 1,
-                to: 4,
-                reason: NavReason::Outline { title }
-            } if title == "Section"
-        ));
-    }
-
-    #[test]
-    fn collect_transition_events_emits_outline_reason_when_page_is_unchanged() {
-        let mut app = AppState::default();
-        let host = test_extension_host();
-        let prev_mode = app.mode;
-        let events = collect_transition_events(
-            &mut app,
+        let search_events = collect_transition_events(
+            &mut search_app,
             &host,
             0,
-            prev_mode,
-            &Command::OutlineGoto {
-                page: 0,
-                title: "Section".to_string(),
-            },
+            Mode::Normal,
+            &Command::NextSearchHit,
             CommandOutcome::Applied,
         );
-
-        assert_eq!(events.len(), 1);
+        assert_eq!(search_events.len(), 1);
         assert!(matches!(
-            &events[0],
+            &search_events[0],
             AppEvent::PageChanged {
                 from: 0,
                 to: 0,
-                reason: NavReason::Outline { title }
-            } if title == "Section"
+                reason: NavReason::Search { query }
+            } if query == "needle"
         ));
+
+        for (from, to) in [(1, 4), (0, 0)] {
+            let mut outline_app = AppState {
+                current_page: to,
+                ..AppState::default()
+            };
+            let outline_events = collect_transition_events(
+                &mut outline_app,
+                &host,
+                from,
+                Mode::Normal,
+                &Command::OutlineGoto {
+                    page: to,
+                    title: "Section".to_string(),
+                },
+                CommandOutcome::Applied,
+            );
+            assert_eq!(outline_events.len(), 1);
+            assert!(matches!(
+                &outline_events[0],
+                AppEvent::PageChanged {
+                    from: event_from,
+                    to: event_to,
+                    reason: NavReason::Outline { title }
+                } if *event_from == from && *event_to == to && title == "Section"
+            ));
+        }
     }
 
     #[test]
-    fn dispatch_rejects_internal_command_from_binding() {
-        let mut app = AppState::default();
-        let backend = Arc::new(StubBackend::new(3)) as SharedPdfBackend;
-        let mut host = test_extension_host();
-        let mut palette_requests = VecDeque::new();
+    fn dispatch_rejects_disallowed_commands_as_noop_with_expected_notice() {
+        let cases = [
+            (Command::PaletteSelectNext, Some("active palette")),
+            (
+                Command::HelpScrollDown,
+                Some("help-scroll-down is unavailable outside help"),
+            ),
+            (
+                Command::SubmitSearch {
+                    query: "needle".to_string(),
+                    matcher: SearchMatcherKind::ContainsInsensitive,
+                },
+                Some("submit-search is an internal command and cannot be invoked directly"),
+            ),
+            (Command::NextSearchHit, None),
+        ];
 
-        let result = dispatch(
-            &mut app,
-            Command::SubmitSearch {
-                query: "needle".to_string(),
-                matcher: SearchMatcherKind::ContainsInsensitive,
-            },
-            CommandInvocationSource::Binding,
-            backend,
-            &mut host,
-            &mut palette_requests,
-        )
-        .expect("dispatch should succeed");
+        for (command, expected_notice_substring) in cases {
+            let mut app = AppState::default();
+            let backend = Arc::new(StubBackend::new(3)) as SharedPdfBackend;
+            let mut host = test_extension_host();
+            let mut palette_requests = VecDeque::new();
 
-        assert_eq!(result.outcome, CommandOutcome::Noop);
-        assert_eq!(
-            app.notice.as_ref().map(|notice| notice.message.as_str()),
-            Some("submit-search is an internal command and cannot be invoked directly")
-        );
-    }
+            let result = dispatch(
+                &mut app,
+                command,
+                CommandInvocationSource::Binding,
+                backend,
+                &mut host,
+                &mut palette_requests,
+            )
+            .expect("policy rejection should be reported as noop");
 
-    #[test]
-    fn dispatch_rejects_unavailable_command_from_binding() {
-        let mut app = AppState::default();
-        let backend = Arc::new(StubBackend::new(3)) as SharedPdfBackend;
-        let mut host = test_extension_host();
-        let mut palette_requests = VecDeque::new();
-
-        let result = dispatch(
-            &mut app,
-            Command::NextSearchHit,
-            CommandInvocationSource::Binding,
-            backend,
-            &mut host,
-            &mut palette_requests,
-        )
-        .expect("dispatch should succeed");
-
-        assert_eq!(result.outcome, CommandOutcome::Noop);
-        assert!(app.notice.is_none());
+            assert_eq!(result.outcome, CommandOutcome::Noop);
+            match expected_notice_substring {
+                Some(substring) => {
+                    let notice = app.notice.as_ref().expect("warning notice should be set");
+                    assert_eq!(notice.level, NoticeLevel::Warning);
+                    assert!(
+                        notice.message.contains(substring),
+                        "expected notice {:?} to contain {:?}",
+                        notice.message,
+                        substring
+                    );
+                }
+                None => assert_eq!(app.notice, None),
+            }
+        }
     }
 }

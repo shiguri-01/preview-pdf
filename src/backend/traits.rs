@@ -223,8 +223,8 @@ mod tests {
     fn _assert_pdf_backend_object_safe(_: &dyn PdfBackend) {}
 
     #[test]
-    fn text_page_plain_text_preserves_glyph_stream_text() {
-        let page = TextPage {
+    fn text_page_plain_text_concatenates_glyphs_in_stream_order() {
+        let unbounded = TextPage {
             width_pt: 100.0,
             height_pt: 100.0,
             glyphs: vec![
@@ -243,13 +243,9 @@ mod tests {
             ],
             dropped_glyphs: 0,
         };
+        assert_eq!(unbounded.plain_text(), "A B");
 
-        assert_eq!(page.plain_text(), "A B");
-    }
-
-    #[test]
-    fn text_page_plain_text_does_not_infer_line_breaks_from_geometry() {
-        let page = TextPage {
+        let multi_line_geometry = TextPage {
             width_pt: 100.0,
             height_pt: 100.0,
             glyphs: vec![
@@ -278,7 +274,6 @@ mod tests {
             ],
             dropped_glyphs: 1,
         };
-
-        assert_eq!(page.plain_text(), "A B");
+        assert_eq!(multi_line_geometry.plain_text(), "A B");
     }
 }

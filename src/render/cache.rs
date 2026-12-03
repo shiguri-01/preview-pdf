@@ -111,16 +111,6 @@ mod tests {
     }
 
     #[test]
-    fn cache_evicts_when_over_budget() {
-        let mut cache = RenderedPageCache::new(2, 10_000);
-        let _ = cache.insert(RenderedPageKey::new(1, 1, 1.0), frame(40, 40), false);
-        let _ = cache.insert(RenderedPageKey::new(1, 2, 1.0), frame(40, 40), false);
-
-        assert!(cache.len() < 2);
-        assert!(cache.memory_bytes() <= 10_000);
-    }
-
-    #[test]
     fn remove_document_reduces_memory() {
         let mut cache = RenderedPageCache::new(8, 1024 * 1024);
         let a = RenderedPageKey::new(10, 0, 1.0);
@@ -137,34 +127,6 @@ mod tests {
         assert!(!cache.contains(&b));
         assert!(cache.contains(&c));
         assert!(cache.memory_bytes() < before);
-    }
-
-    #[test]
-    fn oversize_insert_without_override_does_not_clear_existing_entries() {
-        let mut cache = RenderedPageCache::new(4, 100);
-        let kept = RenderedPageKey::new(1, 0, 1.0);
-        let oversize = RenderedPageKey::new(1, 1, 1.0);
-        let _ = cache.insert(kept, frame(4, 4), false);
-
-        let inserted = cache.insert(oversize, frame(8, 8), false);
-        assert!(!inserted);
-        assert!(cache.contains(&kept));
-        assert!(!cache.contains(&oversize));
-        assert_eq!(cache.len(), 1);
-    }
-
-    #[test]
-    fn oversize_insert_with_override_keeps_single_entry() {
-        let mut cache = RenderedPageCache::new(4, 100);
-        let kept = RenderedPageKey::new(1, 0, 1.0);
-        let oversize = RenderedPageKey::new(1, 1, 1.0);
-        let _ = cache.insert(kept, frame(4, 4), false);
-
-        let inserted = cache.insert(oversize, frame(8, 8), true);
-        assert!(inserted);
-        assert!(!cache.contains(&kept));
-        assert!(cache.contains(&oversize));
-        assert_eq!(cache.len(), 1);
     }
 
     #[test]

@@ -324,6 +324,17 @@ mod tests {
     fn results_list_shows_index_snippet_and_page() {
         let provider = SearchResultsPaletteProvider;
         let app = PaletteAppSnapshot::default();
+        let empty_extensions = ExtensionUiSnapshot::default();
+        let empty_ctx = PaletteContext {
+            app,
+            extensions: &empty_extensions,
+            input: "",
+        };
+        assert_eq!(
+            provider.assistive_text(&empty_ctx, None),
+            Some("0 hits".to_string())
+        );
+
         let extensions = ExtensionUiSnapshot {
             search: crate::search::SearchUiSnapshot {
                 results_entries: vec![SearchPaletteEntry {
@@ -354,107 +365,67 @@ mod tests {
     }
 
     #[test]
-    fn results_initial_selection_accepts_right_page_of_visible_spread() {
+    fn results_initial_selection_matches_visible_pages_for_layout() {
         let provider = SearchResultsPaletteProvider;
-        let app = PaletteAppSnapshot {
-            current_page: 4,
-            page_layout_mode: PageLayoutMode::Spread,
-            spread_cover_policy: SpreadCoverPolicy::Paired,
-        };
-        let extensions = ExtensionUiSnapshot {
-            search: crate::search::SearchUiSnapshot {
-                results_entries: vec![
-                    SearchPaletteEntry {
-                        index: 1,
-                        page: 8,
-                        snippet: "other".to_string(),
-                        snippet_match_start: None,
-                        snippet_match_end: None,
-                    },
-                    SearchPaletteEntry {
-                        index: 2,
-                        page: 5,
-                        snippet: "right".to_string(),
-                        snippet_match_start: None,
-                        snippet_match_end: None,
-                    },
-                ]
-                .into(),
-                ..Default::default()
-            },
-            ..ExtensionUiSnapshot::default()
-        };
-        let ctx = PaletteContext {
-            app,
-            extensions: &extensions,
-            input: "",
-        };
-        let candidates = provider.list(&ctx).expect("results list should build");
-
-        assert_eq!(
-            provider.initial_selected_candidate(&ctx, &candidates),
-            Some(1)
-        );
-    }
-
-    #[test]
-    fn results_initial_selection_does_not_treat_cover_solo_as_spread() {
-        let provider = SearchResultsPaletteProvider;
-        let app = PaletteAppSnapshot {
-            current_page: 0,
-            page_layout_mode: PageLayoutMode::Spread,
-            spread_cover_policy: SpreadCoverPolicy::Cover,
-        };
-        let extensions = ExtensionUiSnapshot {
-            search: crate::search::SearchUiSnapshot {
-                results_entries: vec![
-                    SearchPaletteEntry {
-                        index: 1,
-                        page: 0,
-                        snippet: "cover".to_string(),
-                        snippet_match_start: None,
-                        snippet_match_end: None,
-                    },
-                    SearchPaletteEntry {
-                        index: 2,
-                        page: 1,
-                        snippet: "next".to_string(),
-                        snippet_match_start: None,
-                        snippet_match_end: None,
-                    },
-                ]
-                .into(),
-                ..Default::default()
-            },
-            ..ExtensionUiSnapshot::default()
-        };
-        let ctx = PaletteContext {
-            app,
-            extensions: &extensions,
-            input: "",
-        };
-        let candidates = provider.list(&ctx).expect("results list should build");
-
-        assert_eq!(
-            provider.initial_selected_candidate(&ctx, &candidates),
-            Some(0)
-        );
-    }
-
-    #[test]
-    fn results_assistive_text_shows_zero_hits() {
-        let provider = SearchResultsPaletteProvider;
-        let app = PaletteAppSnapshot::default();
-        let extensions = ExtensionUiSnapshot::default();
-        let ctx = PaletteContext {
-            app,
-            extensions: &extensions,
-            input: "",
+        let entry = |index: usize, page: usize, snippet: &str| SearchPaletteEntry {
+            index,
+            page,
+            snippet: snippet.to_string(),
+            snippet_match_start: None,
+            snippet_match_end: None,
         };
 
-        assert_eq!(
-            provider.assistive_text(&ctx, None),
-            Some("0 hits".to_string())
-        );
+        for (name, app, entries, expected) in [
+            (
+                "spread selects hit on right page",
+                PaletteAppSnapshot {
+                    current_page: 4,
+                    page_layout_mode: PageLayoutMode::Spread,
+                    spread_cover_policy: SpreadCoverPolicy::Paired,
+                },
+                vec![entry(1, 8, "other"), entry(2, 5, "right")],
+                Some(1),
+            ),
+            (
+                "cover solo selects cover page",
+                PaletteAppSnapshot {
+                    current_page: 0,
+                    page_layout_mode: PageLayoutMode::Spread,
+                    spread_cover_policy: SpreadCoverPolicy::Cover,
+                },
+                vec![entry(1, 0, "cover"), entry(2, 1, "next")],
+                Some(0),
+            ),
+            (
+                "cover solo does not select following page as spread partner",
+                PaletteAppSnapshot {
+                    current_page: 0,
+                    page_layout_mode: PageLayoutMode::Spread,
+                    spread_cover_policy: SpreadCoverPolicy::Cover,
+                },
+                vec![entry(1, 1, "next")],
+                None,
+            ),
+        ] {
+            let extensions = ExtensionUiSnapshot {
+                search: crate::search::SearchUiSnapshot {
+                    results_entries: entries.into(),
+                    ..Default::default()
+                },
+                ..ExtensionUiSnapshot::default()
+            };
+            let ctx = PaletteContext {
+                app,
+                extensions: &extensions,
+                input: "",
+            };
+            let candidates = provider.list(&ctx).expect("results list should build");
+
+            assert_eq!(
+                provider.initial_selected_candidate(&ctx, &candidates),
+                expected,
+                "{name}"
+            );
+        }
     }
 }

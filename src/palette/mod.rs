@@ -1,3 +1,6 @@
+//! Shared palette session surface and provider traits.
+//! Providers build rows and return typed effects without mutating app state or queues directly.
+
 mod candidate;
 mod effect;
 mod kind;

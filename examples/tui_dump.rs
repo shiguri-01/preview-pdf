@@ -2,7 +2,6 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 
 use clap::Parser;
-use pvf::app::headless::{DEFAULT_HEADLESS_HEIGHT, DEFAULT_HEADLESS_WIDTH};
 use pvf::app::{
     App, HeadlessConfig, HeadlessFrameSnapshot, HeadlessStep, NoticeLevel, parse_key_sequence,
 };
@@ -16,14 +15,14 @@ use unicode_width::UnicodeWidthStr;
 struct Cli {
     #[arg(long, value_name = "PATH", help = "PDF file to open")]
     pdf: PathBuf,
-    #[arg(long, default_value_t = DEFAULT_HEADLESS_WIDTH, help = "Terminal width in columns")]
+    #[arg(long, default_value_t = HeadlessConfig::default().width, help = "Terminal width in columns")]
     width: u16,
-    #[arg(long, default_value_t = DEFAULT_HEADLESS_HEIGHT, help = "Terminal height in rows")]
+    #[arg(long, default_value_t = HeadlessConfig::default().height, help = "Terminal height in rows")]
     height: u16,
     #[arg(
         long,
         value_name = "SEQ",
-        help = "Key sequence to send (comma-separated steps, e.g. \"j,:,h,e,l,p,<enter>\" or \":goto-page 2<enter>\")"
+        help = "Key sequence to send (comma-separated steps; use <comma> for a literal comma, e.g. \"j,:goto-page 2<enter>\")"
     )]
     keys: Option<String>,
     #[arg(long, help = "Print the rendered frame after each step")]

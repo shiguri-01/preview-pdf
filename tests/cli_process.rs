@@ -158,8 +158,8 @@ fn missing_config_file_is_rejected_cleanly() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        !stderr.trim().is_empty(),
-        "expected diagnostic error message for missing config"
+        stderr.contains("config path does not exist") && stderr.contains("missing_config.toml"),
+        "expected missing-config error diagnostic, got:\n{stderr}"
     );
 }
 
@@ -179,7 +179,7 @@ fn invalid_toml_config_file_is_rejected_cleanly() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        !stderr.trim().is_empty(),
-        "expected TOML parse diagnostic on stderr"
+        stderr.contains("failed to parse config") && stderr.contains("invalid.toml"),
+        "expected TOML parse diagnostic on stderr, got:\n{stderr}"
     );
 }

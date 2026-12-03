@@ -69,11 +69,11 @@ impl App {
         let mut runtime = self.initialize_runtime(
             Arc::clone(&document.backend),
             session,
+            event_mode,
             event_tx,
             event_rx,
             event_bus,
         )?;
-        runtime.mode = event_mode;
         if let RuntimeMode::Interactive { watch } = event_mode {
             runtime.event_bus.start_input(runtime.event_tx.clone());
             if watch {
@@ -114,7 +114,7 @@ impl App {
             let step = self.process_runtime_iteration(runtime, document.backend.as_ref())?;
             let observation = self.driver_observation(runtime, &step);
             let mut handle = RuntimeDriverHandle::new(&runtime.event_tx);
-            match driver.on_iteration(observation.clone(), &mut handle)? {
+            match driver.on_iteration(&observation, &mut handle)? {
                 RuntimeDriverDecision::Continue => {}
                 RuntimeDriverDecision::Finish => {
                     return driver.on_finish(observation, self.driver_metrics_snapshot());
@@ -142,7 +142,8 @@ impl App {
         let event_queue_empty =
             runtime.event_rx.is_empty() && runtime.extension_worker_rx.is_empty();
         let reload_in_flight = runtime.reload_in_flight || runtime.pending_reload.is_some();
-        let search_in_flight = runtime.search_in_flight;
+        let search_in_flight = self.interaction.extensions.search().is_in_progress();
+        let pending_key_sequence = self.interaction.pending_sequence_status().is_some();
         RuntimeObservation {
             page_count: step.page_count,
             current_page: self.state.current_page,
@@ -158,6 +159,7 @@ impl App {
             event_queue_empty,
             reload_in_flight,
             search_in_flight,
+            pending_key_sequence,
             system_idle: step.current_cached
                 && render_in_flight == 0
                 && !presenter_pending

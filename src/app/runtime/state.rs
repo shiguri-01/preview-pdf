@@ -36,7 +36,6 @@ pub(in crate::app) struct AppRuntime<S> {
     pub(in crate::app) pending_reload: Option<DocumentReloadRequest>,
     pub(in crate::app) reload_retry_attempts: u8,
     pub(in crate::app) reload_generation: u64,
-    pub(in crate::app) search_in_flight: bool,
 }
 
 pub(in crate::app) struct ActiveDocument {

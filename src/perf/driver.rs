@@ -68,7 +68,7 @@ impl RuntimeDriver for PerfRuntimeDriver {
 
     fn on_iteration(
         &mut self,
-        observation: RuntimeObservation,
+        observation: &RuntimeObservation,
         handle: &mut RuntimeDriverHandle<'_>,
     ) -> AppResult<RuntimeDriverDecision> {
         if !observation.system_idle {
@@ -232,6 +232,7 @@ mod tests {
             event_queue_empty: true,
             reload_in_flight: false,
             search_in_flight: false,
+            pending_key_sequence: false,
             system_idle,
         }
     }
@@ -252,7 +253,7 @@ mod tests {
         let mut handle = RuntimeDriverHandle::new(&tx);
         assert!(matches!(
             driver
-                .on_iteration(observation(0, 3, false), &mut handle)
+                .on_iteration(&observation(0, 3, false), &mut handle)
                 .expect("driver should advance"),
             RuntimeDriverDecision::Continue
         ));
@@ -260,7 +261,7 @@ mod tests {
 
         assert!(matches!(
             driver
-                .on_iteration(observation(0, 3, true), &mut handle)
+                .on_iteration(&observation(0, 3, true), &mut handle)
                 .expect("driver should advance"),
             RuntimeDriverDecision::Continue
         ));
@@ -283,7 +284,7 @@ mod tests {
 
         assert!(matches!(
             driver
-                .on_iteration(observation(0, 3, true), &mut handle)
+                .on_iteration(&observation(0, 3, true), &mut handle)
                 .expect("driver should advance"),
             RuntimeDriverDecision::Continue
         ));
@@ -295,7 +296,7 @@ mod tests {
 
         assert!(matches!(
             driver
-                .on_iteration(observation(2, 3, true), &mut handle)
+                .on_iteration(&observation(2, 3, true), &mut handle)
                 .expect("driver should advance"),
             RuntimeDriverDecision::Continue
         ));

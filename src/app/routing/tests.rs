@@ -82,7 +82,7 @@ impl RuntimeDriver for RestoreProbeDriver {
 
     fn on_iteration(
         &mut self,
-        _observation: RuntimeObservation,
+        _observation: &RuntimeObservation,
         _handle: &mut RuntimeDriverHandle<'_>,
     ) -> AppResult<RuntimeDriverDecision> {
         Ok(RuntimeDriverDecision::Finish)
@@ -266,7 +266,14 @@ fn wake_event_flushes_expired_sequence_command() {
     let (event_tx, event_rx, event_bus) = crate::app::event_bus::EventBusRuntime::spawn_headless();
     let session = StubSession::new(80, 24);
     let mut runtime = app
-        .initialize_runtime(Arc::clone(&backend), session, event_tx, event_rx, event_bus)
+        .initialize_runtime(
+            Arc::clone(&backend),
+            session,
+            crate::app::RuntimeMode::Headless,
+            event_tx,
+            event_rx,
+            event_bus,
+        )
         .expect("runtime should initialize");
     let mut document = ActiveDocument::new(Arc::clone(&backend));
 
@@ -330,7 +337,14 @@ fn input_outcome_applies_expired_command_before_latest_command() {
     let (event_tx, event_rx, event_bus) = crate::app::event_bus::EventBusRuntime::spawn_headless();
     let session = StubSession::new(80, 24);
     let mut runtime = app
-        .initialize_runtime(Arc::clone(&backend), session, event_tx, event_rx, event_bus)
+        .initialize_runtime(
+            Arc::clone(&backend),
+            session,
+            crate::app::RuntimeMode::Headless,
+            event_tx,
+            event_rx,
+            event_bus,
+        )
         .expect("runtime should initialize");
     let mut document = ActiveDocument::new(Arc::clone(&backend));
 
@@ -400,7 +414,14 @@ fn focus_changing_timeout_drops_waited_input() {
     let (event_tx, event_rx, event_bus) = crate::app::event_bus::EventBusRuntime::spawn_headless();
     let session = StubSession::new(80, 24);
     let mut runtime = app
-        .initialize_runtime(Arc::clone(&backend), session, event_tx, event_rx, event_bus)
+        .initialize_runtime(
+            Arc::clone(&backend),
+            session,
+            crate::app::RuntimeMode::Headless,
+            event_tx,
+            event_rx,
+            event_bus,
+        )
         .expect("runtime should initialize");
     let mut document = ActiveDocument::new(Arc::clone(&backend));
 
@@ -441,7 +462,14 @@ fn palette_close_from_input_applies_before_queued_input() {
     let (event_tx, event_rx, event_bus) = crate::app::event_bus::EventBusRuntime::spawn_headless();
     let session = StubSession::new(80, 24);
     let mut runtime = app
-        .initialize_runtime(Arc::clone(&backend), session, event_tx, event_rx, event_bus)
+        .initialize_runtime(
+            Arc::clone(&backend),
+            session,
+            crate::app::RuntimeMode::Headless,
+            event_tx,
+            event_rx,
+            event_bus,
+        )
         .expect("runtime should initialize");
     runtime
         .event_tx
@@ -484,7 +512,14 @@ fn command_error_becomes_notice_and_runtime_continues() {
     let (event_tx, event_rx, event_bus) = crate::app::event_bus::EventBusRuntime::spawn_headless();
     let session = StubSession::new(80, 24);
     let mut runtime = app
-        .initialize_runtime(Arc::clone(&backend), session, event_tx, event_rx, event_bus)
+        .initialize_runtime(
+            Arc::clone(&backend),
+            session,
+            crate::app::RuntimeMode::Headless,
+            event_tx,
+            event_rx,
+            event_bus,
+        )
         .expect("runtime should initialize");
     let mut document = ActiveDocument::new(Arc::clone(&backend));
 
@@ -519,7 +554,14 @@ fn reload_document_command_starts_reload_without_blocking_loop() {
     let (event_tx, event_rx, event_bus) = crate::app::event_bus::EventBusRuntime::spawn_headless();
     let session = StubSession::new(80, 24);
     let mut runtime = app
-        .initialize_runtime(Arc::clone(&backend), session, event_tx, event_rx, event_bus)
+        .initialize_runtime(
+            Arc::clone(&backend),
+            session,
+            crate::app::RuntimeMode::Headless,
+            event_tx,
+            event_rx,
+            event_bus,
+        )
         .expect("runtime should initialize");
 
     let control = app
@@ -558,7 +600,14 @@ fn document_reload_success_replaces_document_clamps_page_and_resets_retry_state(
     let (event_tx, event_rx, event_bus) = crate::app::event_bus::EventBusRuntime::spawn_headless();
     let session = StubSession::new(80, 24);
     let mut runtime = app
-        .initialize_runtime(Arc::clone(&first), session, event_tx, event_rx, event_bus)
+        .initialize_runtime(
+            Arc::clone(&first),
+            session,
+            crate::app::RuntimeMode::Headless,
+            event_tx,
+            event_rx,
+            event_bus,
+        )
         .expect("runtime should initialize");
     runtime.ui_actor.clear_redraw();
     runtime.reload_in_flight = true;
@@ -611,7 +660,14 @@ fn document_reload_replaces_backend_when_doc_id_matches() {
     let (event_tx, event_rx, event_bus) = crate::app::event_bus::EventBusRuntime::spawn_headless();
     let session = StubSession::new(80, 24);
     let mut runtime = app
-        .initialize_runtime(Arc::clone(&first), session, event_tx, event_rx, event_bus)
+        .initialize_runtime(
+            Arc::clone(&first),
+            session,
+            crate::app::RuntimeMode::Headless,
+            event_tx,
+            event_rx,
+            event_bus,
+        )
         .expect("runtime should initialize");
     runtime.ui_actor.clear_redraw();
     runtime.reload_in_flight = true;
@@ -648,7 +704,14 @@ fn manual_document_reload_failure_keeps_previous_document() {
     let (event_tx, event_rx, event_bus) = crate::app::event_bus::EventBusRuntime::spawn_headless();
     let session = StubSession::new(80, 24);
     let mut runtime = app
-        .initialize_runtime(Arc::clone(&backend), session, event_tx, event_rx, event_bus)
+        .initialize_runtime(
+            Arc::clone(&backend),
+            session,
+            crate::app::RuntimeMode::Headless,
+            event_tx,
+            event_rx,
+            event_bus,
+        )
         .expect("runtime should initialize");
     runtime.ui_actor.clear_redraw();
     runtime.reload_in_flight = true;
@@ -685,7 +748,14 @@ fn file_reload_failure_keeps_previous_document_and_retries_quietly() {
     let (event_tx, event_rx, event_bus) = crate::app::event_bus::EventBusRuntime::spawn_headless();
     let session = StubSession::new(80, 24);
     let mut runtime = app
-        .initialize_runtime(Arc::clone(&backend), session, event_tx, event_rx, event_bus)
+        .initialize_runtime(
+            Arc::clone(&backend),
+            session,
+            crate::app::RuntimeMode::Headless,
+            event_tx,
+            event_rx,
+            event_bus,
+        )
         .expect("runtime should initialize");
     runtime.ui_actor.clear_redraw();
     runtime.reload_in_flight = true;
@@ -736,7 +806,14 @@ fn file_reload_failure_after_retry_budget_shows_warning() {
     let (event_tx, event_rx, event_bus) = crate::app::event_bus::EventBusRuntime::spawn_headless();
     let session = StubSession::new(80, 24);
     let mut runtime = app
-        .initialize_runtime(Arc::clone(&backend), session, event_tx, event_rx, event_bus)
+        .initialize_runtime(
+            Arc::clone(&backend),
+            session,
+            crate::app::RuntimeMode::Headless,
+            event_tx,
+            event_rx,
+            event_bus,
+        )
         .expect("runtime should initialize");
     runtime.ui_actor.clear_redraw();
     runtime.reload_in_flight = true;
@@ -784,7 +861,14 @@ fn completed_reload_with_pending_request_starts_pending_reload_and_discards_stal
             crate::app::event_bus::EventBusRuntime::spawn_headless();
         let session = StubSession::new(80, 24);
         let mut runtime = app
-            .initialize_runtime(Arc::clone(&first), session, event_tx, event_rx, event_bus)
+            .initialize_runtime(
+                Arc::clone(&first),
+                session,
+                crate::app::RuntimeMode::Headless,
+                event_tx,
+                event_rx,
+                event_bus,
+            )
             .expect("runtime should initialize");
         runtime.ui_actor.clear_redraw();
         runtime.reload_in_flight = true;
@@ -847,7 +931,14 @@ fn stale_generation_reload_retry_is_ignored() {
     let (event_tx, event_rx, event_bus) = crate::app::event_bus::EventBusRuntime::spawn_headless();
     let session = StubSession::new(80, 24);
     let mut runtime = app
-        .initialize_runtime(Arc::clone(&backend), session, event_tx, event_rx, event_bus)
+        .initialize_runtime(
+            Arc::clone(&backend),
+            session,
+            crate::app::RuntimeMode::Headless,
+            event_tx,
+            event_rx,
+            event_bus,
+        )
         .expect("runtime should initialize");
     runtime.reload_generation = 2;
     runtime.reload_retry_attempts = 3;
@@ -883,7 +974,14 @@ fn command_event_returns_break_when_effect_channel_is_closed() {
     let (event_tx, event_rx, event_bus) = crate::app::event_bus::EventBusRuntime::spawn_headless();
     let session = StubSession::new(80, 24);
     let mut runtime = app
-        .initialize_runtime(Arc::clone(&backend), session, event_tx, event_rx, event_bus)
+        .initialize_runtime(
+            Arc::clone(&backend),
+            session,
+            crate::app::RuntimeMode::Headless,
+            event_tx,
+            event_rx,
+            event_bus,
+        )
         .expect("runtime should initialize");
     runtime.event_rx.close();
     let mut document = ActiveDocument::new(Arc::clone(&backend));
@@ -914,7 +1012,14 @@ fn noop_command_redraws_only_when_visible_state_changes() {
     let (event_tx, event_rx, event_bus) = crate::app::event_bus::EventBusRuntime::spawn_headless();
     let session = StubSession::new(80, 24);
     let mut runtime = app
-        .initialize_runtime(Arc::clone(&backend), session, event_tx, event_rx, event_bus)
+        .initialize_runtime(
+            Arc::clone(&backend),
+            session,
+            crate::app::RuntimeMode::Headless,
+            event_tx,
+            event_rx,
+            event_bus,
+        )
         .expect("runtime should initialize");
     let mut document = ActiveDocument::new(Arc::clone(&backend));
     runtime.ui_actor.clear_redraw();

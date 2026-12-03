@@ -47,6 +47,10 @@ impl SearchRuntime {
         self.state.open_palette()
     }
 
+    pub fn is_in_progress(&self) -> bool {
+        self.state.in_progress
+    }
+
     pub fn submit(
         &mut self,
         app: &mut AppState,

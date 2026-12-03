@@ -46,7 +46,8 @@ Keep the reader's terminal experience central when adding or changing features:
 
 ## Validation & Git
 
-Use `nix develop` (or direnv via `.envrc`). Before handoff on Rust changes, run:
+Install the development tools with `mise install`. For Rust changes, run the
+following checks through `mise exec -- <command>` before handoff.
 
 - `cargo fmt --check`
 - `cargo test`

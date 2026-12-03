@@ -77,14 +77,13 @@ Image quality and compatibility depend on terminal image protocol support such a
 
 ## Development
 
-With Nix flakes enabled, enter the project development shell:
+With [mise](https://mise.jdx.dev/getting-started.html) installed, install the
+development tools and run commands through mise.
 
 ```bash
-nix develop
+mise install
+mise exec -- cargo test
 ```
 
-Or allow direnv to load it automatically:
-
-```bash
-direnv allow
-```
+If you use direnv for shell activation, run `direnv allow` to load the tools
+when you enter the project.

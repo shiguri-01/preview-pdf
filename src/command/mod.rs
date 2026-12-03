@@ -1,3 +1,6 @@
+//! Typed command catalog, parser, policy checks, and effect-returning dispatch.
+//! Handlers return `CommandEffects`; dispatch applies effects and emits events in one place.
+
 mod catalog;
 mod dispatch;
 mod effects;

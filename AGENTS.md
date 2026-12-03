@@ -1,44 +1,52 @@
 # Repository Guidelines
 
-`pvf` is a Rust CLI/TUI PDF viewer.
+`pvf` is a keyboard-first Rust CLI/TUI PDF viewer.
 
-## Development
+## Product & UX Principles
 
-Use `nix develop` for the flake-provided environment; direnv can load it via
-`.envrc`. Choose validation for the changed surface:
+Keep the reader's terminal experience central when adding or changing features:
 
-- Rust changes: `cargo check` or a focused test during iteration. Before
-  handoff, use `cargo fmt --check`, `cargo test`, and
-  `cargo clippy --all-targets --all-features -- -D warnings`.
-- Docs and instructions only: check the diff and affected references; Cargo
-  validation is unnecessary unless Rust-facing artifacts also change.
+- Target user: someone reading papers, technical books, or Typst output in a
+  terminal using keyboard navigation.
+- PDF content is the focus; keep chrome, status text, and notices minimal and
+  low-noise.
+- Prefer immediate, predictable key behavior over extra modes, confirmations,
+  or configuration knobs.
+- `<esc>` should always back out of transient interactive state cleanly.
+- Before implementing a new user-facing feature, align on a brief keystroke
+  flow and an ASCII screen sketch of the intended TUI layout and edge states.
 
-For implementation requests, carry the change through relevant validation and
-fix failures caused by it. Routine local edits and checks within the requested
-scope do not need separate confirmation. Report remaining blockers and anything
-that could not be verified.
+## Code First
 
-## Project Knowledge
-
-`docs/README.md` routes developer documentation. Consult architecture guidance
-for ownership changes, reference guidance for stable contracts, and testing
-guidance for test placement or validation policy. Update affected documentation
-when those contracts change; keep local implementation details in code and tests.
-Complete command, configuration, and registry inventories belong in code;
-developer docs explain their contracts and rationale without duplicating lists.
-
-Repo-local skills provide guidance for specific workflows. Load those relevant
-to the task.
-
-## Design and Tests
-
+- Code, types, lints, and tests are the source of truth; do not add prose docs
+  that restate module inventories or signatures.
+- When an agent or bug exposes a recurring failure mode, push the guardrail
+  down into types, clippy lints, CI, or invariant tests instead of adding prose
+  rules.
 - Prefer one clear implementation path. Do not add fallbacks, aliases, or
-  legacy shims unless the task calls for them.
-- When behavior changes, update the affected implementation and tests directly.
-- Use in-file `#[cfg(test)]` modules by default. Reserve `<module>/tests` for
-  public-facing module contracts and repository `tests/` for process behavior.
+  legacy shims unless explicitly requested.
 
-## Commits and Pull Requests
+## Tests & Verification
 
-Preferred commit format: `<type>(<scope>): <summary>` where useful.
-Use `pr-workflow` for GitHub PR creation, inspection, or updates.
+- Write tests as present-tense executable specs for observable contracts and
+  invariants (public CLI/TUI behavior, rendering/cache/generation safety,
+  parsing, and keymap/command consistency).
+- Do not add tests that rubber-stamp internal implementation details or encode
+  past bug-fix history in names (`preserve_existing`, `legacy`, `still`,
+  `no_longer`, etc.).
+- When fixing a bug, strengthen the relevant spec, invariant, or headless TUI
+  scenario test rather than adding a narrow internal-plumbing test.
+- Run headless TUI scenarios with `cargo test --test tui_scenarios`, or inspect
+  rendered terminal frames directly with
+  `cargo run --example tui_dump -- --pdf <path> --keys "<seq>"`.
+
+## Validation & Git
+
+Use `nix develop` (or direnv via `.envrc`). Before handoff on Rust changes, run:
+
+- `cargo fmt --check`
+- `cargo test`
+- `cargo clippy --all-targets --all-features -- -D warnings`
+
+Preferred commit format: `<type>(<scope>): <summary>`. Use `pr-workflow` for
+GitHub PR operations.

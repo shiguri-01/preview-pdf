@@ -1,3 +1,6 @@
+//! Interactive and headless viewer runtime coordinated around one `App` event loop.
+//! State mutations flow through owned runtime objects, typed commands, and worker completions.
+
 mod actors;
 mod constants;
 mod core;

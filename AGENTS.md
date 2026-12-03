@@ -27,14 +27,19 @@ Keep the reader's terminal experience central when adding or changing features:
 
 ## Tests & Verification
 
-- Write tests as present-tense executable specs for observable contracts and
-  invariants (public CLI/TUI behavior, rendering/cache/generation safety,
-  parsing, and keymap/command consistency).
-- Do not add tests that rubber-stamp internal implementation details or encode
-  past bug-fix history in names (`preserve_existing`, `legacy`, `still`,
-  `no_longer`, etc.).
-- When fixing a bug, strengthen the relevant spec, invariant, or headless TUI
-  scenario test rather than adding a narrow internal-plumbing test.
+- Test observable behavior and invariants, not internal implementation details
+  or mocks that mirror the code—no test is better than a brittle rubber-stamp
+  test.
+- Write tests as present-tense specs readable without git history; avoid
+  bug-history naming (`preserve_existing`, `legacy`, `still`, `no_longer`, etc.).
+- Bug-fix flow:
+  1. Reproduce the failure first at an observable boundary (a failing
+     `tui_scenarios` / CLI / contract test, or `tui_dump` output) before
+     editing production code.
+  2. Prefer making the bug impossible via types or clippy lints, or folding the
+     case into an existing spec/invariant test, rather than adding a one-off
+     post-hoc test that affirms the patch.
+  3. Prove the fix with real runtime execution, not just passing unit mocks.
 - Run headless TUI scenarios with `cargo test --test tui_scenarios`, or inspect
   rendered terminal frames directly with
   `cargo run --example tui_dump -- --pdf <path> --keys "<seq>"`.

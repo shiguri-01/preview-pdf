@@ -73,6 +73,7 @@ impl App {
             event_rx,
             event_bus,
         )?;
+        runtime.mode = event_mode;
         if let RuntimeMode::Interactive { watch } = event_mode {
             runtime.event_bus.start_input(runtime.event_tx.clone());
             if watch {
@@ -113,7 +114,7 @@ impl App {
             let step = self.process_runtime_iteration(runtime, document.backend.as_ref())?;
             let observation = self.driver_observation(runtime, &step);
             let mut handle = RuntimeDriverHandle::new(&runtime.event_tx);
-            match driver.on_iteration(observation, &mut handle)? {
+            match driver.on_iteration(observation.clone(), &mut handle)? {
                 RuntimeDriverDecision::Continue => {}
                 RuntimeDriverDecision::Finish => {
                     return driver.on_finish(observation, self.driver_metrics_snapshot());
@@ -140,19 +141,30 @@ impl App {
         let redraw_pending = runtime.ui_actor.needs_redraw();
         let event_queue_empty =
             runtime.event_rx.is_empty() && runtime.extension_worker_rx.is_empty();
+        let reload_in_flight = runtime.reload_in_flight || runtime.pending_reload.is_some();
+        let search_in_flight = runtime.search_in_flight;
         RuntimeObservation {
             page_count: step.page_count,
             current_page: self.state.current_page,
+            mode: self.state.mode,
+            zoom: self.state.zoom,
+            notice: self.state.notice.clone(),
+            viewer_has_image: self.render.viewer_has_image,
+            palette_open: self.interaction.palette.session.active_kind().is_some(),
             current_cached: step.current_cached,
             render_in_flight,
             presenter_pending,
             redraw_pending,
             event_queue_empty,
+            reload_in_flight,
+            search_in_flight,
             system_idle: step.current_cached
                 && render_in_flight == 0
                 && !presenter_pending
                 && !redraw_pending
-                && event_queue_empty,
+                && event_queue_empty
+                && !reload_in_flight
+                && !search_in_flight,
         }
     }
 

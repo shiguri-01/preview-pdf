@@ -5,21 +5,30 @@ use crate::error::{AppError, AppResult};
 use crate::event::DomainEvent;
 use crate::metrics::PerfStats;
 
+use super::state::{Mode, Notice};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RuntimeMode {
     Interactive { watch: bool },
     Headless,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RuntimeObservation {
     pub(crate) page_count: usize,
     pub(crate) current_page: usize,
+    pub(crate) mode: Mode,
+    pub(crate) zoom: f32,
+    pub(crate) notice: Option<Notice>,
+    pub(crate) viewer_has_image: bool,
+    pub(crate) palette_open: bool,
     pub(crate) current_cached: bool,
     pub(crate) render_in_flight: usize,
     pub(crate) presenter_pending: bool,
     pub(crate) redraw_pending: bool,
     pub(crate) event_queue_empty: bool,
+    pub(crate) reload_in_flight: bool,
+    pub(crate) search_in_flight: bool,
     pub(crate) system_idle: bool,
 }
 
@@ -62,10 +71,14 @@ impl<'a> RuntimeDriverHandle<'a> {
         Self { event_tx }
     }
 
-    pub(crate) fn enqueue_command(&mut self, request: CommandRequest) -> AppResult<()> {
+    pub(crate) fn enqueue_event(&mut self, event: DomainEvent) -> AppResult<()> {
         self.event_tx
-            .send(DomainEvent::Command(request))
-            .map_err(|_| AppError::unsupported("runtime command channel closed"))
+            .send(event)
+            .map_err(|_| AppError::unsupported("runtime event channel closed"))
+    }
+
+    pub(crate) fn enqueue_command(&mut self, request: CommandRequest) -> AppResult<()> {
+        self.enqueue_event(DomainEvent::Command(request))
     }
 
     pub(crate) fn enqueue_commands(

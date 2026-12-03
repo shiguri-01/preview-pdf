@@ -12,10 +12,12 @@ use crate::render::worker::RenderWorker;
 use super::super::actors::{InputActor, RenderActor, UiActor};
 use super::super::event_bus::EventBusRuntime;
 use super::super::render_ops::{CurrentInterestKeys, PrefetchDispatchContext, RequiredRenderPages};
+use super::super::runtime_driver::RuntimeMode;
 use super::super::terminal_session::TerminalSession;
 use super::super::view_ops::InitialPreviewPlan;
 
 pub(in crate::app) struct AppRuntime<S> {
+    pub(in crate::app) mode: RuntimeMode,
     pub(in crate::app) prefetch_pause_after_input: Duration,
     pub(in crate::app) input_poll_timeout_idle: Duration,
     pub(in crate::app) input_poll_timeout_busy: Duration,
@@ -34,6 +36,7 @@ pub(in crate::app) struct AppRuntime<S> {
     pub(in crate::app) pending_reload: Option<DocumentReloadRequest>,
     pub(in crate::app) reload_retry_attempts: u8,
     pub(in crate::app) reload_generation: u64,
+    pub(in crate::app) search_in_flight: bool,
 }
 
 pub(in crate::app) struct ActiveDocument {

@@ -6,8 +6,7 @@
 
 Keep the reader's terminal experience central when adding or changing features:
 
-- Target user: someone reading papers, technical books, or Typst output in a
-  terminal using keyboard navigation.
+- Target user: someone viewing PDFs in a terminal using keyboard navigation.
 - PDF content is the focus; keep chrome, status text, and notices minimal and
   low-noise.
 - Prefer immediate, predictable key behavior over extra modes, confirmations,

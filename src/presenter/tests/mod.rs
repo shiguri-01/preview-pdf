@@ -49,7 +49,7 @@ fn render_until_ready(presenter: &mut RatatuiImagePresenter, area: Rect) {
             })
             .expect("draw should pass");
         let _ = presenter.drain_background_events();
-        thread::sleep(Duration::from_millis(5));
+        thread::yield_now();
     }
     assert!(
         first_ready_key(presenter).is_some(),
@@ -191,7 +191,8 @@ fn presenter_renders_after_prepare() {
 
     let backend = TestBackend::new(20, 10);
     let mut terminal = Terminal::new(backend).expect("test terminal should initialize");
-    for _ in 0..80 {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
         terminal
             .draw(|frame| {
                 let _ = presenter
@@ -207,7 +208,7 @@ fn presenter_renders_after_prepare() {
         if presenter.perf_stats().blit_samples >= 1 {
             break;
         }
-        thread::sleep(Duration::from_millis(5));
+        thread::yield_now();
     }
 
     assert!(presenter.perf_stats().blit_samples >= 1);
@@ -243,7 +244,8 @@ fn prefetch_encode_advances_entry_to_ready() {
         .expect("prefetch should pass");
 
     let mut ready = false;
-    for _ in 0..80 {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
         let _ = presenter.drain_background_events();
         ready = matches!(
             presenter
@@ -256,7 +258,7 @@ fn prefetch_encode_advances_entry_to_ready() {
         if ready {
             break;
         }
-        thread::sleep(Duration::from_millis(5));
+        thread::yield_now();
     }
 
     assert!(ready);
@@ -322,7 +324,7 @@ fn presenter_has_pending_work_tracks_encode_progress() {
     let deadline = Instant::now() + Duration::from_secs(2);
     while presenter.has_pending_work() && Instant::now() < deadline {
         let _ = presenter.drain_background_events();
-        thread::sleep(Duration::from_millis(5));
+        thread::yield_now();
     }
 
     assert!(!presenter.has_pending_work());

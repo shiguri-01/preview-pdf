@@ -401,6 +401,10 @@ pub fn write_report(report: &PerfSuiteReport, out: Option<&Path>) -> AppResult<(
 
     match out {
         Some(path) => fs::write(path, format!("{json}\n"))?,
+        #[expect(
+            clippy::print_stdout,
+            reason = "headless perf CLI prints JSON report to stdout when --out is omitted"
+        )]
         None => println!("{json}"),
     }
     Ok(())

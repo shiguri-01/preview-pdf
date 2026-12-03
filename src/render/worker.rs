@@ -378,7 +378,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(2);
         while worker.in_flight_len() > 0 && Instant::now() < deadline {
             completed.extend(drain_render_results(&mut worker));
-            thread::sleep(Duration::from_millis(5));
+            thread::yield_now();
         }
 
         assert!(!completed.contains(&old_key));
@@ -391,7 +391,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(2);
         while worker.in_flight_len() > 0 && Instant::now() < deadline {
             completed.extend(drain_render_results(&mut worker));
-            thread::sleep(Duration::from_millis(5));
+            thread::yield_now();
         }
         assert!(completed.contains(&current_key));
         fs::remove_file(&file).expect("test pdf should be removed");
@@ -448,7 +448,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(2);
         while worker.in_flight_len() > 0 && Instant::now() < deadline {
             completed_keys.extend(drain_render_results(&mut worker));
-            thread::sleep(Duration::from_millis(5));
+            thread::yield_now();
         }
 
         assert!(completed_keys.contains(&RenderedPageKey::new(backend.doc_id(), 0, 1.0)));
@@ -484,7 +484,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(2);
         while worker.in_flight_len() > 0 && Instant::now() < deadline {
             let _ = drain_render_results(&mut worker);
-            thread::sleep(Duration::from_millis(5));
+            thread::yield_now();
         }
 
         assert_eq!(worker.in_flight_len(), 0);
@@ -516,7 +516,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(2);
         while worker.in_flight_len() > 0 && Instant::now() < deadline {
             let _ = drain_render_results(&mut worker);
-            thread::sleep(Duration::from_millis(5));
+            thread::yield_now();
         }
 
         assert_eq!(worker.in_flight_len(), 0);

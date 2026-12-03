@@ -1,0 +1,6 @@
+allow-unwrap-in-tests = true
+allow-print-in-tests = true
+
+disallowed-methods = [
+    { path = "std::thread::sleep", reason = "avoid real-time sleeps; use deterministic channels, generations, or tokio timers" },
+]

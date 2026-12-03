@@ -710,7 +710,7 @@ mod tests {
                 })
                 .expect("draw should pass");
             let _ = presenter.drain_background_events();
-            thread::sleep(Duration::from_millis(5));
+            thread::yield_now();
         }
         assert!(
             presenter
@@ -831,7 +831,7 @@ mod tests {
                 })
                 .expect("draw should pass");
             let _ = presenter.drain_background_events();
-            thread::sleep(Duration::from_millis(5));
+            thread::yield_now();
         }
         assert!(
             presenter.state.last_ready_keys.iter().all(Option::is_some),

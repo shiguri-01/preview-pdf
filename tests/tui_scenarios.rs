@@ -256,6 +256,11 @@ async fn command_palette_goto_jumps_and_escape_cancels_cleanly() {
     assert_eq!(opened.mode, Mode::Palette);
     assert!(opened.palette_open);
     assert_eq!(opened.current_page, 0);
+    assert!(
+        opened.screen.contains("Command"),
+        "expected Command palette overlay in screen:\n{}",
+        opened.screen
+    );
 
     let escaped = report
         .frame("palette-escaped")
@@ -263,6 +268,11 @@ async fn command_palette_goto_jumps_and_escape_cancels_cleanly() {
     assert_eq!(escaped.mode, Mode::Normal);
     assert!(!escaped.palette_open);
     assert_eq!(escaped.current_page, 0);
+    assert!(
+        !escaped.screen.contains("Command"),
+        "expected Command palette overlay to clear on escape:\n{}",
+        escaped.screen
+    );
 
     let after_goto = report.frame("after-goto").expect("after-goto snapshot");
     assert_eq!(after_goto.mode, Mode::Normal);

@@ -21,6 +21,7 @@ impl App {
         &mut self,
         backend: SharedPdfBackend,
         session: S,
+        mode: RuntimeMode,
         event_tx: UnboundedSender<DomainEvent>,
         event_rx: UnboundedReceiver<DomainEvent>,
         event_bus: EventBusRuntime,
@@ -67,7 +68,7 @@ impl App {
             .prepare_extensions_for_document(Arc::clone(&backend));
 
         Ok(AppRuntime {
-            mode: RuntimeMode::Headless,
+            mode,
             prefetch_pause_after_input,
             input_poll_timeout_idle,
             input_poll_timeout_busy,
@@ -86,7 +87,6 @@ impl App {
             pending_reload: None,
             reload_retry_attempts: 0,
             reload_generation: 0,
-            search_in_flight: false,
         })
     }
 }

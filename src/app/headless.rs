@@ -64,13 +64,16 @@ impl HeadlessTerminalHandle {
 
 pub(crate) struct HeadlessTerminalSession {
     terminal: Terminal<TestBackend>,
-    shared: Arc<Mutex<HeadlessTerminalShared>>,
+    shared: Option<Arc<Mutex<HeadlessTerminalShared>>>,
 }
 
 impl HeadlessTerminalSession {
     pub(crate) fn new(width: u16, height: u16) -> io::Result<Self> {
-        let (session, _) = Self::with_handle(width, height)?;
-        Ok(session)
+        let terminal = infallible_to_io(Terminal::new(TestBackend::new(width, height)))?;
+        Ok(Self {
+            terminal,
+            shared: None,
+        })
     }
 
     pub(crate) fn with_handle(
@@ -86,38 +89,17 @@ impl HeadlessTerminalSession {
         let handle = HeadlessTerminalHandle {
             shared: Arc::clone(&shared),
         };
-        Ok((Self { terminal, shared }, handle))
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn resize(&mut self, width: u16, height: u16) -> io::Result<()> {
-        self.shared
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .size = Size::new(width, height);
-        self.apply_resize(Size::new(width, height))?;
-        let screen = render_buffer_to_string(self.terminal.backend().buffer());
-        self.shared
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .last_screen = screen;
-        Ok(())
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn screen_text(&self) -> String {
-        render_buffer_to_string(self.terminal.backend().buffer())
+        Ok((
+            Self {
+                terminal,
+                shared: Some(shared),
+            },
+            handle,
+        ))
     }
 
     pub(crate) fn restore(&mut self) -> io::Result<()> {
         Ok(())
-    }
-
-    fn target_size(&self) -> Size {
-        self.shared
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .size
     }
 
     fn apply_resize(&mut self, target: Size) -> io::Result<()> {
@@ -143,26 +125,33 @@ impl TerminalSession for HeadlessTerminalSession {
 
 impl TerminalSurface for HeadlessTerminalSession {
     fn size(&self) -> io::Result<Size> {
-        Ok(self.target_size())
+        match &self.shared {
+            Some(shared) => Ok(shared.lock().unwrap_or_else(PoisonError::into_inner).size),
+            None => infallible_to_io(self.terminal.size()),
+        }
     }
 
     fn draw<F>(&mut self, render: F) -> io::Result<()>
     where
         F: FnOnce(&mut Frame<'_>),
     {
-        let target = self.target_size();
-        self.apply_resize(target)?;
+        if let Some(shared) = self.shared.as_ref() {
+            let target = shared.lock().unwrap_or_else(PoisonError::into_inner).size;
+            self.apply_resize(target)?;
+        }
         infallible_to_io(self.terminal.draw(render))?;
-        let screen = render_buffer_to_string(self.terminal.backend().buffer());
-        self.shared
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .last_screen = screen;
+        if let Some(shared) = self.shared.as_ref() {
+            let screen = render_buffer_to_string(self.terminal.backend().buffer());
+            shared
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .last_screen = screen;
+        }
         Ok(())
     }
 }
 
-pub fn render_buffer_to_string(buffer: &Buffer) -> String {
+fn render_buffer_to_string(buffer: &Buffer) -> String {
     let area = buffer.area;
     let mut rows = Vec::with_capacity(usize::from(area.height));
     for y in area.top()..area.bottom() {
@@ -183,6 +172,11 @@ pub fn render_buffer_to_string(buffer: &Buffer) -> String {
     rows.join("\n")
 }
 
+/// Configuration for `App::run_headless`.
+///
+/// Steps settle on `system_idle` (current page cached, render/encode/search/reload work finished,
+/// and no pending redraws or queued events). Asynchronous highlight geometry resolution and
+/// delayed reload retries are outside that boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HeadlessConfig {
     pub width: u16,
@@ -310,6 +304,9 @@ fn parse_angle_key_event(token: &str, full_spec: &str) -> AppResult<KeyEvent> {
     if token.eq_ignore_ascii_case("lt") {
         return Ok(KeyEvent::new(KeyCode::Char('<'), KeyModifiers::NONE));
     }
+    if token.eq_ignore_ascii_case("comma") {
+        return Ok(KeyEvent::new(KeyCode::Char(','), KeyModifiers::NONE));
+    }
 
     let normalized = normalize_angle_token(token);
     let parsed = parse_shortcut_sequence(&format!("<{normalized}>")).map_err(|err| {
@@ -426,10 +423,24 @@ impl RuntimeDriver for HeadlessRuntimeDriver {
 
     fn on_iteration(
         &mut self,
-        observation: RuntimeObservation,
+        observation: &RuntimeObservation,
         handle: &mut RuntimeDriverHandle<'_>,
     ) -> AppResult<RuntimeDriverDecision> {
         self.last_observation = Some(observation.clone());
+
+        // While sending a multi-key sequence (such as `3G` or `gg`), dispatch the next key as
+        // soon as queued events are drained so slow background prefetch cannot trip the sequence
+        // timeout between keystrokes.
+        if observation.pending_key_sequence
+            && observation.event_queue_empty
+            && let Some(batch) = self.active_keys.as_mut()
+            && let Some(key) = batch.keys.get(batch.next_index).copied()
+        {
+            batch.next_index += 1;
+            self.step_started_at = Instant::now();
+            handle.enqueue_event(DomainEvent::Input(Event::Key(key)))?;
+            return Ok(RuntimeDriverDecision::Continue);
+        }
 
         if !observation.system_idle {
             if self.step_started_at.elapsed() >= self.config.step_timeout {
@@ -455,7 +466,7 @@ impl RuntimeDriver for HeadlessRuntimeDriver {
             self.initial_settled = true;
             if self.config.capture_each_step {
                 self.frames
-                    .push(self.capture_snapshot("initial", &observation, false));
+                    .push(self.capture_snapshot("initial", observation, false));
             }
         }
 
@@ -470,13 +481,13 @@ impl RuntimeDriver for HeadlessRuntimeDriver {
                 && self.config.capture_each_step
             {
                 self.frames
-                    .push(self.capture_snapshot(finished.label, &observation, false));
+                    .push(self.capture_snapshot(finished.label, observation, false));
             }
         } else if let Some(label) = self.pending_step_label.take()
             && self.config.capture_each_step
         {
             self.frames
-                .push(self.capture_snapshot(label, &observation, false));
+                .push(self.capture_snapshot(label, observation, false));
         }
 
         while self.step_index < self.steps.len() {
@@ -487,7 +498,7 @@ impl RuntimeDriver for HeadlessRuntimeDriver {
             match step {
                 HeadlessStep::Snapshot { label } => {
                     self.frames
-                        .push(self.capture_snapshot(label, &observation, false));
+                        .push(self.capture_snapshot(label, observation, false));
                 }
                 HeadlessStep::Key(key) => {
                     self.pending_step_label =
@@ -611,8 +622,10 @@ mod tests {
 
     #[test]
     fn parse_key_sequence_parses_chars_special_keys_and_modifiers() {
-        let keys = parse_key_sequence("2Ggg:/?<enter><esc><tab><bs><up><down><c-o><c-i><space>")
-            .expect("valid key sequence should parse");
+        let keys = parse_key_sequence(
+            "2Ggg:/?<enter><esc><tab><bs><up><down><c-o><c-i><space><comma><lt>",
+        )
+        .expect("valid key sequence should parse");
 
         assert_eq!(
             keys,
@@ -633,6 +646,8 @@ mod tests {
                 KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
                 KeyEvent::new(KeyCode::Char('i'), KeyModifiers::CONTROL),
                 KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char(','), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('<'), KeyModifiers::NONE),
             ]
         );
     }
@@ -645,9 +660,9 @@ mod tests {
     }
 
     #[test]
-    fn headless_terminal_session_renders_and_resizes_cleanly() {
-        let mut session =
-            HeadlessTerminalSession::new(12, 3).expect("headless terminal should initialize");
+    fn headless_terminal_session_renders_and_resizes_via_handle() {
+        let (mut session, handle) = HeadlessTerminalSession::with_handle(12, 3)
+            .expect("headless terminal should initialize");
         assert_eq!(
             session.size().expect("size should resolve"),
             Size::new(12, 3)
@@ -659,9 +674,9 @@ mod tests {
                 frame.render_widget(Paragraph::new("status"), Rect::new(0, 2, 12, 1));
             })
             .expect("draw should succeed");
-        assert_eq!(session.screen_text(), "hello\n\nstatus");
+        assert_eq!(handle.screen_text(), "hello\n\nstatus");
 
-        session.resize(8, 2).expect("resize should succeed");
+        handle.set_size(8, 2);
         assert_eq!(
             session.size().expect("resized size should resolve"),
             Size::new(8, 2)
@@ -671,6 +686,6 @@ mod tests {
                 frame.render_widget(Paragraph::new("small"), frame.area());
             })
             .expect("draw after resize should succeed");
-        assert_eq!(session.screen_text(), "small\n");
+        assert_eq!(handle.screen_text(), "small\n");
     }
 }

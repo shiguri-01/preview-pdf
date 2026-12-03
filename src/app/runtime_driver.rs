@@ -29,6 +29,7 @@ pub(crate) struct RuntimeObservation {
     pub(crate) event_queue_empty: bool,
     pub(crate) reload_in_flight: bool,
     pub(crate) search_in_flight: bool,
+    pub(crate) pending_key_sequence: bool,
     pub(crate) system_idle: bool,
 }
 
@@ -49,7 +50,7 @@ pub(crate) trait RuntimeDriver {
 
     fn on_iteration(
         &mut self,
-        observation: RuntimeObservation,
+        observation: &RuntimeObservation,
         handle: &mut RuntimeDriverHandle<'_>,
     ) -> AppResult<RuntimeDriverDecision>;
 
@@ -100,7 +101,7 @@ impl RuntimeDriver for InteractiveRuntimeDriver {
 
     fn on_iteration(
         &mut self,
-        _observation: RuntimeObservation,
+        _observation: &RuntimeObservation,
         _handle: &mut RuntimeDriverHandle<'_>,
     ) -> AppResult<RuntimeDriverDecision> {
         Ok(RuntimeDriverDecision::Continue)

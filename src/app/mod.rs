@@ -7,7 +7,7 @@ mod core;
 mod event_bus;
 mod event_loop;
 mod frame_ops;
-pub mod headless;
+mod headless;
 mod input_ops;
 mod nav;
 mod render_ops;

@@ -1,14 +1,9 @@
-use std::convert::Infallible;
-use std::io;
 use std::time::{Duration, Instant};
 
-use ratatui::backend::TestBackend;
-use ratatui::layout::Size;
-use ratatui::{Frame, Terminal};
-
+pub(crate) use crate::app::HeadlessTerminalSession;
 use crate::app::{
     RuntimeDriver, RuntimeDriverDecision, RuntimeDriverHandle, RuntimeMetricsSnapshot,
-    RuntimeObservation, TerminalSession, TerminalSurface, binding_request,
+    RuntimeObservation, binding_request,
 };
 use crate::command::Command;
 use crate::error::{AppError, AppResult};
@@ -16,40 +11,6 @@ use crate::perf::{PerfIterationSnapshot, PerfScenarioId, PerfScenarioParameters}
 
 pub(crate) const PERF_HEADLESS_WIDTH: u16 = 120;
 pub(crate) const PERF_HEADLESS_HEIGHT: u16 = 40;
-
-pub(crate) struct HeadlessTerminalSession {
-    terminal: Terminal<TestBackend>,
-}
-
-impl HeadlessTerminalSession {
-    pub(crate) fn new(width: u16, height: u16) -> io::Result<Self> {
-        let terminal = infallible_to_io(Terminal::new(TestBackend::new(width, height)))?;
-        Ok(Self { terminal })
-    }
-
-    pub(crate) fn restore(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-impl TerminalSession for HeadlessTerminalSession {
-    fn restore(&mut self) -> io::Result<()> {
-        HeadlessTerminalSession::restore(self)
-    }
-}
-
-impl TerminalSurface for HeadlessTerminalSession {
-    fn size(&self) -> io::Result<Size> {
-        infallible_to_io(self.terminal.size())
-    }
-
-    fn draw<F>(&mut self, render: F) -> io::Result<()>
-    where
-        F: FnOnce(&mut Frame<'_>),
-    {
-        infallible_to_io(self.terminal.draw(render)).map(|_| ())
-    }
-}
 
 pub(crate) struct PerfRuntimeDriver {
     scenario: PerfScenarioId,
@@ -239,27 +200,17 @@ impl RuntimeDriver for PerfRuntimeDriver {
     }
 }
 
-fn infallible_to_io<T>(result: Result<T, Infallible>) -> io::Result<T> {
-    match result {
-        Ok(value) => Ok(value),
-        Err(err) => match err {},
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use ratatui::layout::{Rect, Size};
-    use ratatui::widgets::Paragraph;
     use tokio::sync::mpsc::unbounded_channel;
 
     use crate::app::{
-        RuntimeDriver, RuntimeDriverDecision, RuntimeDriverHandle, RuntimeObservation,
-        TerminalSurface,
+        Mode, RuntimeDriver, RuntimeDriverDecision, RuntimeDriverHandle, RuntimeObservation,
     };
     use crate::event::DomainEvent;
     use crate::perf::{PerfScenarioId, PerfScenarioParameters};
 
-    use super::{HeadlessTerminalSession, PerfRuntimeDriver};
+    use super::PerfRuntimeDriver;
 
     fn observation(
         current_page: usize,
@@ -269,27 +220,20 @@ mod tests {
         RuntimeObservation {
             page_count,
             current_page,
+            mode: Mode::Normal,
+            zoom: 1.0,
+            notice: None,
+            viewer_has_image: system_idle,
+            palette_open: false,
             current_cached: system_idle,
             render_in_flight: 0,
             presenter_pending: false,
             redraw_pending: false,
             event_queue_empty: true,
+            reload_in_flight: false,
+            search_in_flight: false,
             system_idle,
         }
-    }
-
-    #[test]
-    fn headless_terminal_session_supports_terminal_surface_contract() {
-        let mut session =
-            HeadlessTerminalSession::new(80, 24).expect("headless terminal should initialize");
-        let size = session.size().expect("size should resolve");
-        assert_eq!(size, Size::new(80, 24));
-
-        session
-            .draw(|frame| {
-                frame.render_widget(Paragraph::new("ok"), Rect::new(0, 0, 2, 1));
-            })
-            .expect("draw should succeed");
     }
 
     #[test]

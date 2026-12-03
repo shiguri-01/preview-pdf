@@ -18,6 +18,7 @@ use super::input_ops::KeyEventOutcome;
 use super::runtime::{
     ActiveDocument, AppRuntime, RuntimeControl, RuntimeEvent, terminate_process_now,
 };
+use super::runtime_driver::RuntimeMode;
 use super::state::{Mode, notice_action_for_error};
 use super::terminal_session::{TerminalSession, TerminalSurface};
 
@@ -97,10 +98,21 @@ impl App {
                 }
             }
             RuntimeEvent::Event(DomainEvent::ExtensionWorker(events)) => {
+                let completed_search = events.iter().any(|event| {
+                    matches!(
+                        event,
+                        crate::extension::ExtensionWorkerEvent::Search(
+                            crate::search::SearchEvent::Completed { .. }
+                        )
+                    )
+                });
                 if self
                     .interaction
                     .handle_extension_worker_events(&mut self.state, events)
                 {
+                    if completed_search {
+                        runtime.search_in_flight = false;
+                    }
                     self.request_redraw(runtime, RedrawReason::AppEvent);
                 }
             }
@@ -245,6 +257,8 @@ impl App {
             .visible_page_slots(document.backend.page_count())
             .existing_pages();
         let view_policy = self.view_policy;
+        let command_is_submit_search = matches!(request.command, Command::SubmitSearch { .. });
+        let command_is_cancel_search = matches!(request.command, Command::CancelSearch);
         let dispatch = match self.interaction.dispatch_command(
             &mut self.state,
             view_policy,
@@ -258,6 +272,12 @@ impl App {
                 return Ok(RuntimeControl::Continue);
             }
         };
+        if command_is_submit_search {
+            runtime.search_in_flight = dispatch.outcome == CommandOutcome::Applied
+                && self.interaction.extensions.search().is_active();
+        } else if command_is_cancel_search {
+            runtime.search_in_flight = false;
+        }
         for request in dispatch.follow_up_commands {
             if runtime
                 .event_tx
@@ -287,7 +307,10 @@ impl App {
             );
         }
         if dispatch.lifecycle == CommandLifecycleEffect::Quit {
-            terminate_process_now(runtime);
+            match runtime.mode {
+                RuntimeMode::Interactive { .. } => terminate_process_now(runtime),
+                RuntimeMode::Headless => return Ok(RuntimeControl::Break),
+            }
         }
         match dispatch.outcome {
             CommandOutcome::Applied => self.request_redraw(runtime, RedrawReason::Command),
@@ -458,6 +481,7 @@ impl App {
         runtime.render_actor = render_actor;
         self.interaction
             .reset_extensions_for_document_reload(&mut self.state, Arc::clone(&backend));
+        runtime.search_in_flight = self.interaction.extensions.search().is_active();
         self.request_redraw(runtime, RedrawReason::StateChanged);
         Ok(())
     }

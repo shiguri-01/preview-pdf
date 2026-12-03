@@ -12,6 +12,7 @@ use crate::render::worker::RenderWorker;
 use super::super::actors::{InputActor, RenderActor, UiActor};
 use super::super::core::App;
 use super::super::event_bus::EventBusRuntime;
+use super::super::runtime_driver::RuntimeMode;
 use super::super::terminal_session::TerminalSurface;
 use super::AppRuntime;
 
@@ -66,6 +67,7 @@ impl App {
             .prepare_extensions_for_document(Arc::clone(&backend));
 
         Ok(AppRuntime {
+            mode: RuntimeMode::Headless,
             prefetch_pause_after_input,
             input_poll_timeout_idle,
             input_poll_timeout_busy,
@@ -84,6 +86,7 @@ impl App {
             pending_reload: None,
             reload_retry_attempts: 0,
             reload_generation: 0,
+            search_in_flight: false,
         })
     }
 }

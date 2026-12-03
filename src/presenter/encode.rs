@@ -128,50 +128,6 @@ pub(crate) fn spawn_encode_worker(
     (request_tx, result_rx, worker)
 }
 
-#[cfg(test)]
-pub(crate) fn enqueue_encode_request(
-    lane: EncodeLaneKind,
-    request: EncodeWorkerRequest,
-    queue: &mut PrefetchQueue<TerminalFrameKey, EncodeWorkerTask>,
-) -> bool {
-    match request {
-        EncodeWorkerRequest::Encode {
-            key,
-            picker,
-            frame,
-            area,
-            allow_upscale,
-            class,
-            generation,
-            enqueued_at,
-        } => {
-            let _ = cancel_stale_tasks_with_keys(lane, queue, generation);
-            if lane == EncodeLaneKind::Current
-                && retain_current_lane_same_key(queue, key, generation)
-            {
-                return true;
-            }
-
-            let task = EncodeWorkerTask {
-                key,
-                picker,
-                frame,
-                area,
-                allow_upscale,
-                enqueued_at,
-            };
-            let meta = QueueTaskMeta {
-                key,
-                class,
-                generation,
-            };
-            let _ = queue.push(task, meta);
-            true
-        }
-        EncodeWorkerRequest::Shutdown => false,
-    }
-}
-
 fn cancel_stale_tasks_with_keys(
     lane: EncodeLaneKind,
     queue: &mut PrefetchQueue<TerminalFrameKey, EncodeWorkerTask>,
@@ -425,7 +381,7 @@ mod tests {
 
     use super::{
         EncodeLaneKind, EncodeWorkerEvent, EncodeWorkerRequest, EncodeWorkerTask,
-        enqueue_encode_request, enqueue_with_notifications,
+        enqueue_with_notifications, pop_next_encode_task,
     };
 
     fn frame() -> RgbaFrame {
@@ -450,148 +406,85 @@ mod tests {
         }
     }
 
-    #[test]
-    fn enqueue_with_notifications_emits_canceled_stale_events() {
-        let mut queue: PrefetchQueue<TerminalFrameKey, EncodeWorkerTask> = PrefetchQueue::new();
-        let picker = Picker::halfblocks();
-        let stale_key = key(1);
-        let fresh_key = key(2);
-        let area = Rect::new(0, 0, 10, 6);
-
-        assert!(enqueue_encode_request(
-            EncodeLaneKind::Background,
-            EncodeWorkerRequest::Encode {
-                key: stale_key,
-                picker: picker.clone(),
-                frame: frame(),
-                area,
-                allow_upscale: false,
-                class: WorkClass::DirectionalLead,
-                generation: 1,
-                enqueued_at: Instant::now(),
-            },
-            &mut queue
-        ));
-
-        let (tx, mut rx) = unbounded_channel();
-        assert!(enqueue_with_notifications(
-            EncodeLaneKind::Background,
-            EncodeWorkerRequest::Encode {
-                key: fresh_key,
-                picker,
-                frame: frame(),
-                area,
-                allow_upscale: false,
-                class: WorkClass::CriticalCurrent,
-                generation: 2,
-                enqueued_at: Instant::now(),
-            },
-            &mut queue,
-            &tx
-        ));
-
-        let mut saw_canceled = false;
-        while let Ok(event) = rx.try_recv() {
-            if matches!(event.event, EncodeWorkerEvent::CanceledStale { key } if key == stale_key) {
-                saw_canceled = true;
-                break;
-            }
+    fn encode_request(
+        key: TerminalFrameKey,
+        area: Rect,
+        class: WorkClass,
+        generation: u64,
+    ) -> EncodeWorkerRequest {
+        EncodeWorkerRequest::Encode {
+            key,
+            picker: Picker::halfblocks(),
+            frame: frame(),
+            area,
+            allow_upscale: false,
+            class,
+            generation,
+            enqueued_at: Instant::now(),
         }
-        assert!(saw_canceled, "canceled-stale event should be emitted");
     }
 
     #[test]
-    fn current_lane_drops_older_generations() {
-        let mut queue: PrefetchQueue<TerminalFrameKey, EncodeWorkerTask> = PrefetchQueue::new();
-        let picker = Picker::halfblocks();
+    fn enqueue_with_notifications_cancels_stale_generations_per_lane() {
         let area = Rect::new(0, 0, 10, 6);
-        let stale_key = key(1);
-        let fresh_key = key(2);
 
-        assert!(enqueue_encode_request(
-            EncodeLaneKind::Current,
-            EncodeWorkerRequest::Encode {
-                key: stale_key,
-                picker: picker.clone(),
-                frame: frame(),
-                area,
-                allow_upscale: false,
-                class: WorkClass::CriticalCurrent,
-                generation: 1,
-                enqueued_at: Instant::now(),
-            },
-            &mut queue
-        ));
+        for (name, lane, stale_class, fresh_class) in [
+            (
+                "background lane cancels stale directional prefetch",
+                EncodeLaneKind::Background,
+                WorkClass::DirectionalLead,
+                WorkClass::CriticalCurrent,
+            ),
+            (
+                "current lane cancels older generation",
+                EncodeLaneKind::Current,
+                WorkClass::CriticalCurrent,
+                WorkClass::CriticalCurrent,
+            ),
+        ] {
+            let mut queue: PrefetchQueue<TerminalFrameKey, EncodeWorkerTask> = PrefetchQueue::new();
+            let stale_key = key(1);
+            let fresh_key = key(2);
+            let (tx, mut rx) = unbounded_channel();
 
-        assert!(enqueue_encode_request(
-            EncodeLaneKind::Current,
-            EncodeWorkerRequest::Encode {
-                key: fresh_key,
-                picker,
-                frame: frame(),
-                area,
-                allow_upscale: false,
-                class: WorkClass::CriticalCurrent,
-                generation: 2,
-                enqueued_at: Instant::now(),
-            },
-            &mut queue
-        ));
+            assert!(
+                enqueue_with_notifications(
+                    lane,
+                    encode_request(stale_key, area, stale_class, 1),
+                    &mut queue,
+                    &tx,
+                ),
+                "{name}"
+            );
+            while rx.try_recv().is_ok() {}
 
-        let first = super::pop_next_encode_task(&mut queue).expect("fresh current should remain");
-        assert_eq!(first.key, fresh_key);
-        assert!(super::pop_next_encode_task(&mut queue).is_none());
+            assert!(
+                enqueue_with_notifications(
+                    lane,
+                    encode_request(fresh_key, area, fresh_class, 2),
+                    &mut queue,
+                    &tx,
+                ),
+                "{name}"
+            );
+
+            let saw_canceled = std::iter::from_fn(|| rx.try_recv().ok()).any(|event| {
+                matches!(event.event, EncodeWorkerEvent::CanceledStale { key } if key == stale_key)
+            });
+            assert!(
+                saw_canceled,
+                "{name}: canceled-stale event should be emitted"
+            );
+
+            let next = pop_next_encode_task(&mut queue).expect("fresh task should remain");
+            assert_eq!(next.key, fresh_key, "{name}");
+            assert!(pop_next_encode_task(&mut queue).is_none(), "{name}");
+        }
     }
 
     #[test]
-    fn current_lane_keeps_newer_same_key_when_older_request_arrives_late() {
+    fn current_lane_ignores_older_duplicate_key_request() {
         let mut queue: PrefetchQueue<TerminalFrameKey, EncodeWorkerTask> = PrefetchQueue::new();
-        let picker = Picker::halfblocks();
-        let same_key = key(1);
-        let newer_area = Rect::new(0, 0, 10, 6);
-        let older_area = Rect::new(0, 0, 6, 4);
-
-        assert!(enqueue_encode_request(
-            EncodeLaneKind::Current,
-            EncodeWorkerRequest::Encode {
-                key: same_key,
-                picker: picker.clone(),
-                frame: frame(),
-                area: newer_area,
-                allow_upscale: false,
-                class: WorkClass::CriticalCurrent,
-                generation: 2,
-                enqueued_at: Instant::now(),
-            },
-            &mut queue
-        ));
-
-        assert!(enqueue_encode_request(
-            EncodeLaneKind::Current,
-            EncodeWorkerRequest::Encode {
-                key: same_key,
-                picker,
-                frame: frame(),
-                area: older_area,
-                allow_upscale: false,
-                class: WorkClass::CriticalCurrent,
-                generation: 1,
-                enqueued_at: Instant::now(),
-            },
-            &mut queue
-        ));
-
-        let task =
-            super::pop_next_encode_task(&mut queue).expect("newer current task should remain");
-        assert_eq!(task.key, same_key);
-        assert_eq!(task.area, newer_area);
-        assert!(super::pop_next_encode_task(&mut queue).is_none());
-    }
-
-    #[test]
-    fn enqueue_with_notifications_keeps_newer_same_key_when_older_request_arrives_late() {
-        let mut queue: PrefetchQueue<TerminalFrameKey, EncodeWorkerTask> = PrefetchQueue::new();
-        let picker = Picker::halfblocks();
         let same_key = key(1);
         let newer_area = Rect::new(0, 0, 10, 6);
         let older_area = Rect::new(0, 0, 6, 4);
@@ -599,41 +492,21 @@ mod tests {
 
         assert!(enqueue_with_notifications(
             EncodeLaneKind::Current,
-            EncodeWorkerRequest::Encode {
-                key: same_key,
-                picker: picker.clone(),
-                frame: frame(),
-                area: newer_area,
-                allow_upscale: false,
-                class: WorkClass::CriticalCurrent,
-                generation: 2,
-                enqueued_at: Instant::now(),
-            },
+            encode_request(same_key, newer_area, WorkClass::CriticalCurrent, 2),
             &mut queue,
-            &tx
+            &tx,
         ));
-
         assert!(enqueue_with_notifications(
             EncodeLaneKind::Current,
-            EncodeWorkerRequest::Encode {
-                key: same_key,
-                picker,
-                frame: frame(),
-                area: older_area,
-                allow_upscale: false,
-                class: WorkClass::CriticalCurrent,
-                generation: 1,
-                enqueued_at: Instant::now(),
-            },
+            encode_request(same_key, older_area, WorkClass::CriticalCurrent, 1),
             &mut queue,
-            &tx
+            &tx,
         ));
 
-        let task =
-            super::pop_next_encode_task(&mut queue).expect("newer current task should remain");
+        let task = pop_next_encode_task(&mut queue).expect("newer current task should remain");
         assert_eq!(task.key, same_key);
         assert_eq!(task.area, newer_area);
-        assert!(super::pop_next_encode_task(&mut queue).is_none());
+        assert!(pop_next_encode_task(&mut queue).is_none());
 
         let queue_state_events = std::iter::from_fn(|| rx.try_recv().ok())
             .filter(|event| matches!(event.event, EncodeWorkerEvent::QueueState { .. }))

@@ -24,7 +24,7 @@ mod tests {
     use super::provider;
 
     #[test]
-    fn get_returns_provider_for_all_palette_kinds() {
+    fn provider_returns_matching_kind_for_all_palette_kinds() {
         let extensions = ExtensionUiSnapshot::default();
         let ctx = PaletteContext {
             app: PaletteAppSnapshot::default(),

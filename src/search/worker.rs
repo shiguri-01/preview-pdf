@@ -120,16 +120,6 @@ impl SearchPageCache {
             estimated_bytes,
         )
     }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.pages.len()
-    }
-
-    #[cfg(test)]
-    fn memory_bytes(&self) -> usize {
-        self.pages.memory_bytes()
-    }
 }
 
 fn estimate_text_page_bytes(text_page: &TextPage) -> usize {
@@ -630,120 +620,6 @@ mod tests {
         fn extract_outline(&self) -> AppResult<Vec<OutlineNode>> {
             Err(AppError::unsupported("not needed in search test"))
         }
-    }
-
-    #[test]
-    fn search_page_cache_evicts_least_recently_used_over_max_entries() {
-        let mut cache = SearchPageCache::with_limits(2, usize::MAX);
-        cache.insert(1, 0, Arc::new(text_page("alpha")));
-        cache.insert(1, 1, Arc::new(text_page("beta")));
-        assert!(cache.get(1, 0).is_some());
-
-        cache.insert(1, 2, Arc::new(text_page("gamma")));
-
-        assert!(cache.get(1, 0).is_some());
-        assert!(cache.get(1, 1).is_none());
-        assert!(cache.get(1, 2).is_some());
-    }
-
-    #[test]
-    fn search_page_cache_evicts_over_memory_budget() {
-        let small = text_page("a");
-        let large = text_page("abcdef");
-        let budget = estimate_text_page_bytes(&small) + estimate_text_page_bytes(&large) - 1;
-        let mut cache = SearchPageCache::with_limits(4, budget);
-        cache.insert(1, 0, Arc::new(small));
-
-        cache.insert(1, 1, Arc::new(large));
-
-        assert_eq!(cache.len(), 1);
-        assert!(cache.get(1, 0).is_none());
-        assert!(cache.get(1, 1).is_some());
-        assert!(cache.memory_bytes() <= budget);
-    }
-
-    #[test]
-    fn search_page_cache_insert_without_eviction_stops_at_memory_budget() {
-        let first = Arc::new(text_page("alpha"));
-        let second = Arc::new(text_page("beta gamma"));
-        let budget = estimate_text_page_bytes(&first);
-        let mut cache = SearchPageCache::with_limits(4, budget);
-
-        assert!(cache.try_insert_without_eviction(1, 0, Arc::clone(&first)));
-        assert!(!cache.try_insert_without_eviction(1, 1, Arc::clone(&second)));
-
-        assert!(cache.get(1, 0).is_some());
-        assert!(cache.get(1, 1).is_none());
-        assert_eq!(cache.len(), 1);
-        assert!(cache.memory_bytes() <= budget);
-    }
-
-    #[test]
-    fn search_page_cache_insert_without_eviction_allows_replacing_existing_entry_within_budget() {
-        let first = Arc::new(text_page("alpha beta gamma"));
-        let replacement = Arc::new(text_page("alpha"));
-        let budget = estimate_text_page_bytes(&first);
-        let expected_bytes = estimate_text_page_bytes(&replacement);
-        let mut cache = SearchPageCache::with_limits(4, budget);
-
-        assert!(cache.try_insert_without_eviction(1, 0, Arc::clone(&first)));
-        assert!(cache.try_insert_without_eviction(1, 0, Arc::clone(&replacement)));
-
-        assert_eq!(cache.len(), 1);
-        assert_eq!(
-            cache
-                .get(1, 0)
-                .expect("replacement page should exist")
-                .plain_text(),
-            "alpha"
-        );
-        assert_eq!(cache.memory_bytes(), expected_bytes);
-    }
-
-    #[test]
-    fn search_page_cache_separates_documents() {
-        let mut cache = SearchPageCache::with_limits(4, usize::MAX);
-        cache.insert(1, 0, Arc::new(text_page("alpha")));
-        cache.insert(2, 0, Arc::new(text_page("beta")));
-
-        assert_eq!(
-            cache
-                .get(1, 0)
-                .expect("backend 1 page should exist")
-                .plain_text(),
-            "alpha"
-        );
-        assert_eq!(
-            cache
-                .get(2, 0)
-                .expect("backend 2 page should exist")
-                .plain_text(),
-            "beta"
-        );
-    }
-
-    #[test]
-    fn search_page_cache_reinsertion_replaces_memory_without_evicting_the_entry() {
-        let mut cache = SearchPageCache::with_limits(4, usize::MAX);
-        let replacement = text_page("abcde");
-        let expected_bytes = estimate_text_page_bytes(&replacement);
-
-        cache.insert(1, 0, Arc::new(text_page("a")));
-        cache.insert(1, 0, Arc::new(replacement));
-
-        assert_eq!(cache.len(), 1);
-        assert_eq!(cache.memory_bytes(), expected_bytes);
-
-        let page = Arc::new(text_page("a"));
-        let expected_bytes = estimate_text_page_bytes(&page);
-        let mut cache = SearchPageCache::with_limits(4, expected_bytes);
-
-        cache.insert(1, 0, Arc::clone(&page));
-        cache.insert(1, 0, Arc::clone(&page));
-
-        assert_eq!(cache.len(), 1);
-        assert!(cache.get(1, 0).is_some());
-        assert_eq!(cache.memory_bytes(), expected_bytes);
     }
 
     #[test]

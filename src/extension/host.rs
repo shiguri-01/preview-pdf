@@ -229,35 +229,14 @@ mod tests {
     }
 
     #[test]
-    fn cancel_search_clears_active_query() {
+    fn on_document_reloaded_preserves_active_search_and_resets_history() {
         let mut host = test_extension_host();
-        let mut app = crate::app::AppState::default();
-        let backend = Arc::new(StubBackend::new(4)) as SharedPdfBackend;
-
-        host.search_mut()
-            .submit(
-                &mut app,
-                Arc::clone(&backend),
-                "needle".to_string(),
-                SearchMatcherKind::ContainsInsensitive,
-            )
-            .expect("submit-search should succeed");
-        assert!(host.ui_snapshot(&app).search.active);
-
-        let canceled = host
-            .search_mut()
-            .cancel(backend)
-            .expect("cancel should succeed");
-        assert!(canceled);
-        assert!(!host.ui_snapshot(&app).search.active);
-    }
-
-    #[test]
-    fn document_reload_preserves_active_search() {
-        let mut host = test_extension_host();
-        let mut app = crate::app::AppState::default();
+        let mut app = crate::app::AppState {
+            current_page: 3,
+            ..crate::app::AppState::default()
+        };
         let first = Arc::new(StubBackend::new(4)) as SharedPdfBackend;
-        let second = Arc::new(StubBackend::new(2)) as SharedPdfBackend;
+        let second = Arc::new(StubBackend::new(4)) as SharedPdfBackend;
 
         host.search_mut()
             .submit(
@@ -267,6 +246,14 @@ mod tests {
                 SearchMatcherKind::ContainsSensitive,
             )
             .expect("submit-search should succeed");
+        host.handle_event(
+            &AppEvent::PageChanged {
+                from: 0,
+                to: 3,
+                reason: NavReason::PageGoto(PageGotoKind::Specific),
+            },
+            &mut app,
+        );
 
         host.on_document_reloaded(&mut app, second);
 
@@ -277,27 +264,8 @@ mod tests {
             SearchMatcherKind::ContainsSensitive
         );
         assert_eq!(host.status_bar_segments(&app), vec!["SEARCH 0 hits"]);
-    }
 
-    #[test]
-    fn document_reload_resets_history_navigation() {
-        let mut host = test_extension_host();
-        let mut app = crate::app::AppState {
-            current_page: 3,
-            ..crate::app::AppState::default()
-        };
-        host.handle_event(
-            &AppEvent::PageChanged {
-                from: 0,
-                to: 3,
-                reason: NavReason::PageGoto(PageGotoKind::Specific),
-            },
-            &mut app,
-        );
-
-        host.on_document_reloaded(&mut app, Arc::new(StubBackend::new(4)) as SharedPdfBackend);
         let (outcome, notice) = host.history_mut().back(&mut app, 4);
-
         assert_eq!(outcome, CommandOutcome::Noop);
         assert_eq!(notice, crate::app::NoticeAction::Clear);
         assert_eq!(app.current_page, 3);

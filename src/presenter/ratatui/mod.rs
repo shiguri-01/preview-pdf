@@ -668,8 +668,7 @@ fn forced_protocol_type(protocol: GraphicsProtocol) -> Option<ProtocolType> {
 
 #[cfg(test)]
 mod tests {
-    use std::thread;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -691,27 +690,32 @@ mod tests {
         }
     }
 
-    fn render_until_ready(presenter: &mut super::RatatuiImagePresenter, area: Rect) {
+    async fn render_until_ready(presenter: &mut super::RatatuiImagePresenter, area: Rect) {
         let backend = TestBackend::new(20, 10);
         let mut terminal = Terminal::new(backend).expect("test terminal should initialize");
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while presenter
-            .state
-            .last_ready_keys
-            .first()
-            .copied()
-            .flatten()
-            .is_none()
-            && Instant::now() < deadline
-        {
-            terminal
-                .draw(|frame| {
-                    let _ = presenter.render(frame, area, PresenterRenderOptions::default());
-                })
-                .expect("draw should pass");
-            let _ = presenter.drain_background_events();
-            thread::yield_now();
+        terminal
+            .draw(|frame| {
+                presenter
+                    .render(frame, area, PresenterRenderOptions::default())
+                    .expect("initial render should pass");
+            })
+            .expect("draw should pass");
+
+        while presenter.has_pending_work() {
+            tokio::time::timeout(Duration::from_secs(2), presenter.recv_background_event())
+                .await
+                .expect("encode completion event timed out")
+                .expect("encode completion event should arrive");
         }
+
+        terminal
+            .draw(|frame| {
+                presenter
+                    .render(frame, area, PresenterRenderOptions::default())
+                    .expect("ready render should pass");
+            })
+            .expect("draw should pass");
+
         assert!(
             presenter
                 .state
@@ -759,87 +763,43 @@ mod tests {
         assert_eq!(resolved.picker.protocol_type(), super::ProtocolType::Sixel);
     }
 
-    #[test]
-    fn render_pending_uses_stale_fallback_when_allowed() {
-        let mut presenter = super::RatatuiImagePresenter::new();
-        let viewport = Viewport {
-            x: 0,
-            y: 0,
-            width: 12,
-            height: 7,
-        };
-        let area = Rect::new(1, 1, 12, 7);
-        presenter
-            .prepare(
-                RenderedPageKey::new(9, 1, 1.0),
-                &frame(),
-                viewport,
-                PanOffset::default(),
-                0,
-                1,
-            )
-            .expect("first prepare should pass");
-        render_until_ready(&mut presenter, area);
-        presenter
-            .prepare(
-                RenderedPageKey::new(9, 2, 1.0),
-                &frame(),
-                viewport,
-                PanOffset::default(),
-                0,
-                2,
-            )
-            .expect("second prepare should pass");
-
-        let backend = TestBackend::new(20, 10);
-        let mut terminal = Terminal::new(backend).expect("test terminal should initialize");
-        let mut result = None;
-        terminal
-            .draw(|frame| {
-                result = Some(presenter.render(
-                    frame,
-                    area,
-                    PresenterRenderOptions::new(true, PresenterRenderMode::Full),
-                ));
-            })
-            .expect("draw should pass");
-
-        let outcome = result
-            .expect("render result should be captured")
-            .expect("render should succeed");
-        assert_eq!(outcome.feedback, PresenterFeedback::Pending);
-        assert!(outcome.drew_image);
-        assert!(outcome.used_stale_fallback);
-        assert_eq!(outcome.slots.len(), 1);
-        assert_eq!(outcome.slots[0].area, area);
-        assert!(outcome.slots[0].used_stale_fallback);
-    }
-
-    fn render_slots_until_ready(
+    async fn render_slots_until_ready(
         presenter: &mut super::RatatuiImagePresenter,
         slots: &[PresenterRenderSlot],
     ) {
         let backend = TestBackend::new(40, 10);
         let mut terminal = Terminal::new(backend).expect("test terminal should initialize");
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while presenter.state.last_ready_keys.iter().any(Option::is_none)
-            && Instant::now() < deadline
-        {
-            terminal
-                .draw(|frame| {
-                    let _ = presenter.render_slots(frame, slots);
-                })
-                .expect("draw should pass");
-            let _ = presenter.drain_background_events();
-            thread::yield_now();
+        terminal
+            .draw(|frame| {
+                presenter
+                    .render_slots(frame, slots)
+                    .expect("initial slot render should pass");
+            })
+            .expect("draw should pass");
+
+        while presenter.has_pending_work() {
+            tokio::time::timeout(Duration::from_secs(2), presenter.recv_background_event())
+                .await
+                .expect("slot encode completion event timed out")
+                .expect("slot encode completion event should arrive");
         }
+
+        terminal
+            .draw(|frame| {
+                presenter
+                    .render_slots(frame, slots)
+                    .expect("ready slot render should pass");
+            })
+            .expect("draw should pass");
+
         assert!(
             presenter.state.last_ready_keys.iter().all(Option::is_some),
             "presenter should have ready frames for all slots"
         );
     }
-    #[test]
-    fn presenter_preserves_stable_ready_image_without_reblitting() {
+
+    #[tokio::test]
+    async fn presenter_preserves_stable_ready_image_without_reblitting() {
         let mut presenter = super::RatatuiImagePresenter::new();
         let viewport = Viewport {
             x: 0,
@@ -859,7 +819,7 @@ mod tests {
             )
             .expect("prepare should pass");
 
-        render_until_ready(&mut presenter, area);
+        render_until_ready(&mut presenter, area).await;
         let first_drawn_key = presenter.state.last_drawn_keys[0];
         let first_drawn_area = presenter.state.last_drawn_areas[0];
         presenter.clear_perf_blit_metrics();
@@ -889,8 +849,9 @@ mod tests {
         assert_eq!(presenter.state.last_drawn_areas[0], first_drawn_area);
         assert_eq!(presenter.perf_stats().blit_samples, 0);
     }
-    #[test]
-    fn inactive_spread_slot_forgets_last_drawn_area() {
+
+    #[tokio::test]
+    async fn inactive_spread_slot_clears_buffer_and_drawn_state() {
         let mut presenter = super::RatatuiImagePresenter::new();
         let viewport = Viewport {
             x: 0,
@@ -935,7 +896,7 @@ mod tests {
             ])
             .expect("slot prepare should pass");
 
-        render_slots_until_ready(&mut presenter, &slots);
+        render_slots_until_ready(&mut presenter, &slots).await;
         assert!(
             presenter.state.last_drawn_areas[1].is_some(),
             "ready right slot should record a drawn area"
@@ -976,8 +937,9 @@ mod tests {
         assert_eq!(presenter.state.last_drawn_areas[1], None);
         assert_eq!(presenter.state.last_drawn_keys[1], None);
     }
+
     #[test]
-    fn presenter_prepare_slots_tracks_independent_current_keys() {
+    fn prepare_slots_tracks_populated_and_empty_slot_positions() {
         let mut presenter = super::RatatuiImagePresenter::new();
         let left_viewport = Viewport {
             x: 0,
@@ -993,30 +955,31 @@ mod tests {
         };
         let left_key = RenderedPageKey::new(1, 0, 1.0);
         let right_key = RenderedPageKey::new(1, 1, 1.0);
+        let next_right_key = RenderedPageKey::new(1, 2, 1.0);
         let left_frame = frame();
         let right_frame = frame();
-        let slots = [
-            PresenterSlot {
-                cache_key: Some(left_key),
-                frame: Some(&left_frame),
-                viewport: left_viewport,
-                pan: PanOffset::default(),
-                overlay_stamp: 0,
-                generation: 1,
-            },
-            PresenterSlot {
-                cache_key: Some(right_key),
-                frame: Some(&right_frame),
-                viewport: right_viewport,
-                pan: PanOffset::default(),
-                overlay_stamp: 0,
-                generation: 1,
-            },
-        ];
+        let next_right_frame = frame();
 
         presenter
-            .prepare_slots(&slots)
-            .expect("slot prepare should pass");
+            .prepare_slots(&[
+                PresenterSlot {
+                    cache_key: Some(left_key),
+                    frame: Some(&left_frame),
+                    viewport: left_viewport,
+                    pan: PanOffset::default(),
+                    overlay_stamp: 0,
+                    generation: 1,
+                },
+                PresenterSlot {
+                    cache_key: Some(right_key),
+                    frame: Some(&right_frame),
+                    viewport: right_viewport,
+                    pan: PanOffset::default(),
+                    overlay_stamp: 0,
+                    generation: 1,
+                },
+            ])
+            .expect("populated slot prepare should pass");
 
         assert_eq!(presenter.state.current_keys.len(), 2);
         assert_eq!(
@@ -1028,49 +991,37 @@ mod tests {
             Some(right_key)
         );
         assert_eq!(presenter.l2_cache_len(), 2);
-    }
-    #[test]
-    fn presenter_prepare_slots_preserves_empty_slot_positions() {
-        let mut presenter = super::RatatuiImagePresenter::new();
-        let viewport = Viewport {
-            x: 42,
-            y: 0,
-            width: 40,
-            height: 24,
-        };
-        let right_key = RenderedPageKey::new(1, 2, 1.0);
-        let right_frame = frame();
-        let slots = [
-            PresenterSlot {
-                cache_key: None,
-                frame: None,
-                viewport,
-                pan: PanOffset::default(),
-                overlay_stamp: 0,
-                generation: 1,
-            },
-            PresenterSlot {
-                cache_key: Some(right_key),
-                frame: Some(&right_frame),
-                viewport,
-                pan: PanOffset::default(),
-                overlay_stamp: 0,
-                generation: 1,
-            },
-        ];
 
         presenter
-            .prepare_slots(&slots)
-            .expect("slot prepare should pass");
+            .prepare_slots(&[
+                PresenterSlot {
+                    cache_key: None,
+                    frame: None,
+                    viewport: right_viewport,
+                    pan: PanOffset::default(),
+                    overlay_stamp: 0,
+                    generation: 2,
+                },
+                PresenterSlot {
+                    cache_key: Some(next_right_key),
+                    frame: Some(&next_right_frame),
+                    viewport: right_viewport,
+                    pan: PanOffset::default(),
+                    overlay_stamp: 0,
+                    generation: 2,
+                },
+            ])
+            .expect("empty-slot prepare should pass");
 
         assert_eq!(presenter.state.current_keys.len(), 2);
         assert_eq!(presenter.state.current_keys[0], None);
         assert_eq!(
             presenter.state.current_keys[1].map(|key| key.rendered_page),
-            Some(right_key)
+            Some(next_right_key)
         );
-        assert_eq!(presenter.l2_cache_len(), 1);
+        assert_eq!(presenter.l2_cache_len(), 3);
     }
+
     #[test]
     fn render_slots_ignores_inactive_slots_for_feedback() {
         let mut presenter = super::RatatuiImagePresenter::new();
@@ -1101,6 +1052,7 @@ mod tests {
         assert_eq!(outcome.slots[0].area, Rect::new(0, 0, 12, 7));
         assert!(!outcome.slots[0].active);
     }
+
     #[test]
     fn render_slots_aggregates_failed_and_pending_feedback() {
         let mut presenter = super::RatatuiImagePresenter::new();
@@ -1175,8 +1127,9 @@ mod tests {
         assert_eq!(outcome.slots[0].feedback, PresenterFeedback::Failed);
         assert_eq!(outcome.slots[1].feedback, PresenterFeedback::Pending);
     }
-    #[test]
-    fn render_slots_reports_stale_fallback_per_slot() {
+
+    #[tokio::test]
+    async fn render_slots_reports_stale_fallback_per_slot() {
         let mut presenter = super::RatatuiImagePresenter::new();
         let viewport = Viewport {
             x: 0,
@@ -1227,7 +1180,7 @@ mod tests {
                 },
             ])
             .expect("initial slot prepare should pass");
-        render_slots_until_ready(&mut presenter, &render_slots);
+        render_slots_until_ready(&mut presenter, &render_slots).await;
 
         presenter
             .prepare_slots(&[

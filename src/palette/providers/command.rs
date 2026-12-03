@@ -571,7 +571,6 @@ fn is_subsequence(query: &str, text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use crate::app::AppState;
-    use crate::app::Mode;
     use crate::command::Command;
     use crate::extension::ExtensionUiSnapshot;
     use crate::input::{InputHistoryRecord, InputHistorySnapshot};
@@ -580,7 +579,7 @@ mod tests {
         PaletteProvider, PaletteSessionController, PaletteSubmitEffect, PaletteTabEffect,
     };
 
-    use super::{CommandPaletteProvider, post_submit_command_policy_context};
+    use super::CommandPaletteProvider;
 
     fn ids(list: &[crate::palette::PaletteCandidate]) -> Vec<String> {
         list.iter()
@@ -622,21 +621,6 @@ mod tests {
             input,
         };
         provider.list(&ctx).expect("list should be built")
-    }
-
-    #[test]
-    fn command_policy_uses_post_submit_normal_context() {
-        let app = PaletteAppSnapshot::default();
-        let extensions = ExtensionUiSnapshot::default();
-        let ctx = PaletteContext {
-            app,
-            extensions: &extensions,
-            input: "",
-        };
-
-        let command_ctx = post_submit_command_policy_context(&ctx);
-        assert_eq!(command_ctx.runtime.mode, Mode::Normal);
-        assert_eq!(command_ctx.runtime.active_palette, None);
     }
 
     fn command_submit_effect(

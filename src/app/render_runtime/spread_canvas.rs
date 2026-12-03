@@ -248,7 +248,7 @@ mod tests {
     }
 
     #[test]
-    fn preserves_slot_identity_when_left_page_is_offscreen() {
+    fn keeps_right_slot_index_when_left_page_is_offscreen() {
         let layout = layout(SpreadCanvasLayoutRequest {
             pages: [
                 Some(SpreadCanvasPage {
@@ -301,7 +301,7 @@ mod tests {
     }
 
     #[test]
-    fn clamps_pan_for_oversized_canvas_without_signed_overflow() {
+    fn clamps_pan_on_max_size_canvas_without_overflow() {
         let layout = layout(SpreadCanvasLayoutRequest {
             pages: [
                 Some(SpreadCanvasPage {

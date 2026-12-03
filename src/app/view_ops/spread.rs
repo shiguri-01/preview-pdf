@@ -2,8 +2,6 @@ use ratatui::layout::Rect;
 use ratatui::widgets::Clear;
 
 use crate::app::state::VisiblePageSlots;
-#[cfg(test)]
-use crate::presenter::PresenterRenderMode;
 use crate::presenter::{
     PresenterHorizontalAlign, PresenterRenderOptions, PresenterRenderOutcome, PresenterRenderSlot,
     Viewport,
@@ -95,28 +93,6 @@ pub(super) fn split_spread_slot_areas(area: Rect, gap_cells: u16) -> SpreadSlotA
     }
 }
 
-#[cfg(test)]
-pub(super) fn render_areas_to_slots(
-    render_areas: [Option<Rect>; 2],
-    render_mode: PresenterRenderMode,
-) -> Vec<PresenterRenderSlot> {
-    let options = PresenterRenderOptions::new(false, render_mode);
-    render_areas
-        .into_iter()
-        .enumerate()
-        .map(|(index, area)| PresenterRenderSlot {
-            area: area.unwrap_or_default(),
-            options,
-            active: area.is_some(),
-            horizontal_align: if index == 0 {
-                PresenterHorizontalAlign::End
-            } else {
-                PresenterHorizontalAlign::Start
-            },
-        })
-        .collect()
-}
-
 pub(super) fn format_page_target(page: usize) -> String {
     format!("p.{}", page + 1)
 }
@@ -132,11 +108,10 @@ pub(super) fn format_target(slots: VisiblePageSlots) -> String {
 mod tests {
     use super::*;
     use crate::app::VisiblePageSlots;
-    use crate::presenter::{PresenterHorizontalAlign, PresenterRenderMode};
     use ratatui::layout::Rect;
 
     #[test]
-    fn split_spread_slot_areas_preserves_gap_and_stable_widths() {
+    fn split_spread_slot_areas_divides_width_around_gap() {
         let slots = split_spread_slot_areas(Rect::new(10, 2, 41, 20), 3);
 
         assert_eq!(slots.left, Rect::new(10, 2, 19, 20));
@@ -144,51 +119,26 @@ mod tests {
         assert_eq!(slots.right, Rect::new(32, 2, 19, 20));
         assert_eq!(slots.right.x - (slots.left.x + slots.left.width), 3);
     }
+
     #[test]
-    fn render_areas_to_slots_preserves_offscreen_spread_slot_positions() {
-        let right_area = Rect::new(4, 2, 12, 8);
-
-        let slots = render_areas_to_slots([None, Some(right_area)], PresenterRenderMode::Full);
-
-        assert_eq!(slots.len(), 2);
-        assert!(!slots[0].active);
-        assert_eq!(slots[0].area, Rect::default());
-        assert_eq!(slots[0].horizontal_align, PresenterHorizontalAlign::End);
-        assert!(slots[1].active);
-        assert_eq!(slots[1].area, right_area);
-        assert_eq!(slots[1].horizontal_align, PresenterHorizontalAlign::Start);
-    }
-    #[test]
-    fn loading_target_formats_single_page_with_p_prefix() {
-        let label = format_target(VisiblePageSlots {
-            anchor_page: 11,
-            trailing_page: None,
-            left_page: Some(11),
-            right_page: None,
-        });
-
-        assert_eq!(label, "p.12");
-    }
-    #[test]
-    fn loading_target_formats_spread_with_pp_prefix() {
-        let label = format_target(VisiblePageSlots {
-            anchor_page: 11,
-            trailing_page: Some(12),
-            left_page: Some(11),
-            right_page: Some(12),
-        });
-
-        assert_eq!(label, "pp.12-13");
-    }
-    #[test]
-    fn render_target_uses_error_label_convention() {
-        let label = format_target(VisiblePageSlots {
-            anchor_page: 11,
-            trailing_page: Some(12),
-            left_page: Some(11),
-            right_page: Some(12),
-        });
-
-        assert_eq!(label, "pp.12-13");
+    fn format_target_formats_single_page_and_spread_ranges() {
+        assert_eq!(
+            format_target(VisiblePageSlots {
+                anchor_page: 11,
+                trailing_page: None,
+                left_page: Some(11),
+                right_page: None,
+            }),
+            "p.12"
+        );
+        assert_eq!(
+            format_target(VisiblePageSlots {
+                anchor_page: 11,
+                trailing_page: Some(12),
+                left_page: Some(11),
+                right_page: Some(12),
+            }),
+            "pp.12-13"
+        );
     }
 }

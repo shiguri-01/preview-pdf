@@ -270,11 +270,6 @@ impl RenderWorker {
         None
     }
 
-    #[cfg(test)]
-    pub(crate) fn try_recv_result_event(&mut self) -> Option<RenderResultEvent> {
-        self.result_rx.try_recv().ok()
-    }
-
     fn shutdown(&mut self) {
         for _ in 0..self.worker_threads {
             let _ = self.request_tx.send(RenderWorkerRequest::Shutdown);
@@ -344,8 +339,7 @@ fn render_worker_main(
 mod tests {
     use std::fs;
     use std::sync::Arc;
-    use std::thread;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use super::RenderWorker;
     use crate::backend::test_support::{build_pdf, unique_temp_path};
@@ -354,8 +348,8 @@ mod tests {
     use crate::render::scheduler::RenderTask;
     use crate::work::WorkClass;
 
-    #[test]
-    fn current_enqueue_preempts_prefetch_when_worker_is_full() {
+    #[tokio::test]
+    async fn current_enqueue_preempts_prefetch_without_exceeding_inflight_limit() {
         let file = unique_temp_path("render_worker_preempt_current.pdf");
         fs::write(&file, build_pdf(&["p1", "p2"])).expect("test pdf should be created");
         let backend = Arc::new(HayroPdfBackend::open(&file).expect("backend should open"));
@@ -371,55 +365,37 @@ mod tests {
         );
         assert!(!enqueued);
         assert_eq!(preempted, 1);
+        assert_eq!(worker.in_flight_len(), 1);
         assert!(worker.has_in_flight(&old_key));
         assert!(!worker.has_in_flight(&current_key));
 
-        let mut completed = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while worker.in_flight_len() > 0 && Instant::now() < deadline {
-            completed.extend(drain_render_results(&mut worker));
-            thread::yield_now();
+        for _ in 0..4 {
+            let (retry_enqueued, retry_preempted) = worker.enqueue_current_with_preemption(
+                render_task(backend.as_ref(), 0, WorkClass::CriticalCurrent, 2),
+                2,
+                &[current_key],
+            );
+            assert!(!retry_enqueued);
+            assert_eq!(retry_preempted, 0);
+            assert_eq!(worker.in_flight_len(), 1);
         }
 
+        let completed = drain_all_in_flight(&mut worker).await;
         assert!(!completed.contains(&old_key));
+
         assert!(worker.enqueue(render_task(
             backend.as_ref(),
             0,
             WorkClass::CriticalCurrent,
             2
         )));
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while worker.in_flight_len() > 0 && Instant::now() < deadline {
-            completed.extend(drain_render_results(&mut worker));
-            thread::yield_now();
-        }
+        let completed = drain_all_in_flight(&mut worker).await;
         assert!(completed.contains(&current_key));
         fs::remove_file(&file).expect("test pdf should be removed");
     }
 
-    #[test]
-    fn enqueue_current_with_preemption_does_not_exceed_inflight_limit() {
-        let file = unique_temp_path("render_worker_preempt_limit.pdf");
-        fs::write(&file, build_pdf(&["p1", "p2"])).expect("test pdf should be created");
-        let backend = Arc::new(HayroPdfBackend::open(&file).expect("backend should open"));
-        let mut worker = spawn_worker(Arc::clone(&backend), 1);
-        let keep_key = RenderedPageKey::new(backend.doc_id(), 0, 1.0);
-
-        assert!(worker.enqueue(render_task(backend.as_ref(), 1, WorkClass::Background, 1)));
-        for _ in 0..8 {
-            let _ = worker.enqueue_current_with_preemption(
-                render_task(backend.as_ref(), 0, WorkClass::CriticalCurrent, 2),
-                2,
-                &[keep_key],
-            );
-            assert_eq!(worker.in_flight_len(), 1);
-        }
-
-        fs::remove_file(&file).expect("test pdf should be removed");
-    }
-
-    #[test]
-    fn cancel_stale_prefetch_drops_results_for_old_generation_prefetch() {
+    #[tokio::test]
+    async fn cancel_stale_prefetch_drops_results_for_old_generation_prefetch() {
         let file = unique_temp_path("render_worker_cancel_stale.pdf");
         fs::write(&file, build_pdf(&["p1", "p2", "p3", "p4"])).expect("test pdf should be created");
         let backend = Arc::new(HayroPdfBackend::open(&file).expect("backend should open"));
@@ -444,13 +420,7 @@ mod tests {
         let canceled = worker.cancel_stale_prefetch_except(2, &[current_key]);
         assert_eq!(canceled, 2);
 
-        let mut completed_keys = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while worker.in_flight_len() > 0 && Instant::now() < deadline {
-            completed_keys.extend(drain_render_results(&mut worker));
-            thread::yield_now();
-        }
-
+        let completed_keys = drain_all_in_flight(&mut worker).await;
         assert!(completed_keys.contains(&RenderedPageKey::new(backend.doc_id(), 0, 1.0)));
         assert!(completed_keys.contains(&RenderedPageKey::new(backend.doc_id(), 3, 1.0)));
         assert!(!completed_keys.contains(&RenderedPageKey::new(backend.doc_id(), 1, 1.0)));
@@ -458,12 +428,13 @@ mod tests {
         fs::remove_file(&file).expect("test pdf should be removed");
     }
 
-    #[test]
-    fn accepts_up_to_configured_inflight_tasks() {
+    #[tokio::test]
+    async fn worker_enforces_inflight_capacity_and_key_deduplication() {
         let file = unique_temp_path("render_worker_parallel.pdf");
         fs::write(&file, build_pdf(&["p1", "p2", "p3", "p4"])).expect("test pdf should be created");
         let backend = Arc::new(HayroPdfBackend::open(&file).expect("backend should open"));
         let mut worker = spawn_worker(Arc::clone(&backend), 3);
+        let page0 = RenderedPageKey::new(backend.doc_id(), 0, 1.0);
 
         assert!(worker.enqueue(render_task(
             backend.as_ref(),
@@ -471,6 +442,14 @@ mod tests {
             WorkClass::CriticalCurrent,
             1
         )));
+        assert!(worker.has_in_flight(&page0));
+        assert!(!worker.enqueue(render_task(
+            backend.as_ref(),
+            0,
+            WorkClass::DirectionalLead,
+            1
+        )));
+
         assert!(worker.enqueue(render_task(
             backend.as_ref(),
             1,
@@ -481,45 +460,9 @@ mod tests {
         assert!(!worker.enqueue(render_task(backend.as_ref(), 3, WorkClass::Background, 1)));
         assert_eq!(worker.in_flight_len(), 3);
 
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while worker.in_flight_len() > 0 && Instant::now() < deadline {
-            let _ = drain_render_results(&mut worker);
-            thread::yield_now();
-        }
-
+        let completed = drain_all_in_flight(&mut worker).await;
         assert_eq!(worker.in_flight_len(), 0);
-        fs::remove_file(&file).expect("test pdf should be removed");
-    }
-
-    #[test]
-    fn rejects_duplicate_key_while_inflight() {
-        let file = unique_temp_path("render_worker_dedupe.pdf");
-        fs::write(&file, build_pdf(&["p1", "p2"])).expect("test pdf should be created");
-        let backend = Arc::new(HayroPdfBackend::open(&file).expect("backend should open"));
-        let mut worker = spawn_worker(Arc::clone(&backend), 3);
-        let key = RenderedPageKey::new(backend.doc_id(), 0, 1.0);
-
-        assert!(worker.enqueue(render_task(
-            backend.as_ref(),
-            0,
-            WorkClass::CriticalCurrent,
-            1
-        )));
-        assert!(worker.has_in_flight(&key));
-        assert!(!worker.enqueue(render_task(
-            backend.as_ref(),
-            0,
-            WorkClass::DirectionalLead,
-            1
-        )));
-
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while worker.in_flight_len() > 0 && Instant::now() < deadline {
-            let _ = drain_render_results(&mut worker);
-            thread::yield_now();
-        }
-
-        assert_eq!(worker.in_flight_len(), 0);
+        assert_eq!(completed.len(), 3);
         fs::remove_file(&file).expect("test pdf should be removed");
     }
 
@@ -543,12 +486,13 @@ mod tests {
         RenderWorker::spawn(backend, worker_threads)
     }
 
-    fn drain_render_results(worker: &mut RenderWorker) -> Vec<RenderedPageKey> {
+    async fn drain_all_in_flight(worker: &mut RenderWorker) -> Vec<RenderedPageKey> {
         let mut completed = Vec::new();
-        loop {
-            let Some(event) = worker.try_recv_result_event() else {
-                break;
-            };
+        while worker.in_flight_len() > 0 {
+            let event = tokio::time::timeout(Duration::from_secs(2), worker.recv_result_event())
+                .await
+                .expect("render result timed out")
+                .expect("render result channel should remain open");
             if let Some(result) = worker.accept_result_event(event) {
                 completed.push(result.key);
             }

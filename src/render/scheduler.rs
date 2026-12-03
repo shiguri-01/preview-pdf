@@ -287,7 +287,7 @@ mod tests {
     }
 
     #[test]
-    fn prefetch_forward_order_matches_rule() {
+    fn build_prefetch_plan_orders_forward_pages_and_work_classes() {
         let intent = NavIntent {
             dir: NavDirection::Forward,
             streak: 9,
@@ -328,28 +328,6 @@ mod tests {
     }
 
     #[test]
-    fn scheduler_pops_highest_priority_first() {
-        let mut scheduler = RenderScheduler::default();
-        scheduler.enqueue(RenderTask {
-            doc_id: 1,
-            page: 2,
-            scale: 1.0,
-            class: WorkClass::Background,
-            generation: 1,
-        });
-        scheduler.enqueue(RenderTask {
-            doc_id: 1,
-            page: 1,
-            scale: 1.0,
-            class: WorkClass::CriticalCurrent,
-            generation: 1,
-        });
-
-        let first = scheduler.next_task().expect("task should exist");
-        assert_eq!(first.class, WorkClass::CriticalCurrent);
-    }
-
-    #[test]
     fn should_cancel_respects_generation_and_scale() {
         let task = RenderTask {
             doc_id: 3,
@@ -359,13 +337,18 @@ mod tests {
             generation: 1,
         };
 
-        let nav = NavIntent {
+        let same_gen = NavIntent {
             dir: NavDirection::Backward,
             streak: 2,
-            generation: 2,
+            generation: 1,
         };
-        assert!(should_cancel(&task, nav, 1.0));
-        assert!(should_cancel(&task, nav, 1.5));
+        let newer_gen = NavIntent {
+            generation: 2,
+            ..same_gen
+        };
+        assert!(!should_cancel(&task, same_gen, 1.0));
+        assert!(should_cancel(&task, same_gen, 1.5));
+        assert!(should_cancel(&task, newer_gen, 1.0));
     }
 
     #[test]

@@ -178,21 +178,32 @@ mod tests {
     }
 
     #[test]
-    fn display_decision_clears_when_no_image_drawn() {
-        let outcome = render_outcome(false, PresenterFeedback::None, false);
-        let decision = decide_viewer_display(&outcome, false);
-        assert_eq!(
-            decision,
-            ViewerDisplayDecision {
-                clear: true,
-                show_loading: true,
-                show_error: false,
-            }
-        );
+    fn decide_viewer_display_truth_table() {
+        let cases = [
+            (false, false, PresenterFeedback::None, true, true, false),
+            (false, false, PresenterFeedback::Pending, true, true, false),
+            (false, false, PresenterFeedback::Failed, true, false, true),
+            (false, true, PresenterFeedback::Pending, false, true, false),
+            (true, true, PresenterFeedback::Pending, false, true, false),
+            (true, true, PresenterFeedback::Failed, false, false, true),
+        ];
+        for (drew_image, viewer_has_image, feedback, clear, show_loading, show_error) in cases {
+            let outcome = render_outcome(drew_image, feedback, false);
+            assert_eq!(
+                decide_viewer_display(&outcome, viewer_has_image),
+                ViewerDisplayDecision {
+                    clear,
+                    show_loading,
+                    show_error,
+                },
+                "case ({drew_image}, {viewer_has_image}, {feedback:?})"
+            );
+        }
     }
+
     #[test]
-    fn normalize_render_outcome_keeps_loading_feedback_for_initial_preview() {
-        let outcome = normalize_render_outcome(
+    fn normalize_render_outcome_marks_initial_preview_pending_and_leaves_full_unchanged() {
+        let preview = normalize_render_outcome(
             PresenterRenderMode::InitialPreview,
             PresenterRenderOutcome {
                 drew_image: true,
@@ -206,15 +217,12 @@ mod tests {
                 )],
             },
         );
+        assert!(preview.drew_image);
+        assert_eq!(preview.feedback, PresenterFeedback::Pending);
+        assert!(preview.used_stale_fallback);
+        assert_eq!(preview.slots[0].feedback, PresenterFeedback::Pending);
 
-        assert!(outcome.drew_image);
-        assert_eq!(outcome.feedback, PresenterFeedback::Pending);
-        assert!(outcome.used_stale_fallback);
-        assert_eq!(outcome.slots[0].feedback, PresenterFeedback::Pending);
-    }
-    #[test]
-    fn normalize_render_outcome_keeps_full_feedback_unchanged() {
-        let outcome = normalize_render_outcome(
+        let full = normalize_render_outcome(
             PresenterRenderMode::Full,
             PresenterRenderOutcome {
                 drew_image: true,
@@ -223,114 +231,55 @@ mod tests {
                 slots: Vec::new(),
             },
         );
+        assert!(full.drew_image);
+        assert_eq!(full.feedback, PresenterFeedback::Failed);
+        assert!(full.used_stale_fallback);
+    }
 
-        assert!(outcome.drew_image);
-        assert_eq!(outcome.feedback, PresenterFeedback::Failed);
-        assert!(outcome.used_stale_fallback);
-    }
     #[test]
-    fn display_decision_overlays_loading_on_pending_stale_fallback() {
-        let outcome = render_outcome(true, PresenterFeedback::Pending, true);
-        let decision = decide_viewer_display(&outcome, true);
-        assert_eq!(
-            decision,
-            ViewerDisplayDecision {
-                clear: false,
-                show_loading: true,
-                show_error: false,
-            }
-        );
-    }
-    #[test]
-    fn display_decision_overlays_loading_on_pending_fresh_image() {
-        let outcome = render_outcome(true, PresenterFeedback::Pending, false);
-        let decision = decide_viewer_display(&outcome, true);
-        assert_eq!(
-            decision,
-            ViewerDisplayDecision {
-                clear: false,
-                show_loading: true,
-                show_error: false,
-            }
-        );
-    }
-    #[test]
-    fn display_decision_overlays_error_on_failed_image() {
-        let outcome = render_outcome(true, PresenterFeedback::Failed, true);
-        let decision = decide_viewer_display(&outcome, true);
-        assert_eq!(
-            decision,
-            ViewerDisplayDecision {
-                clear: false,
-                show_loading: false,
-                show_error: true,
-            }
-        );
-    }
-    #[test]
-    fn display_decision_clears_and_loading_for_pending_without_image() {
-        let outcome = render_outcome(false, PresenterFeedback::Pending, false);
-        let decision = decide_viewer_display(&outcome, false);
-        assert_eq!(
-            decision,
-            ViewerDisplayDecision {
-                clear: true,
-                show_loading: true,
-                show_error: false,
-            }
-        );
-    }
-    #[test]
-    fn display_decision_clears_and_error_for_failed_without_image() {
-        let outcome = render_outcome(false, PresenterFeedback::Failed, false);
-        let decision = decide_viewer_display(&outcome, false);
-        assert_eq!(
-            decision,
-            ViewerDisplayDecision {
-                clear: true,
-                show_loading: false,
-                show_error: true,
-            }
-        );
-    }
-    #[test]
-    fn display_decision_overlays_loading_when_pending_without_drawn_image() {
-        let outcome = render_outcome(false, PresenterFeedback::Pending, false);
-        let decision = decide_viewer_display(&outcome, true);
-        assert_eq!(
-            decision,
-            ViewerDisplayDecision {
-                clear: false,
-                show_loading: true,
-                show_error: false,
-            }
-        );
-    }
-    #[test]
-    fn spread_loading_overlays_selects_pending_slots_with_page_labels() {
+    fn spread_loading_overlays_emits_only_active_pending_slots() {
         let left_area = Rect::new(0, 1, 10, 8);
         let right_area = Rect::new(12, 1, 10, 8);
-        let visible_pages = VisiblePageSlots {
+        let spread = VisiblePageSlots {
             anchor_page: 10,
             trailing_page: Some(11),
             left_page: Some(10),
             right_page: Some(11),
         };
-        let outcome = PresenterRenderOutcome::aggregate_slots(vec![
+        let pending = PresenterRenderOutcome::aggregate_slots(vec![
             PresenterSlotOutcome::active(left_area, false, PresenterFeedback::Pending, false),
             PresenterSlotOutcome::active(right_area, true, PresenterFeedback::Pending, true),
         ]);
-
         assert_eq!(
-            spread_loading_overlays(&outcome, visible_pages),
+            spread_loading_overlays(&pending, spread),
             vec![
                 (left_area, "p.11".to_string()),
                 (right_area, "p.12".to_string())
             ]
         );
+
+        let ready = PresenterRenderOutcome::aggregate_slots(vec![
+            PresenterSlotOutcome::active(left_area, true, PresenterFeedback::None, false),
+            PresenterSlotOutcome::active(right_area, true, PresenterFeedback::None, false),
+        ]);
+        assert!(spread_loading_overlays(&ready, spread).is_empty());
+
+        let tail = VisiblePageSlots {
+            anchor_page: 0,
+            trailing_page: None,
+            left_page: Some(0),
+            right_page: None,
+        };
+        let tail_outcome = PresenterRenderOutcome::aggregate_slots(vec![
+            PresenterSlotOutcome::active(left_area, true, PresenterFeedback::None, false),
+            PresenterSlotOutcome::inactive(right_area),
+        ]);
+        assert!(spread_loading_overlays(&tail_outcome, tail).is_empty());
+        assert_eq!(tail_outcome.feedback, PresenterFeedback::None);
     }
+
     #[test]
-    fn pending_spread_outcome_uses_slot_loading_areas_from_first_pending_frame() {
+    fn pending_spread_outcome_marks_visible_slots_pending_for_loading_overlays() {
         let slot_areas = SpreadSlotAreas {
             left: Rect::new(0, 1, 10, 8),
             gap: Rect::new(10, 1, 2, 8),
@@ -355,115 +304,51 @@ mod tests {
             ]
         );
     }
-    #[test]
-    fn spread_loading_overlays_ignores_fresh_ready_slots() {
-        let visible_pages = VisiblePageSlots {
-            anchor_page: 0,
-            trailing_page: Some(1),
-            left_page: Some(0),
-            right_page: Some(1),
-        };
-        let outcome = PresenterRenderOutcome::aggregate_slots(vec![
-            PresenterSlotOutcome::active(
-                Rect::new(0, 1, 10, 8),
-                true,
-                PresenterFeedback::None,
-                false,
-            ),
-            PresenterSlotOutcome::active(
-                Rect::new(12, 1, 10, 8),
-                true,
-                PresenterFeedback::None,
-                false,
-            ),
-        ]);
 
-        assert!(spread_loading_overlays(&outcome, visible_pages).is_empty());
-    }
     #[test]
-    fn spread_loading_overlays_ignores_inactive_tail_slot() {
-        let visible_pages = VisiblePageSlots {
-            anchor_page: 0,
-            trailing_page: None,
-            left_page: Some(0),
-            right_page: None,
-        };
-        let outcome = PresenterRenderOutcome::aggregate_slots(vec![
-            PresenterSlotOutcome::active(
-                Rect::new(0, 1, 10, 8),
-                true,
-                PresenterFeedback::None,
-                false,
-            ),
-            PresenterSlotOutcome::inactive(Rect::new(12, 1, 10, 8)),
-        ]);
-
-        assert!(spread_loading_overlays(&outcome, visible_pages).is_empty());
-        assert_eq!(outcome.feedback, PresenterFeedback::None);
-    }
-    #[test]
-    fn sync_render_notice_clears_stale_render_error_after_success() {
+    fn sync_render_notice_sets_and_clears_only_render_errors() {
         let mut app = AppState::default();
-        app.set_error_notice("Could not render p.12.");
+        sync_render_notice(&mut app, true, PresenterFeedback::Failed, "p.12");
+        assert_eq!(
+            app.notice.as_ref().map(|notice| notice.message.as_str()),
+            Some("Could not render p.12.")
+        );
 
-        sync_render_notice(&mut app, false, PresenterFeedback::None, "p.12");
+        for feedback in [PresenterFeedback::None, PresenterFeedback::Pending] {
+            app.set_error_notice("Could not render p.12.");
+            sync_render_notice(&mut app, false, feedback, "p.12");
+            assert!(app.notice.is_none(), "feedback {feedback:?}");
+        }
 
-        assert!(app.notice.is_none());
-    }
-    #[test]
-    fn sync_render_notice_clears_stale_render_error_while_pending() {
-        let mut app = AppState::default();
-        app.set_error_notice("Could not render p.12.");
-
-        sync_render_notice(&mut app, false, PresenterFeedback::Pending, "p.12");
-
-        assert!(app.notice.is_none());
-    }
-    #[test]
-    fn sync_render_notice_preserves_non_render_notice() {
-        let mut app = AppState::default();
         app.set_error_notice("search failed: pdf failed");
-
         sync_render_notice(&mut app, false, PresenterFeedback::None, "p.12");
-
         assert_eq!(
             app.notice.as_ref().map(|notice| notice.message.as_str()),
             Some("search failed: pdf failed")
         );
     }
-    #[test]
-    fn render_failure_message_uses_single_page_label() {
-        assert_eq!(
-            render_failure_message(Some("p.12")),
-            "Could not render p.12."
-        );
-    }
-    #[test]
-    fn render_failure_message_falls_back_to_current_page() {
-        assert_eq!(
-            render_failure_message(None),
-            "Could not render the current page."
-        );
-    }
-    #[test]
-    fn presenter_render_options_derive_stale_fallback_from_viewer_image_state() {
-        let with_image = presenter_render_options(true, PresenterRenderMode::Full, false, false);
-        let without_image =
-            presenter_render_options(false, PresenterRenderMode::InitialPreview, false, false);
 
+    #[test]
+    fn presenter_render_options_sets_stale_fallback_and_force_redraw() {
+        let with_image = presenter_render_options(true, PresenterRenderMode::Full, false, false);
         assert!(with_image.allow_stale_fallback);
-        assert!(!without_image.allow_stale_fallback);
         assert!(with_image.preserve_stable_image);
         assert!(!with_image.force_image_redraw);
         assert_eq!(with_image.render_mode, PresenterRenderMode::Full);
+
+        let without_image =
+            presenter_render_options(false, PresenterRenderMode::InitialPreview, false, false);
+        assert!(!without_image.allow_stale_fallback);
         assert_eq!(
             without_image.render_mode,
             PresenterRenderMode::InitialPreview
         );
-    }
-    #[test]
-    fn presenter_render_options_force_redraw_after_occlusion() {
-        let after_overlay = presenter_render_options(true, PresenterRenderMode::Full, false, true);
-        assert!(after_overlay.force_image_redraw);
+
+        let after_occlusion =
+            presenter_render_options(false, PresenterRenderMode::Full, true, false);
+        assert!(after_occlusion.force_image_redraw);
+
+        let forced = presenter_render_options(true, PresenterRenderMode::Full, false, true);
+        assert!(forced.force_image_redraw);
     }
 }

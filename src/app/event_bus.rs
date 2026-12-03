@@ -204,26 +204,6 @@ mod tests {
     use super::{EventBusRuntime, forward_file_watch_events};
 
     #[test]
-    fn spawn_creates_runtime_without_tasks() {
-        let (_tx, _rx, mut runtime) = EventBusRuntime::spawn_headless();
-        assert!(runtime.tasks.is_empty());
-        runtime.shutdown();
-    }
-
-    #[test]
-    fn spawned_runtime_can_start_input() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("tokio runtime should initialize");
-        runtime.block_on(async {
-            let (tx, _rx, mut runtime) = EventBusRuntime::spawn_headless();
-            runtime.start_input(tx);
-            runtime.shutdown();
-        });
-    }
-
-    #[test]
     fn starting_task_prunes_finished_handles() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()

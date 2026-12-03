@@ -62,3 +62,31 @@ pub(crate) fn protocol_type_label(protocol: ProtocolType) -> &'static str {
         ProtocolType::Iterm2 => "iterm2",
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::cell_size_from_window_metrics;
+
+    #[test]
+    fn cell_size_from_window_metrics_handles_valid_and_invalid_inputs() {
+        for (name, width_px, height_px, columns, rows, expected) in [
+            (
+                "divides pixels by cells",
+                1920,
+                1080,
+                240,
+                60,
+                Some((8, 18)),
+            ),
+            ("zero pixel width", 0, 1080, 240, 60, None),
+            ("zero column count", 1920, 1080, 0, 60, None),
+            ("sub-pixel cell size", 10, 10, 240, 60, None),
+        ] {
+            assert_eq!(
+                cell_size_from_window_metrics(width_px, height_px, columns, rows),
+                expected,
+                "{name}"
+            );
+        }
+    }
+}

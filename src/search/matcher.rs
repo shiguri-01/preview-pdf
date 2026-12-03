@@ -332,7 +332,7 @@ mod tests {
     }
 
     #[test]
-    fn normalize_text_for_search_preserves_search_semantics() {
+    fn normalize_text_for_search_handles_case_folding_and_whitespace_stripping() {
         assert_eq!(normalize_text_for_search("İ", false, false), "i\u{307}");
         assert_eq!(normalize_text_for_search("İ", true, false), "İ");
         assert_eq!(

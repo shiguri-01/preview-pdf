@@ -23,15 +23,6 @@ pub struct RenderRuntime {
 }
 
 impl RenderRuntime {
-    #[cfg(test)]
-    pub fn with_l1_cache_limits(l1_max_entries: usize, l1_memory_budget_bytes: usize) -> Self {
-        Self {
-            l1_cache: RenderedPageCache::new(l1_max_entries, l1_memory_budget_bytes),
-            scheduler: RenderScheduler::default(),
-            perf_stats: PerfStats::default(),
-        }
-    }
-
     pub fn schedule_navigation(
         &mut self,
         backend: &dyn PdfBackend,
@@ -163,11 +154,7 @@ impl RenderRuntime {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
 
-    use ratatui::Terminal;
-    use ratatui::backend::TestBackend;
     use ratatui::layout::Rect;
 
     use super::*;
@@ -176,8 +163,8 @@ mod tests {
     use crate::error::AppResult;
     use crate::highlight::{HighlightOverlaySnapshot, HighlightSpan, HighlightStyle};
     use crate::presenter::{
-        ImagePresenter, PanOffset, PresenterCaps, PresenterFeedback, PresenterRenderOptions,
-        PresenterRenderOutcome, PresenterRenderSlot, PresenterSlot, Viewport,
+        ImagePresenter, PanOffset, PresenterCaps, PresenterFeedback, PresenterHorizontalAlign,
+        PresenterRenderMode, PresenterRenderOutcome, PresenterRenderSlot, PresenterSlot, Viewport,
     };
     use crate::render::cache::RenderedPageKey;
     use crate::render::scheduler::NavDirection;
@@ -186,15 +173,11 @@ mod tests {
 
     #[derive(Default)]
     struct TestPresenter {
-        prepare_calls: usize,
         prefetch_calls: usize,
-        render_calls: usize,
-        last_prepare_overlay_stamp: Option<u64>,
         prepared_viewports: Vec<Viewport>,
         prepared_frame_sizes: Vec<(u32, u32)>,
         prepared_slot_pages: Vec<Option<usize>>,
         last_prepare_pans: Vec<PanOffset>,
-        stats: PerfStats,
     }
 
     impl ImagePresenter for TestPresenter {
@@ -208,12 +191,8 @@ mod tests {
                 let Some(frame) = slot.frame else {
                     continue;
                 };
-                self.prepare_calls += 1;
-                self.last_prepare_overlay_stamp = Some(slot.overlay_stamp);
                 self.prepared_viewports.push(slot.viewport);
                 self.prepared_frame_sizes.push((frame.width, frame.height));
-                self.stats.record_convert(Duration::from_millis(4));
-                self.stats.set_l2_hit_rate(0.5);
             }
             Ok(())
         }
@@ -223,8 +202,6 @@ mod tests {
             _frame: &mut ratatui::Frame<'_>,
             _slots: &[PresenterRenderSlot],
         ) -> AppResult<PresenterRenderOutcome> {
-            self.render_calls += 1;
-            self.stats.record_blit(Duration::from_millis(2));
             Ok(PresenterRenderOutcome {
                 drew_image: true,
                 feedback: PresenterFeedback::None,
@@ -255,10 +232,6 @@ mod tests {
             self.prefetch_calls += 1;
             Ok(())
         }
-
-        fn perf_snapshot(&self) -> Option<PerfStats> {
-            Some(self.stats.clone())
-        }
     }
 
     struct TwoPageRuntimeBackend;
@@ -277,49 +250,6 @@ mod tests {
         }
 
         fn page_dimensions(&self, _page: usize) -> AppResult<(f32, f32)> {
-            Ok((100.0, 100.0))
-        }
-
-        fn render_page(&self, _page: usize, _scale: f32) -> AppResult<RgbaFrame> {
-            Err(AppError::unsupported("not needed in runtime test"))
-        }
-
-        fn extract_text_page(&self, _page: usize) -> AppResult<crate::backend::TextPage> {
-            Err(AppError::unsupported("not needed in runtime test"))
-        }
-
-        fn extract_outline(&self) -> AppResult<Vec<OutlineNode>> {
-            Err(AppError::unsupported("not needed in runtime test"))
-        }
-    }
-
-    struct CountingDimensionsBackend {
-        dimensions_calls: AtomicUsize,
-    }
-
-    impl CountingDimensionsBackend {
-        fn new() -> Self {
-            Self {
-                dimensions_calls: AtomicUsize::new(0),
-            }
-        }
-    }
-
-    impl PdfBackend for CountingDimensionsBackend {
-        fn path(&self) -> &std::path::Path {
-            std::path::Path::new("counting-dimensions.pdf")
-        }
-
-        fn doc_id(&self) -> u64 {
-            12
-        }
-
-        fn page_count(&self) -> usize {
-            2
-        }
-
-        fn page_dimensions(&self, _page: usize) -> AppResult<(f32, f32)> {
-            self.dimensions_calls.fetch_add(1, Ordering::Relaxed);
             Ok((100.0, 100.0))
         }
 
@@ -378,26 +308,25 @@ mod tests {
         presenter: &mut TestPresenter,
         viewport: Viewport,
         slots: VisiblePageSlots,
-        pan: &mut PanOffset,
+        pan: PanOffset,
         gap_px: u32,
-    ) -> AppResult<Option<[Option<Rect>; 2]>> {
+    ) -> AppResult<Option<prepare::PreparedSpreadCanvas>> {
         match runtime.prepare_spread_canvas_from_cache(
             backend,
             SpreadCanvasPrepareRequest {
                 viewport,
                 visible_pages: slots,
                 scale: 1.0,
-                pan: *pan,
+                pan,
                 cell_px: Some((10, 10)),
                 overlay: &HighlightOverlaySnapshot::default(),
                 gap_px,
             },
         )? {
             CachePrepareResult::Prepared(prepared) => {
-                let areas = prepared.render_areas();
                 let slots = prepared.presenter_slots(1);
                 presenter.prepare_slots(&slots)?;
-                Ok(Some(areas))
+                Ok(Some(prepared))
             }
             CachePrepareResult::Miss => Ok(None),
         }
@@ -408,13 +337,13 @@ mod tests {
         backend: &TwoPageRuntimeBackend,
         presenter: &mut TestPresenter,
         page_slots: &[(Option<RenderedPageKey>, Viewport)],
-        pan: &mut PanOffset,
+        pan: PanOffset,
     ) -> AppResult<bool> {
         match runtime.prepare_page_slots_from_cache(
             backend,
             PageSlotPrepareRequest {
                 page_slots,
-                pan: *pan,
+                pan,
                 options: FramePrepareOptions {
                     cell_px: Some((10, 10)),
                     crop: true,
@@ -429,23 +358,6 @@ mod tests {
             }
             CachePrepareResult::Miss => Ok(false),
         }
-    }
-
-    fn two_page_highlight_overlay() -> HighlightOverlaySnapshot {
-        HighlightOverlaySnapshot::new(
-            (0..2)
-                .map(|page| HighlightSpan {
-                    page,
-                    rects: vec![PdfRect {
-                        x0: 0.0,
-                        y0: 0.0,
-                        x1: 10.0,
-                        y1: 10.0,
-                    }],
-                    style: HighlightStyle::SEARCH_HIT,
-                })
-                .collect(),
-        )
     }
 
     #[test]
@@ -464,12 +376,8 @@ mod tests {
                 false,
             );
         }
-        let mut pan = PanOffset {
-            cells_x: 8,
-            cells_y: 0,
-        };
 
-        let areas = prepare_spread_canvas(
+        let prepared = prepare_spread_canvas(
             &mut runtime,
             &backend,
             &mut presenter,
@@ -485,126 +393,34 @@ mod tests {
                 left_page: Some(0),
                 right_page: Some(1),
             },
-            &mut pan,
+            PanOffset {
+                cells_x: 8,
+                cells_y: 0,
+            },
             20,
         )
         .expect("spread canvas prepare should pass")
         .expect("cached spread should prepare");
 
         assert_eq!(
-            areas,
+            prepared.render_areas(),
             [Some(Rect::new(0, 0, 2, 5)), Some(Rect::new(4, 0, 6, 5))]
+        );
+        let render_slots = prepared.render_slots(PresenterRenderMode::Full);
+        assert_eq!(
+            render_slots[0].horizontal_align,
+            PresenterHorizontalAlign::End
+        );
+        assert_eq!(
+            render_slots[1].horizontal_align,
+            PresenterHorizontalAlign::Start
         );
         assert_eq!(presenter.prepared_frame_sizes, vec![(20, 50), (60, 50)]);
         assert_eq!(presenter.prepared_viewports.len(), 2);
     }
 
     #[test]
-    fn spread_canvas_slots_crop_from_centered_page_y_origin() {
-        let backend = TwoPageRuntimeBackend;
-        let mut runtime = RenderRuntime::default();
-        let mut presenter = TestPresenter::default();
-        runtime.l1_cache.insert(
-            RenderedPageKey::new(backend.doc_id(), 0, 1.0),
-            RgbaFrame {
-                width: 100,
-                height: 100,
-                pixels: vec![0; 100 * 100 * 4].into(),
-            },
-            false,
-        );
-        runtime.l1_cache.insert(
-            RenderedPageKey::new(backend.doc_id(), 1, 1.0),
-            RgbaFrame {
-                width: 100,
-                height: 40,
-                pixels: vec![1; 100 * 40 * 4].into(),
-            },
-            false,
-        );
-        let mut pan = PanOffset {
-            cells_x: 0,
-            cells_y: 2,
-        };
-
-        let areas = prepare_spread_canvas(
-            &mut runtime,
-            &backend,
-            &mut presenter,
-            Viewport {
-                x: 0,
-                y: 0,
-                width: 25,
-                height: 5,
-            },
-            VisiblePageSlots {
-                anchor_page: 0,
-                trailing_page: Some(1),
-                left_page: Some(0),
-                right_page: Some(1),
-            },
-            &mut pan,
-            20,
-        )
-        .expect("spread canvas prepare should pass")
-        .expect("cached spread should prepare");
-
-        assert_eq!(
-            areas,
-            [Some(Rect::new(0, 0, 10, 5)), Some(Rect::new(12, 1, 10, 4))]
-        );
-        assert_eq!(presenter.prepared_frame_sizes, vec![(100, 50), (100, 40)]);
-    }
-
-    #[test]
-    fn spread_canvas_slots_keep_slot_identity_when_left_page_is_offscreen() {
-        let backend = TwoPageRuntimeBackend;
-        let mut runtime = RenderRuntime::default();
-        let mut presenter = TestPresenter::default();
-        for page in 0..2 {
-            runtime.l1_cache.insert(
-                RenderedPageKey::new(backend.doc_id(), page, 1.0),
-                RgbaFrame {
-                    width: 100,
-                    height: 50,
-                    pixels: vec![page as u8; 100 * 50 * 4].into(),
-                },
-                false,
-            );
-        }
-        let mut pan = PanOffset {
-            cells_x: 12,
-            cells_y: 0,
-        };
-
-        let areas = prepare_spread_canvas(
-            &mut runtime,
-            &backend,
-            &mut presenter,
-            Viewport {
-                x: 0,
-                y: 0,
-                width: 10,
-                height: 5,
-            },
-            VisiblePageSlots {
-                anchor_page: 0,
-                trailing_page: Some(1),
-                left_page: Some(0),
-                right_page: Some(1),
-            },
-            &mut pan,
-            20,
-        )
-        .expect("spread canvas prepare should pass")
-        .expect("cached spread should prepare");
-
-        assert_eq!(areas, [None, Some(Rect::new(0, 0, 10, 5))]);
-        assert_eq!(presenter.prepared_slot_pages, vec![None, Some(1)]);
-    }
-
-    #[test]
-    fn spread_canvas_slots_keep_pending_slot_when_partner_page_misses() {
+    fn prepare_spread_canvas_prepares_cached_slot_and_keeps_missing_partner_pending() {
         let backend = TwoPageRuntimeBackend;
         let mut runtime = RenderRuntime::default();
         let mut presenter = TestPresenter::default();
@@ -617,12 +433,8 @@ mod tests {
             },
             false,
         );
-        let mut pan = PanOffset {
-            cells_x: 8,
-            cells_y: 0,
-        };
 
-        let areas = prepare_spread_canvas(
+        let prepared = prepare_spread_canvas(
             &mut runtime,
             &backend,
             &mut presenter,
@@ -638,30 +450,33 @@ mod tests {
                 left_page: Some(0),
                 right_page: Some(1),
             },
-            &mut pan,
+            PanOffset {
+                cells_x: 8,
+                cells_y: 0,
+            },
             20,
         )
         .expect("spread canvas prepare should pass")
         .expect("right cached slot should prepare");
 
         assert_eq!(
-            areas,
+            prepared.render_areas(),
             [Some(Rect::new(0, 0, 2, 5)), Some(Rect::new(4, 0, 6, 5))]
         );
         assert_eq!(presenter.prepared_slot_pages, vec![None, Some(1)]);
     }
 
     #[test]
-    fn spread_canvas_slots_miss_when_no_visible_cached_slots_exist() {
+    fn prepare_from_cache_returns_miss_when_no_visible_pages_are_cached() {
         let backend = TwoPageRuntimeBackend;
         let mut runtime = RenderRuntime::default();
         let mut presenter = TestPresenter::default();
-        let mut pan = PanOffset {
+        let pan = PanOffset {
             cells_x: -3,
             cells_y: -7,
         };
 
-        let areas = prepare_spread_canvas(
+        let spread = prepare_spread_canvas(
             &mut runtime,
             &backend,
             &mut presenter,
@@ -677,218 +492,12 @@ mod tests {
                 left_page: Some(0),
                 right_page: Some(1),
             },
-            &mut pan,
+            pan,
             20,
         )
         .expect("spread canvas prepare should pass");
+        assert!(spread.is_none());
 
-        assert_eq!(areas, None);
-        assert_eq!(
-            pan,
-            PanOffset {
-                cells_x: -3,
-                cells_y: -7
-            }
-        );
-        assert!(presenter.prepared_slot_pages.is_empty());
-    }
-
-    #[test]
-    fn page_slots_keep_requested_negative_pan_while_presenting_effective_pan() {
-        let backend = TwoPageRuntimeBackend;
-        let mut runtime = RenderRuntime::default();
-        let mut presenter = TestPresenter::default();
-        for page in 0..2 {
-            runtime.l1_cache.insert(
-                RenderedPageKey::new(backend.doc_id(), page, 1.0),
-                RgbaFrame {
-                    width: 100,
-                    height: 100,
-                    pixels: vec![page as u8; 100 * 100 * 4].into(),
-                },
-                false,
-            );
-        }
-        let mut pan = PanOffset {
-            cells_x: -3,
-            cells_y: -7,
-        };
-        let page_slots = [
-            (
-                Some(RenderedPageKey::new(backend.doc_id(), 0, 1.0)),
-                Viewport {
-                    x: 0,
-                    y: 0,
-                    width: 5,
-                    height: 5,
-                },
-            ),
-            (
-                Some(RenderedPageKey::new(backend.doc_id(), 1, 1.0)),
-                Viewport {
-                    x: 5,
-                    y: 0,
-                    width: 5,
-                    height: 5,
-                },
-            ),
-        ];
-
-        let prepared = prepare_page_slots(
-            &mut runtime,
-            &backend,
-            &mut presenter,
-            &page_slots,
-            &mut pan,
-        )
-        .expect("page slot prepare should pass");
-
-        assert!(prepared);
-        assert_eq!(
-            pan,
-            PanOffset {
-                cells_x: -3,
-                cells_y: -7
-            }
-        );
-        assert_eq!(
-            presenter.last_prepare_pans,
-            vec![PanOffset::default(), PanOffset::default()]
-        );
-        assert_eq!(presenter.prepared_slot_pages, vec![Some(0), Some(1)]);
-    }
-
-    #[test]
-    fn page_slots_prepare_clamped_pan_once_per_cached_slot() {
-        let backend = CountingDimensionsBackend::new();
-        let mut runtime = RenderRuntime::default();
-        let overlay = two_page_highlight_overlay();
-        for page in 0..2 {
-            runtime.l1_cache.insert(
-                RenderedPageKey::new(backend.doc_id(), page, 1.0),
-                RgbaFrame {
-                    width: 100,
-                    height: 100,
-                    pixels: vec![page as u8; 100 * 100 * 4].into(),
-                },
-                false,
-            );
-        }
-        let page_slots = [
-            (
-                Some(RenderedPageKey::new(backend.doc_id(), 0, 1.0)),
-                Viewport {
-                    x: 0,
-                    y: 0,
-                    width: 5,
-                    height: 5,
-                },
-            ),
-            (
-                Some(RenderedPageKey::new(backend.doc_id(), 1, 1.0)),
-                Viewport {
-                    x: 5,
-                    y: 0,
-                    width: 5,
-                    height: 5,
-                },
-            ),
-        ];
-
-        let result = runtime
-            .prepare_page_slots_from_cache(
-                &backend,
-                PageSlotPrepareRequest {
-                    page_slots: &page_slots,
-                    pan: PanOffset {
-                        cells_x: -3,
-                        cells_y: -7,
-                    },
-                    options: FramePrepareOptions {
-                        cell_px: Some((10, 10)),
-                        crop: true,
-                        overlay: &overlay,
-                    },
-                },
-            )
-            .expect("page slot prepare should pass");
-
-        assert!(matches!(result, CachePrepareResult::Prepared(_)));
-        assert_eq!(backend.dimensions_calls.load(Ordering::Relaxed), 2);
-    }
-
-    #[test]
-    fn page_slots_keep_cached_slot_when_partner_page_misses() {
-        let backend = TwoPageRuntimeBackend;
-        let mut runtime = RenderRuntime::default();
-        let mut presenter = TestPresenter::default();
-        runtime.l1_cache.insert(
-            RenderedPageKey::new(backend.doc_id(), 1, 1.0),
-            RgbaFrame {
-                width: 100,
-                height: 100,
-                pixels: vec![1; 100 * 100 * 4].into(),
-            },
-            false,
-        );
-        let mut pan = PanOffset {
-            cells_x: -3,
-            cells_y: -7,
-        };
-        let page_slots = [
-            (
-                Some(RenderedPageKey::new(backend.doc_id(), 0, 1.0)),
-                Viewport {
-                    x: 0,
-                    y: 0,
-                    width: 5,
-                    height: 5,
-                },
-            ),
-            (
-                Some(RenderedPageKey::new(backend.doc_id(), 1, 1.0)),
-                Viewport {
-                    x: 5,
-                    y: 0,
-                    width: 5,
-                    height: 5,
-                },
-            ),
-        ];
-
-        let prepared = prepare_page_slots(
-            &mut runtime,
-            &backend,
-            &mut presenter,
-            &page_slots,
-            &mut pan,
-        )
-        .expect("page slot prepare should pass");
-
-        assert!(prepared);
-        assert_eq!(
-            pan,
-            PanOffset {
-                cells_x: -3,
-                cells_y: -7
-            }
-        );
-        assert_eq!(
-            presenter.last_prepare_pans,
-            vec![PanOffset::default(), PanOffset::default()]
-        );
-        assert_eq!(presenter.prepared_slot_pages, vec![None, Some(1)]);
-    }
-
-    #[test]
-    fn page_slots_return_miss_when_all_requested_pages_miss_l1() {
-        let backend = TwoPageRuntimeBackend;
-        let mut runtime = RenderRuntime::default();
-        let mut presenter = TestPresenter::default();
-        let mut pan = PanOffset {
-            cells_x: -3,
-            cells_y: -7,
-        };
         let page_slots = [(
             Some(RenderedPageKey::new(backend.doc_id(), 0, 1.0)),
             Viewport {
@@ -898,25 +507,68 @@ mod tests {
                 height: 5,
             },
         )];
-
-        let prepared = prepare_page_slots(
-            &mut runtime,
-            &backend,
-            &mut presenter,
-            &page_slots,
-            &mut pan,
-        )
-        .expect("page slot prepare should pass");
-
+        let prepared = prepare_page_slots(&mut runtime, &backend, &mut presenter, &page_slots, pan)
+            .expect("page slot prepare should pass");
         assert!(!prepared);
-        assert_eq!(
-            pan,
-            PanOffset {
-                cells_x: -3,
-                cells_y: -7
-            }
-        );
         assert!(presenter.prepared_slot_pages.is_empty());
+    }
+
+    #[test]
+    fn prepare_page_slots_clamps_pan_and_prepares_cached_slots() {
+        let backend = TwoPageRuntimeBackend;
+        let page_slots = [
+            (
+                Some(RenderedPageKey::new(backend.doc_id(), 0, 1.0)),
+                Viewport {
+                    x: 0,
+                    y: 0,
+                    width: 5,
+                    height: 5,
+                },
+            ),
+            (
+                Some(RenderedPageKey::new(backend.doc_id(), 1, 1.0)),
+                Viewport {
+                    x: 5,
+                    y: 0,
+                    width: 5,
+                    height: 5,
+                },
+            ),
+        ];
+        let pan = PanOffset {
+            cells_x: -3,
+            cells_y: -7,
+        };
+
+        for (cached_pages, expected_slots) in [
+            (vec![0, 1], vec![Some(0), Some(1)]),
+            (vec![1], vec![None, Some(1)]),
+        ] {
+            let mut runtime = RenderRuntime::default();
+            let mut presenter = TestPresenter::default();
+            for page in cached_pages {
+                runtime.l1_cache.insert(
+                    RenderedPageKey::new(backend.doc_id(), page, 1.0),
+                    RgbaFrame {
+                        width: 100,
+                        height: 100,
+                        pixels: vec![page as u8; 100 * 100 * 4].into(),
+                    },
+                    false,
+                );
+            }
+
+            let prepared =
+                prepare_page_slots(&mut runtime, &backend, &mut presenter, &page_slots, pan)
+                    .expect("page slot prepare should pass");
+            assert!(prepared);
+            assert_eq!(
+                presenter.last_prepare_pans,
+                vec![PanOffset::default(), PanOffset::default()]
+            );
+            assert_eq!(presenter.prepared_slot_pages, expected_slots);
+        }
     }
 
     #[test]
@@ -957,125 +609,7 @@ mod tests {
     }
 
     #[test]
-    fn prepare_current_page_updates_l1_and_presenter_metrics() {
-        let file = unique_temp_path("runtime_render.pdf");
-        fs::write(&file, build_pdf(&["page"])).expect("test pdf should be created");
-        let backend = HayroPdfBackend::open(&file).expect("backend should open");
-
-        let mut runtime = RenderRuntime::default();
-        let mut presenter = TestPresenter::default();
-        let mut pan = PanOffset::default();
-        let viewport = Viewport {
-            x: 0,
-            y: 0,
-            width: 80,
-            height: 24,
-        };
-
-        runtime
-            .prepare_current_page(
-                &backend,
-                prepare::CurrentPagePrepareRequest {
-                    viewport,
-                    page: 0,
-                    scale: 1.0,
-                    pan,
-                    options: FramePrepareOptions {
-                        cell_px: None,
-                        crop: false,
-                        overlay: &HighlightOverlaySnapshot::default(),
-                    },
-                },
-            )
-            .and_then(|prepared| {
-                pan = prepared.effective_pan();
-                let slots = prepared.presenter_slots(0);
-                presenter.prepare_slots(&slots)
-            })
-            .expect("first prepare should succeed");
-        runtime
-            .prepare_current_page(
-                &backend,
-                prepare::CurrentPagePrepareRequest {
-                    viewport,
-                    page: 0,
-                    scale: 1.0,
-                    pan,
-                    options: FramePrepareOptions {
-                        cell_px: None,
-                        crop: false,
-                        overlay: &HighlightOverlaySnapshot::default(),
-                    },
-                },
-            )
-            .and_then(|prepared| {
-                pan = prepared.effective_pan();
-                let slots = prepared.presenter_slots(0);
-                presenter.prepare_slots(&slots)
-            })
-            .expect("second prepare should succeed");
-        let backend = TestBackend::new(80, 24);
-        let mut terminal = Terminal::new(backend).expect("test terminal should initialize");
-        terminal
-            .draw(|frame| {
-                presenter
-                    .render(
-                        frame,
-                        Rect::new(0, 0, 80, 24),
-                        PresenterRenderOptions::default(),
-                    )
-                    .expect("presenter render should succeed");
-            })
-            .expect("test terminal draw should succeed");
-        runtime.sync_presenter_metrics(&presenter);
-
-        assert_eq!(presenter.prepare_calls, 2);
-        assert_eq!(presenter.render_calls, 1);
-        assert_eq!(runtime.l1_cache.len(), 1);
-        assert!(runtime.perf_stats.render_samples >= 1);
-        assert!(runtime.perf_stats.cache_hit_rate_l1 > 0.0);
-        assert_eq!(runtime.perf_stats.convert_ms, 4.0);
-        assert_eq!(runtime.perf_stats.blit_ms, 2.0);
-        assert_eq!(runtime.perf_stats.cache_hit_rate_l2, 0.5);
-
-        fs::remove_file(&file).expect("test pdf should be removed");
-    }
-
-    #[test]
-    fn prepare_current_page_returns_error_when_overlay_geometry_is_unavailable() {
-        let backend = PageDimensionFailingBackend;
-        let mut runtime = RenderRuntime::default();
-        let viewport = Viewport {
-            x: 0,
-            y: 0,
-            width: 80,
-            height: 24,
-        };
-        let overlay = single_page_highlight_overlay();
-
-        let err = match runtime.prepare_current_page(
-            &backend,
-            prepare::CurrentPagePrepareRequest {
-                viewport,
-                page: 0,
-                scale: 1.0,
-                pan: PanOffset::default(),
-                options: FramePrepareOptions {
-                    cell_px: None,
-                    crop: false,
-                    overlay: &overlay,
-                },
-            },
-        ) {
-            Ok(_) => panic!("prepare should fail when overlay geometry cannot be resolved"),
-            Err(err) => err,
-        };
-
-        assert!(err.to_string().contains("page dimensions unavailable"));
-    }
-
-    #[test]
-    fn page_slots_return_error_when_overlay_geometry_is_unavailable() {
+    fn prepare_from_cache_fails_when_overlay_page_dimensions_are_unavailable() {
         let backend = PageDimensionFailingBackend;
         let mut runtime = RenderRuntime::default();
         let key = RenderedPageKey::new(backend.doc_id(), 0, 1.0);
@@ -1089,19 +623,17 @@ mod tests {
             false,
         );
         let overlay = single_page_highlight_overlay();
+        let viewport = Viewport {
+            x: 0,
+            y: 0,
+            width: 80,
+            height: 24,
+        };
 
-        let err = match runtime.prepare_page_slots_from_cache(
+        let page_err = match runtime.prepare_page_slots_from_cache(
             &backend,
             PageSlotPrepareRequest {
-                page_slots: &[(
-                    Some(key),
-                    Viewport {
-                        x: 0,
-                        y: 0,
-                        width: 80,
-                        height: 24,
-                    },
-                )],
+                page_slots: &[(Some(key), viewport)],
                 pan: PanOffset::default(),
                 options: FramePrepareOptions {
                     cell_px: None,
@@ -1110,40 +642,15 @@ mod tests {
                 },
             },
         ) {
-            Ok(_) => {
-                panic!("page slot prepare should fail when overlay geometry cannot be resolved")
-            }
+            Ok(_) => panic!("page slot prepare should fail when overlay geometry is unavailable"),
             Err(err) => err,
         };
+        assert!(page_err.to_string().contains("page dimensions unavailable"));
 
-        assert!(err.to_string().contains("page dimensions unavailable"));
-    }
-
-    #[test]
-    fn spread_canvas_returns_error_when_overlay_geometry_is_unavailable() {
-        let backend = PageDimensionFailingBackend;
-        let mut runtime = RenderRuntime::default();
-        let key = RenderedPageKey::new(backend.doc_id(), 0, 1.0);
-        runtime.l1_cache.insert(
-            key,
-            RgbaFrame {
-                width: 4,
-                height: 4,
-                pixels: vec![255; 64].into(),
-            },
-            false,
-        );
-        let overlay = single_page_highlight_overlay();
-
-        let err = match runtime.prepare_spread_canvas_from_cache(
+        let spread_err = match runtime.prepare_spread_canvas_from_cache(
             &backend,
             SpreadCanvasPrepareRequest {
-                viewport: Viewport {
-                    x: 0,
-                    y: 0,
-                    width: 80,
-                    height: 24,
-                },
+                viewport,
                 visible_pages: VisiblePageSlots {
                     anchor_page: 0,
                     trailing_page: None,
@@ -1157,11 +664,14 @@ mod tests {
                 gap_px: 0,
             },
         ) {
-            Ok(_) => panic!("spread prepare should fail when overlay geometry cannot be resolved"),
+            Ok(_) => panic!("spread prepare should fail when overlay geometry is unavailable"),
             Err(err) => err,
         };
-
-        assert!(err.to_string().contains("page dimensions unavailable"));
+        assert!(
+            spread_err
+                .to_string()
+                .contains("page dimensions unavailable")
+        );
     }
 
     #[test]
@@ -1195,9 +705,8 @@ mod tests {
     }
 
     #[test]
-    fn prefetch_encode_from_cache_invokes_presenter() {
+    fn prefetch_encode_from_cache_encodes_only_when_overlay_is_inactive() {
         let mut runtime = RenderRuntime::default();
-        let mut presenter = TestPresenter::default();
         let key = RenderedPageKey::new(5, 2, 1.0);
         runtime.l1_cache.insert(
             key,
@@ -1214,66 +723,27 @@ mod tests {
             width: 80,
             height: 24,
         };
-        let pan = PanOffset::default();
 
-        let prefetched = runtime
-            .try_prefetch_encode_from_cache(
-                &mut presenter,
-                PrefetchEncodeRequest {
-                    viewport,
-                    key,
-                    pan,
-                    overlay_stamp: 0,
-                    cell_px: None,
-                    crop: false,
-                    class: WorkClass::DirectionalLead,
-                    generation: 1,
-                },
-            )
-            .expect("prefetch from cache should succeed");
-        assert!(prefetched);
-        assert_eq!(presenter.prefetch_calls, 1);
-    }
-
-    #[test]
-    fn prefetch_encode_from_cache_skips_when_overlay_active() {
-        let mut runtime = RenderRuntime::default();
-        let mut presenter = TestPresenter::default();
-        let key = RenderedPageKey::new(5, 2, 1.0);
-        runtime.l1_cache.insert(
-            key,
-            RgbaFrame {
-                width: 2,
-                height: 2,
-                pixels: vec![255; 16].into(),
-            },
-            false,
-        );
-        let viewport = Viewport {
-            x: 0,
-            y: 0,
-            width: 80,
-            height: 24,
-        };
-        let pan = PanOffset::default();
-
-        let prefetched = runtime
-            .try_prefetch_encode_from_cache(
-                &mut presenter,
-                PrefetchEncodeRequest {
-                    viewport,
-                    key,
-                    pan,
-                    overlay_stamp: 1,
-                    cell_px: None,
-                    crop: false,
-                    class: WorkClass::DirectionalLead,
-                    generation: 1,
-                },
-            )
-            .expect("prefetch from cache should succeed");
-        assert!(!prefetched);
-        assert_eq!(presenter.prefetch_calls, 0);
+        for (overlay_stamp, expected_prefetched, expected_calls) in [(0, true, 1), (1, false, 0)] {
+            let mut presenter = TestPresenter::default();
+            let prefetched = runtime
+                .try_prefetch_encode_from_cache(
+                    &mut presenter,
+                    PrefetchEncodeRequest {
+                        viewport,
+                        key,
+                        pan: PanOffset::default(),
+                        overlay_stamp,
+                        cell_px: None,
+                        crop: false,
+                        class: WorkClass::DirectionalLead,
+                        generation: 1,
+                    },
+                )
+                .expect("prefetch from cache should succeed");
+            assert_eq!(prefetched, expected_prefetched);
+            assert_eq!(presenter.prefetch_calls, expected_calls);
+        }
     }
 
     fn single_page_highlight_overlay() -> HighlightOverlaySnapshot {

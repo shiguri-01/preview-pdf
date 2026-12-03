@@ -18,24 +18,11 @@ use super::super::state::VisiblePageSlots;
 use super::RenderRuntime;
 use super::spread_canvas::{self, SpreadCanvasLayoutRequest, SpreadCanvasPage};
 
-#[cfg(test)]
-use crate::render::scheduler::RenderTask;
-
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FramePrepareOptions<'a> {
     pub(crate) cell_px: Option<(u16, u16)>,
     pub(crate) crop: bool,
     pub(crate) overlay: &'a HighlightOverlaySnapshot,
-}
-
-#[derive(Debug, Clone, Copy)]
-#[cfg(test)]
-pub(super) struct CurrentPagePrepareRequest<'a> {
-    pub(super) viewport: Viewport,
-    pub(super) page: usize,
-    pub(super) scale: f32,
-    pub(super) pan: PanOffset,
-    pub(super) options: FramePrepareOptions<'a>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -76,30 +63,11 @@ pub(crate) enum CachePrepareResult<T> {
 
 pub(crate) struct PreparedPresenterSlots {
     slots: Vec<Option<PreparedPresenterSlot>>,
-    #[cfg(test)]
-    effective_pan: PanOffset,
 }
 
 impl PreparedPresenterSlots {
-    fn new(
-        slots: Vec<Option<PreparedPresenterSlot>>,
-        #[cfg_attr(not(test), allow(unused_variables))] effective_pan: PanOffset,
-    ) -> Self {
-        Self {
-            slots,
-            #[cfg(test)]
-            effective_pan,
-        }
-    }
-
-    #[cfg(test)]
-    fn single(slot: PreparedPresenterSlot, effective_pan: PanOffset) -> Self {
-        Self::new(vec![Some(slot)], effective_pan)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn effective_pan(&self) -> PanOffset {
-        self.effective_pan
+    fn new(slots: Vec<Option<PreparedPresenterSlot>>) -> Self {
+        Self { slots }
     }
 
     pub(crate) fn presenter_slots(&self, generation: u64) -> Vec<PresenterSlot<'_>> {
@@ -197,43 +165,6 @@ struct SpreadCanvasSlotPage {
 }
 
 impl RenderRuntime {
-    #[cfg(test)]
-    pub(super) fn prepare_current_page(
-        &mut self,
-        backend: &dyn PdfBackend,
-        request: CurrentPagePrepareRequest<'_>,
-    ) -> AppResult<PreparedPresenterSlots> {
-        let task = RenderTask {
-            doc_id: backend.doc_id(),
-            page: request.page,
-            scale: request.scale,
-            class: WorkClass::CriticalCurrent,
-            generation: 0,
-        };
-        let frame = self.resolve_task_frame(backend, &task)?;
-        let (frame, overlay_stamp) =
-            decorate_single_page_frame(backend, task.page, &frame, request.options.overlay)?;
-        let mut pan = request.pan;
-        let (frame, pan_for_presenter) = prepare_presenter_frame(
-            &frame,
-            request.viewport,
-            &mut pan,
-            request.options.cell_px,
-            request.options.crop,
-        );
-
-        Ok(PreparedPresenterSlots::single(
-            PreparedPresenterSlot {
-                cache_key: RenderedPageKey::new(task.doc_id, task.page, task.scale),
-                frame,
-                viewport: request.viewport,
-                pan: pan_for_presenter,
-                overlay_stamp,
-            },
-            pan,
-        ))
-    }
-
     pub(crate) fn prepare_page_slots_from_cache(
         &mut self,
         backend: &dyn PdfBackend,
@@ -424,7 +355,7 @@ impl RenderRuntime {
         }
 
         self.perf_stats.set_l1_hit_rate(self.l1_cache.hit_rate());
-        Ok(Some(PreparedPresenterSlots::new(prepared, effective_pan)))
+        Ok(Some(PreparedPresenterSlots::new(prepared)))
     }
 
     fn cached_decorated_page(

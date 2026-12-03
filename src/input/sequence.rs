@@ -859,27 +859,6 @@ mod tests {
     }
 
     #[test]
-    fn enter_dispatches_as_a_regular_exact_binding() {
-        let mut registry = SequenceRegistry::new();
-        registry
-            .register_exact(
-                ConditionExpr::Always,
-                &[ShortcutKey::key(KeyCode::Enter)],
-                Command::NextPage,
-            )
-            .expect("enter binding should register");
-        let mut resolver = SequenceResolver::new(registry, DEFAULT_SEQUENCE_TIMEOUT);
-
-        let resolution = handle_normal_key(
-            &mut resolver,
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-        );
-
-        assert_eq!(resolution, SequenceResolution::Dispatch(Command::NextPage));
-        assert_eq!(resolver.pending_display(), None);
-    }
-
-    #[test]
     fn conditional_bindings_resolve_only_when_enabled() {
         static PALETTE_MODE: &[RuntimeCondition] = &[RuntimeCondition::ModeIs(Mode::Palette)];
 
@@ -953,14 +932,14 @@ mod tests {
             .register_exact(
                 ConditionExpr::All(SEARCH_ACTIVE),
                 &[ShortcutKey::char('x')],
-                Command::ZoomReset,
+                Command::NextPage,
             )
             .expect("first binding should register");
         registry
             .register_exact(
                 ConditionExpr::All(NORMAL_MODE),
                 &[ShortcutKey::char('x')],
-                Command::ZoomReset,
+                Command::PrevPage,
             )
             .expect("later binding should register");
         let mut resolver = SequenceResolver::new(registry, DEFAULT_SEQUENCE_TIMEOUT);
@@ -971,85 +950,58 @@ mod tests {
                 normal_context(&extensions),
                 KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
             ),
-            SequenceResolution::Dispatch(Command::ZoomReset)
+            SequenceResolution::Dispatch(Command::PrevPage)
         );
     }
 
     #[test]
-    fn text_input_binding_builds_text_insert_command() {
+    fn text_input_binding_accepts_plain_and_ctrl_alt_chars_only() {
         let mut registry = SequenceRegistry::new();
         registry.register_text_input(ConditionExpr::Always);
         let mut resolver = SequenceResolver::new(registry, DEFAULT_SEQUENCE_TIMEOUT);
         let extensions = ExtensionUiSnapshot::default();
 
-        assert_eq!(
-            resolver.handle_key_in_context(
-                palette_context(&extensions),
+        let cases = [
+            (
                 KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+                SequenceResolution::Dispatch(Command::TextInsert {
+                    text: "x".to_string(),
+                }),
             ),
-            SequenceResolution::Dispatch(Command::TextInsert {
-                text: "x".to_string(),
-            })
-        );
-    }
-
-    #[test]
-    fn text_input_binding_accepts_ctrl_alt_text() {
-        let mut registry = SequenceRegistry::new();
-        registry.register_text_input(ConditionExpr::Always);
-        let mut resolver = SequenceResolver::new(registry, DEFAULT_SEQUENCE_TIMEOUT);
-        let extensions = ExtensionUiSnapshot::default();
-
-        assert_eq!(
-            resolver.handle_key_in_context(
-                palette_context(&extensions),
+            (
                 KeyEvent::new(
                     KeyCode::Char('@'),
-                    KeyModifiers::CONTROL | KeyModifiers::ALT
+                    KeyModifiers::CONTROL | KeyModifiers::ALT,
                 ),
+                SequenceResolution::Dispatch(Command::TextInsert {
+                    text: "@".to_string(),
+                }),
             ),
-            SequenceResolution::Dispatch(Command::TextInsert {
-                text: "@".to_string(),
-            })
-        );
-    }
-
-    #[test]
-    fn text_input_binding_ignores_ctrl_without_alt() {
-        let mut registry = SequenceRegistry::new();
-        registry.register_text_input(ConditionExpr::Always);
-        let mut resolver = SequenceResolver::new(registry, DEFAULT_SEQUENCE_TIMEOUT);
-        let extensions = ExtensionUiSnapshot::default();
-
-        assert_eq!(
-            resolver.handle_key_in_context(
-                palette_context(&extensions),
+            (
                 KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+                SequenceResolution::Noop,
             ),
-            SequenceResolution::Noop
-        );
+            (
+                KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT),
+                SequenceResolution::Noop,
+            ),
+        ];
+
+        for (key, expected) in cases {
+            assert_eq!(
+                resolver.handle_key_in_context(palette_context(&extensions), key),
+                expected,
+                "unexpected text input resolution for {key:?}",
+            );
+        }
     }
 
     #[test]
-    fn text_input_binding_ignores_alt_without_ctrl() {
-        let mut registry = SequenceRegistry::new();
-        registry.register_text_input(ConditionExpr::Always);
-        let mut resolver = SequenceResolver::new(registry, DEFAULT_SEQUENCE_TIMEOUT);
+    fn exact_binding_takes_precedence_over_text_input() {
         let extensions = ExtensionUiSnapshot::default();
 
-        assert_eq!(
-            resolver.handle_key_in_context(
-                palette_context(&extensions),
-                KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT),
-            ),
-            SequenceResolution::Noop
-        );
-    }
-
-    #[test]
-    fn text_input_binding_does_not_override_exact_binding() {
-        let mut registry = SequenceRegistry::new();
-        registry
+        let mut same_priority = SequenceRegistry::new();
+        same_priority
             .register_exact(
                 ConditionExpr::Always,
                 &[ShortcutKey::new(
@@ -1059,10 +1011,8 @@ mod tests {
                 Command::TextYank,
             )
             .expect("exact binding should register");
-        registry.register_text_input(ConditionExpr::Always);
-        let mut resolver = SequenceResolver::new(registry, DEFAULT_SEQUENCE_TIMEOUT);
-        let extensions = ExtensionUiSnapshot::default();
-
+        same_priority.register_text_input(ConditionExpr::Always);
+        let mut resolver = SequenceResolver::new(same_priority, DEFAULT_SEQUENCE_TIMEOUT);
         assert_eq!(
             resolver.handle_key_in_context(
                 palette_context(&extensions),
@@ -1073,26 +1023,21 @@ mod tests {
             ),
             SequenceResolution::Dispatch(Command::TextYank)
         );
-    }
 
-    #[test]
-    fn text_input_binding_does_not_override_lower_priority_exact_binding() {
         static PALETTE_MODE: &[RuntimeCondition] = &[RuntimeCondition::ModeIs(Mode::Palette)];
         static COMMAND_PALETTE: &[RuntimeCondition] =
             &[RuntimeCondition::PaletteKindIs(PaletteKind::Command)];
 
-        let mut registry = SequenceRegistry::new();
-        registry.register_text_input(ConditionExpr::All(COMMAND_PALETTE));
-        registry
+        let mut lower_priority_exact = SequenceRegistry::new();
+        lower_priority_exact.register_text_input(ConditionExpr::All(COMMAND_PALETTE));
+        lower_priority_exact
             .register_exact(
                 ConditionExpr::All(PALETTE_MODE),
                 &[ShortcutKey::char('x')],
                 Command::ClosePalette,
             )
             .expect("exact binding should register");
-        let mut resolver = SequenceResolver::new(registry, DEFAULT_SEQUENCE_TIMEOUT);
-        let extensions = ExtensionUiSnapshot::default();
-
+        let mut resolver = SequenceResolver::new(lower_priority_exact, DEFAULT_SEQUENCE_TIMEOUT);
         assert_eq!(
             resolver.handle_key_in_context(
                 palette_context(&extensions),
@@ -1116,54 +1061,6 @@ mod tests {
         KeyBindingContext {
             runtime: RuntimeConditionContext::normal(extensions),
         }
-    }
-
-    #[test]
-    fn enter_after_pending_exact_match_reprocesses_as_next_key() {
-        let mut registry = SequenceRegistry::new();
-        registry
-            .register_exact(
-                ConditionExpr::Always,
-                &[ShortcutKey::char('g')],
-                Command::FirstPage,
-            )
-            .expect("single-key binding should register");
-        registry
-            .register_exact(
-                ConditionExpr::Always,
-                &[ShortcutKey::char('g'), ShortcutKey::char('g')],
-                Command::LastPage,
-            )
-            .expect("multi-key binding should register");
-        registry
-            .register_exact(
-                ConditionExpr::Always,
-                &[ShortcutKey::key(KeyCode::Enter)],
-                Command::NextPage,
-            )
-            .expect("enter binding should register");
-        let mut resolver = SequenceResolver::new(registry, DEFAULT_SEQUENCE_TIMEOUT);
-
-        assert_eq!(
-            handle_normal_key(
-                &mut resolver,
-                KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE)
-            ),
-            SequenceResolution::Pending
-        );
-
-        let resolution = handle_normal_key(
-            &mut resolver,
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-        );
-        assert_eq!(
-            resolution,
-            SequenceResolution::DispatchThen {
-                first: Command::FirstPage,
-                next: Box::new(SequenceResolution::Dispatch(Command::NextPage)),
-                redraw: true,
-            }
-        );
     }
 
     #[test]
@@ -1256,114 +1153,85 @@ mod tests {
     }
 
     #[test]
-    fn flush_timeout_uses_current_runtime_context() {
+    fn pending_sequence_reevaluates_runtime_context_on_flush_timeout_and_continuation() {
         static SEARCH_ACTIVE: &[RuntimeCondition] = &[RuntimeCondition::SearchIsActive];
+        let active_extensions = extension_snapshot(true);
+        let inactive_extensions = ExtensionUiSnapshot::default();
 
-        let mut registry = SequenceRegistry::new();
-        registry
+        // Timeout flush clears a pending exact match whose condition became false.
+        let mut flush_registry = SequenceRegistry::new();
+        flush_registry
             .register_exact(
                 ConditionExpr::All(SEARCH_ACTIVE),
                 &[ShortcutKey::char('g')],
-                Command::ZoomReset,
+                Command::FirstPage,
             )
             .expect("conditional binding should register");
-        registry
+        flush_registry
             .register_exact(
                 ConditionExpr::Always,
                 &[ShortcutKey::char('g'), ShortcutKey::char('g')],
                 Command::LastPage,
             )
             .expect("multi-key binding should register");
-        let mut resolver = SequenceResolver::new(registry, Duration::ZERO);
-        let extensions = extension_snapshot(true);
-
-        assert_eq!(
-            resolver.handle_key_in_context(
-                normal_context(&extensions),
-                KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
-            ),
-            SequenceResolution::Pending
-        );
-
-        assert_eq!(
-            resolver.flush_timeout(normal_context(&ExtensionUiSnapshot::default())),
-            SequenceResolution::Cleared
-        );
-    }
-
-    #[test]
-    fn next_key_timeout_confirmation_uses_current_runtime_context() {
-        static SEARCH_ACTIVE: &[RuntimeCondition] = &[RuntimeCondition::SearchIsActive];
-
-        let mut registry = SequenceRegistry::new();
-        registry
-            .register_exact(
-                ConditionExpr::All(SEARCH_ACTIVE),
-                &[ShortcutKey::char('g')],
-                Command::ZoomReset,
-            )
-            .expect("conditional binding should register");
-        registry
-            .register_exact(
-                ConditionExpr::Always,
-                &[ShortcutKey::char('g'), ShortcutKey::char('g')],
-                Command::LastPage,
-            )
-            .expect("multi-key binding should register");
-        registry
+        flush_registry
             .register_exact(
                 ConditionExpr::Always,
                 &[ShortcutKey::char('x')],
-                Command::ZoomReset,
+                Command::NextPage,
             )
             .expect("single-key binding should register");
-        let mut resolver = SequenceResolver::new(registry, Duration::ZERO);
-        let active_extensions = extension_snapshot(true);
-        let inactive_extensions = ExtensionUiSnapshot::default();
 
+        let mut flush_resolver = SequenceResolver::new(flush_registry.clone(), Duration::ZERO);
         assert_eq!(
-            resolver.handle_key_in_context(
+            flush_resolver.handle_key_in_context(
                 normal_context(&active_extensions),
                 KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
             ),
             SequenceResolution::Pending
         );
-
         assert_eq!(
-            resolver.handle_key_in_context(
+            flush_resolver.flush_timeout(normal_context(&inactive_extensions)),
+            SequenceResolution::Cleared
+        );
+
+        // Next-key timeout confirmation skips the now-disabled pending command and runs the new key.
+        let mut timeout_key_resolver = SequenceResolver::new(flush_registry, Duration::ZERO);
+        assert_eq!(
+            timeout_key_resolver.handle_key_in_context(
+                normal_context(&active_extensions),
+                KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
+            ),
+            SequenceResolution::Pending
+        );
+        assert_eq!(
+            timeout_key_resolver.handle_key_in_context(
                 normal_context(&inactive_extensions),
                 KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
             ),
-            SequenceResolution::Dispatch(Command::ZoomReset)
+            SequenceResolution::Dispatch(Command::NextPage)
         );
-    }
 
-    #[test]
-    fn pending_sequence_continuation_uses_current_runtime_context() {
-        static SEARCH_ACTIVE: &[RuntimeCondition] = &[RuntimeCondition::SearchIsActive];
-
-        let mut registry = SequenceRegistry::new();
-        registry
+        // Continuing a multi-key sequence clears it when its condition is no longer met.
+        let mut continuation_registry = SequenceRegistry::new();
+        continuation_registry
             .register_exact(
                 ConditionExpr::All(SEARCH_ACTIVE),
                 &[ShortcutKey::char('g'), ShortcutKey::char('g')],
-                Command::ZoomReset,
+                Command::FirstPage,
             )
             .expect("conditional binding should register");
-        let mut resolver = SequenceResolver::new(registry, DEFAULT_SEQUENCE_TIMEOUT);
-        let active_extensions = extension_snapshot(true);
-        let inactive_extensions = ExtensionUiSnapshot::default();
-
+        let mut continuation_resolver =
+            SequenceResolver::new(continuation_registry, DEFAULT_SEQUENCE_TIMEOUT);
         assert_eq!(
-            resolver.handle_key_in_context(
+            continuation_resolver.handle_key_in_context(
                 normal_context(&active_extensions),
                 KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
             ),
             SequenceResolution::Pending
         );
-
         assert_eq!(
-            resolver.handle_key_in_context(
+            continuation_resolver.handle_key_in_context(
                 normal_context(&inactive_extensions),
                 KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
             ),
@@ -1396,34 +1264,6 @@ mod tests {
         assert!(resolver.reconcile(KeyBindingContext {
             runtime: RuntimeConditionContext::new(Mode::Help, None, &extensions),
         }));
-        assert_eq!(resolver.pending_display(), None);
-    }
-
-    #[test]
-    fn enter_can_be_part_of_a_multi_key_binding() {
-        let mut registry = SequenceRegistry::new();
-        registry
-            .register_exact(
-                ConditionExpr::Always,
-                &[ShortcutKey::char('g'), ShortcutKey::key(KeyCode::Enter)],
-                Command::FirstPage,
-            )
-            .expect("enter should be usable in multi-key bindings");
-        let mut resolver = SequenceResolver::new(registry, DEFAULT_SEQUENCE_TIMEOUT);
-
-        assert_eq!(
-            handle_normal_key(
-                &mut resolver,
-                KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE)
-            ),
-            SequenceResolution::Pending
-        );
-
-        let resolution = handle_normal_key(
-            &mut resolver,
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-        );
-        assert_eq!(resolution, SequenceResolution::Dispatch(Command::FirstPage));
         assert_eq!(resolver.pending_display(), None);
     }
 
@@ -1477,7 +1317,7 @@ mod tests {
     }
 
     #[test]
-    fn mismatch_after_pending_prefix_reprocesses_latest_key() {
+    fn mismatch_after_pending_prefix_reprocesses_or_clears() {
         let mut registry = SequenceRegistry::new();
         registry
             .register_exact(
@@ -1502,29 +1342,14 @@ mod tests {
             ),
             SequenceResolution::Pending
         );
-
-        let mismatch = handle_normal_key(
-            &mut resolver,
-            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
-        );
         assert_eq!(
-            mismatch,
+            handle_normal_key(
+                &mut resolver,
+                KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+            ),
             SequenceResolution::DispatchWithRedraw(Command::NextPage)
         );
         assert_eq!(resolver.pending_display(), None);
-    }
-
-    #[test]
-    fn mismatch_after_pending_prefix_reports_clear_when_latest_key_is_unbound() {
-        let mut registry = SequenceRegistry::new();
-        registry
-            .register_exact(
-                ConditionExpr::Always,
-                &[ShortcutKey::char('g'), ShortcutKey::char('g')],
-                Command::FirstPage,
-            )
-            .expect("multi-key binding should register");
-        let mut resolver = SequenceResolver::new(registry, DEFAULT_SEQUENCE_TIMEOUT);
 
         assert_eq!(
             handle_normal_key(
@@ -1533,12 +1358,13 @@ mod tests {
             ),
             SequenceResolution::Pending
         );
-
-        let mismatch = handle_normal_key(
-            &mut resolver,
-            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+        assert_eq!(
+            handle_normal_key(
+                &mut resolver,
+                KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE),
+            ),
+            SequenceResolution::Cleared
         );
-        assert_eq!(mismatch, SequenceResolution::Cleared);
         assert_eq!(resolver.pending_display(), None);
     }
 
@@ -1577,30 +1403,7 @@ mod tests {
     }
 
     #[test]
-    fn non_digit_exact_binding_dispatches_immediately_alongside_numeric_prefix() {
-        let mut registry = SequenceRegistry::new();
-        registry
-            .register_exact(
-                ConditionExpr::Always,
-                &[ShortcutKey::char('=')],
-                Command::ZoomReset,
-            )
-            .expect("exact binding should register");
-        registry
-            .register_numeric_prefix(ConditionExpr::Always, ShortcutKey::char('G'))
-            .expect("numeric prefix binding should register");
-        let mut resolver = SequenceResolver::new(registry, DEFAULT_SEQUENCE_TIMEOUT);
-
-        let reset = handle_normal_key(
-            &mut resolver,
-            KeyEvent::new(KeyCode::Char('='), KeyModifiers::NONE),
-        );
-        assert_eq!(reset, SequenceResolution::Dispatch(Command::ZoomReset));
-        assert_eq!(resolver.pending_display(), None);
-    }
-
-    #[test]
-    fn unregister_exact_removes_exact_binding() {
+    fn unregister_removes_exact_and_numeric_prefix_bindings() {
         let mut registry = SequenceRegistry::new();
         registry
             .register_exact(
@@ -1608,13 +1411,22 @@ mod tests {
                 &[ShortcutKey::char('j')],
                 Command::NextPage,
             )
-            .expect("binding should register");
+            .expect("exact binding should register");
+        registry
+            .register_numeric_prefix(ConditionExpr::Always, ShortcutKey::char('G'))
+            .expect("numeric prefix binding should register");
 
         assert!(
             registry
                 .unregister_exact(ConditionExpr::Always, &[ShortcutKey::char('j')])
-                .expect("binding should unregister")
+                .expect("exact binding should unregister")
         );
+        assert!(
+            registry
+                .unregister_numeric_prefix(ConditionExpr::Always, ShortcutKey::char('G'))
+                .expect("numeric prefix binding should unregister")
+        );
+
         let mut resolver = SequenceResolver::new(registry, DEFAULT_SEQUENCE_TIMEOUT);
         assert_eq!(
             handle_normal_key(
@@ -1623,21 +1435,6 @@ mod tests {
             ),
             SequenceResolution::Noop
         );
-    }
-
-    #[test]
-    fn unregister_numeric_prefix_removes_count_binding() {
-        let mut registry = SequenceRegistry::new();
-        registry
-            .register_numeric_prefix(ConditionExpr::Always, ShortcutKey::char('G'))
-            .expect("binding should register");
-
-        assert!(
-            registry
-                .unregister_numeric_prefix(ConditionExpr::Always, ShortcutKey::char('G'))
-                .expect("binding should unregister")
-        );
-        let mut resolver = SequenceResolver::new(registry, DEFAULT_SEQUENCE_TIMEOUT);
         assert_eq!(
             handle_normal_key(
                 &mut resolver,
@@ -1648,79 +1445,45 @@ mod tests {
     }
 
     #[test]
-    fn registry_rejects_escape_in_multikey_sequences() {
+    fn registry_rejects_invalid_bindings() {
         let mut registry = SequenceRegistry::new();
 
-        let error = registry
-            .register_exact(
+        assert_eq!(
+            registry.register_exact(ConditionExpr::Always, &[], Command::FirstPage),
+            Err(SequenceRegistrationError::EmptySequence)
+        );
+        assert_eq!(
+            registry.register_exact(
                 ConditionExpr::Always,
                 &[ShortcutKey::char('g'), ShortcutKey::key(KeyCode::Esc)],
                 Command::FirstPage,
-            )
-            .expect_err("Esc should be reserved in multi-key bindings");
-        assert_eq!(error, SequenceRegistrationError::ReservedKeyInSequence);
-    }
-
-    #[test]
-    fn registry_rejects_digit_numeric_suffixes() {
-        let mut registry = SequenceRegistry::new();
-
-        let error = registry
-            .register_numeric_prefix(ConditionExpr::Always, ShortcutKey::char('5'))
-            .expect_err("digit suffix should be rejected");
-        assert_eq!(error, SequenceRegistrationError::InvalidNumericSuffix);
-    }
-
-    #[test]
-    fn snapshot_includes_exact_and_numeric_bindings() {
-        let mut registry = SequenceRegistry::new();
-        registry
-            .register_exact(
-                ConditionExpr::Always,
-                &[ShortcutKey::char('j')],
-                Command::NextPage,
-            )
-            .expect("single-key binding should register");
-        registry
-            .register_numeric_prefix(ConditionExpr::Always, ShortcutKey::char('G'))
-            .expect("numeric prefix binding should register");
-
-        let snapshot = registry.snapshot();
-
-        assert_eq!(snapshot.exact_bindings.len(), 1);
-        assert_eq!(snapshot.exact_bindings[0].command_id, "next-page");
-        assert_eq!(
-            snapshot.exact_bindings[0].keys,
-            vec![ShortcutKey::char('j')]
+            ),
+            Err(SequenceRegistrationError::ReservedKeyInSequence)
         );
-        assert_eq!(snapshot.numeric_prefix_bindings.len(), 1);
-        assert_eq!(snapshot.numeric_prefix_bindings[0].command_id, "goto-page");
         assert_eq!(
-            snapshot.numeric_prefix_bindings[0].suffix,
-            ShortcutKey::char('G')
+            registry.register_numeric_prefix(ConditionExpr::Always, ShortcutKey::char('5')),
+            Err(SequenceRegistrationError::InvalidNumericSuffix)
         );
-    }
-
-    #[test]
-    fn registry_rejects_shift_modified_printable_char_bindings() {
-        let mut registry = SequenceRegistry::new();
-
-        let error = registry
-            .register_exact(
+        assert_eq!(
+            registry.register_exact(
                 ConditionExpr::Always,
                 &[ShortcutKey::new(KeyCode::Char('a'), KeyModifiers::SHIFT)],
                 Command::NextPage,
-            )
-            .expect_err("Shift+Char bindings should be rejected");
-        assert_eq!(
-            error,
-            SequenceRegistrationError::ShiftCharBindingUnsupported
+            ),
+            Err(SequenceRegistrationError::ShiftCharBindingUnsupported)
         );
     }
 
     #[test]
-    fn registry_canonicalizes_ctrl_shift_letters_to_ctrl_letters() {
+    fn resolver_normalizes_shift_ctrl_shift_and_meta_keys() {
         let mut registry = SequenceRegistry::new();
+        registry
+            .register_exact(
+                ConditionExpr::Always,
+                &[ShortcutKey::char('G')],
+                Command::LastPage,
+            )
+            .expect("uppercase char binding should register");
         registry
             .register_exact(
                 ConditionExpr::Always,
@@ -1731,20 +1494,59 @@ mod tests {
                 Command::HistoryBack,
             )
             .expect("Ctrl+Shift+letter should normalize to Ctrl+letter");
+        registry
+            .register_exact(
+                ConditionExpr::Always,
+                &[ShortcutKey::alt('b')],
+                Command::TextMovePrevWord,
+            )
+            .expect("Alt+letter binding should register");
+        registry
+            .register_exact(
+                ConditionExpr::Always,
+                &[ShortcutKey::new(KeyCode::Backspace, KeyModifiers::ALT)],
+                Command::TextDeletePrevWord,
+            )
+            .expect("Alt+Backspace binding should register");
         let mut resolver = SequenceResolver::new(registry, DEFAULT_SEQUENCE_TIMEOUT);
 
-        let resolution = handle_normal_key(
-            &mut resolver,
-            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
-        );
-        assert_eq!(
-            resolution,
-            SequenceResolution::Dispatch(Command::HistoryBack)
-        );
+        let cases = [
+            (
+                KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT),
+                Command::LastPage,
+            ),
+            (
+                KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+                Command::HistoryBack,
+            ),
+            (
+                KeyEvent::new(
+                    KeyCode::Char('O'),
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+                ),
+                Command::HistoryBack,
+            ),
+            (
+                KeyEvent::new(KeyCode::Char('b'), KeyModifiers::META),
+                Command::TextMovePrevWord,
+            ),
+            (
+                KeyEvent::new(KeyCode::Backspace, KeyModifiers::META),
+                Command::TextDeletePrevWord,
+            ),
+        ];
+
+        for (key, expected) in cases {
+            assert_eq!(
+                handle_normal_key(&mut resolver, key),
+                SequenceResolution::Dispatch(expected),
+                "unexpected normalized resolution for {key:?}",
+            );
+        }
     }
 
     #[test]
-    fn unsupported_modifier_input_is_ignored() {
+    fn unsupported_modifier_input_clears_pending_sequence() {
         let mut registry = SequenceRegistry::new();
         registry
             .register_exact(

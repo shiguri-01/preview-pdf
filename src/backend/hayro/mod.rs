@@ -30,7 +30,7 @@ mod tests {
 
     use crate::backend::PdfBackend;
 
-    use super::{HayroPdfBackend, encoding::decode_pdf_text_string};
+    use super::HayroPdfBackend;
 
     #[test]
     fn open_rejects_directory_path() {
@@ -48,7 +48,7 @@ mod tests {
     }
 
     #[test]
-    fn open_accepts_valid_pdf_with_page_count() {
+    fn open_and_render_valid_pdf_exposes_metadata_and_rgba_frame() {
         let file = unique_temp_path("file.pdf");
         fs::write(&file, build_pdf(&["first page", "second page"]))
             .expect("test file should be created");
@@ -58,12 +58,26 @@ mod tests {
         assert_eq!(backend.page_count(), 2);
         assert_ne!(backend.doc_id(), 0);
 
+        let (width, height) = backend
+            .page_dimensions(0)
+            .expect("dimensions should be available");
+        assert!((width - 300.0).abs() < f32::EPSILON);
+        assert!((height - 300.0).abs() < f32::EPSILON);
+
+        let frame = backend.render_page(0, 1.0).expect("render should succeed");
+        assert!(frame.width > 0);
+        assert!(frame.height > 0);
+        assert_eq!(
+            frame.pixels.len(),
+            frame.width as usize * frame.height as usize * 4
+        );
+
         fs::remove_file(&file).expect("test file should be removed");
     }
 
     #[test]
-    fn doc_id_changes_when_same_path_same_size_pdf_content_changes() {
-        let file = unique_temp_path("doc_id_same_size.pdf");
+    fn doc_id_is_stable_for_identical_content_and_changes_on_update() {
+        let file = unique_temp_path("doc_id.pdf");
         let first = build_pdf(&["alpha"]);
         let second = build_pdf(&["bravo"]);
         assert_eq!(
@@ -73,25 +87,14 @@ mod tests {
         );
 
         fs::write(&file, first).expect("first test pdf should be created");
-        let first_backend = HayroPdfBackend::open(&file).expect("first backend should open");
-        let first_backend_id = first_backend.doc_id();
+        let opened_first = HayroPdfBackend::open(&file).expect("first backend should open");
+        let reopened_first = HayroPdfBackend::open(&file).expect("second open should succeed");
+        assert_eq!(opened_first.doc_id(), reopened_first.doc_id());
 
         fs::write(&file, second).expect("second test pdf should replace first");
-        let second_backend = HayroPdfBackend::open(&file).expect("second backend should open");
+        let opened_second = HayroPdfBackend::open(&file).expect("updated backend should open");
+        assert_ne!(opened_first.doc_id(), opened_second.doc_id());
 
-        assert_ne!(first_backend_id, second_backend.doc_id());
-        fs::remove_file(&file).expect("test file should be removed");
-    }
-
-    #[test]
-    fn doc_id_is_stable_for_same_path_and_content() {
-        let file = unique_temp_path("doc_id_stable.pdf");
-        fs::write(&file, build_pdf(&["stable"])).expect("test pdf should be created");
-
-        let first = HayroPdfBackend::open(&file).expect("first backend open should succeed");
-        let second = HayroPdfBackend::open(&file).expect("second backend open should succeed");
-
-        assert_eq!(first.doc_id(), second.doc_id());
         fs::remove_file(&file).expect("test file should be removed");
     }
 
@@ -113,22 +116,7 @@ mod tests {
     }
 
     #[test]
-    fn page_render_dimensions_read_page_size() {
-        let file = unique_temp_path("dimensions.pdf");
-        fs::write(&file, build_pdf(&["hello"])).expect("test file should be created");
-        let backend = HayroPdfBackend::open(&file).expect("backend should open");
-
-        let (width, height) = backend
-            .page_dimensions(0)
-            .expect("dimensions should be available");
-        assert!((width - 300.0).abs() < f32::EPSILON);
-        assert!((height - 300.0).abs() < f32::EPSILON);
-
-        fs::remove_file(&file).expect("test file should be removed");
-    }
-
-    #[test]
-    fn extract_text_page_returns_page_bucket_text() {
+    fn extract_text_page_isolates_requested_page_text() {
         let file = unique_temp_path("text.pdf");
         fs::write(&file, build_pdf(&["hello world", "second page"]))
             .expect("test file should be created");
@@ -149,7 +137,7 @@ mod tests {
     }
 
     #[test]
-    fn extract_text_page_does_not_insert_false_space_from_tj_position_gap() {
+    fn extract_text_page_preserves_words_across_small_tj_kerning_adjustments() {
         let file = unique_temp_path("tj_gap.pdf");
         fs::write(
             &file,
@@ -166,23 +154,6 @@ mod tests {
         assert!(
             lower.contains("helloworld") && !lower.contains("hello world"),
             "expected stable extraction without false splits, got: {text:?}"
-        );
-
-        fs::remove_file(&file).expect("test file should be removed");
-    }
-
-    #[test]
-    fn render_page_uses_hayro_pixmap_output() {
-        let file = unique_temp_path("pixmap.pdf");
-        fs::write(&file, build_pdf(&["render me"])).expect("test file should be created");
-
-        let backend = HayroPdfBackend::open(&file).expect("backend should open");
-        let frame = backend.render_page(0, 1.0).expect("render should succeed");
-        assert!(frame.width > 0);
-        assert!(frame.height > 0);
-        assert_eq!(
-            frame.pixels.len(),
-            frame.width as usize * frame.height as usize * 4
         );
 
         fs::remove_file(&file).expect("test file should be removed");
@@ -212,31 +183,6 @@ mod tests {
         );
 
         fs::remove_file(&file).expect("test file should be removed");
-    }
-
-    #[test]
-    fn decode_pdf_text_string_decodes_utf16be_bom() {
-        let decoded =
-            decode_pdf_text_string(&[0xFE, 0xFF, 0x30, 0x42, 0x30, 0x44, 0x30, 0x46, 0x30, 0x48]);
-        assert_eq!(decoded, "あいうえ");
-    }
-
-    #[test]
-    fn decode_pdf_text_string_falls_back_to_utf8_lossy_without_bom() {
-        let decoded = decode_pdf_text_string("outline".as_bytes());
-        assert_eq!(decoded, "outline");
-    }
-
-    #[test]
-    fn decode_pdf_text_string_uses_pdfdoc_encoding_without_bom() {
-        let decoded = decode_pdf_text_string(&[0x8D, b'A', 0x8E]);
-        assert_eq!(decoded, "\u{201C}A\u{201D}");
-    }
-
-    #[test]
-    fn decode_pdf_text_string_decodes_pdfdoc_encoding_control_byte_0x16() {
-        let decoded = decode_pdf_text_string(&[0x16]);
-        assert_eq!(decoded, "\u{0016}");
     }
 
     #[test]

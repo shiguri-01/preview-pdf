@@ -769,92 +769,82 @@ mod tests {
     }
 
     #[test]
-    fn resolve_layout_dimensions_uses_blank_partner_width_for_tail_spread() {
-        let backend = DimBackend::new(vec![(200.0, 300.0)]);
-        let slots = VisiblePageSlots {
+    fn resolve_layout_dimensions_computes_single_full_spread_and_tail_spread() {
+        let single_backend = DimBackend::new(vec![(200.0, 300.0)]);
+        let tail_slots = VisiblePageSlots {
             anchor_page: 0,
             trailing_page: None,
             left_page: Some(0),
             right_page: None,
         };
+        assert_eq!(
+            resolve_layout_dimensions(&single_backend, PageLayoutMode::Single, tail_slots),
+            (200.0, 300.0)
+        );
+        assert_eq!(
+            resolve_layout_dimensions(&single_backend, PageLayoutMode::Spread, tail_slots),
+            (400.0, 300.0)
+        );
 
-        let single = resolve_layout_dimensions(&backend, PageLayoutMode::Single, slots);
-        let spread = resolve_layout_dimensions(&backend, PageLayoutMode::Spread, slots);
-
-        assert_eq!(single, (200.0, 300.0));
-        assert_eq!(spread, (400.0, 300.0));
-    }
-    #[test]
-    fn resolve_layout_dimensions_uses_both_pages_when_trailing_exists() {
-        let backend = DimBackend::new(vec![(200.0, 300.0), (180.0, 280.0)]);
-        let slots = VisiblePageSlots {
+        let pair_backend = DimBackend::new(vec![(200.0, 300.0), (180.0, 280.0)]);
+        let pair_slots = VisiblePageSlots {
             anchor_page: 0,
             trailing_page: Some(1),
             left_page: Some(0),
             right_page: Some(1),
         };
-
-        let spread = resolve_layout_dimensions(&backend, PageLayoutMode::Spread, slots);
-        assert_eq!(spread, (400.0, 300.0));
-    }
-    #[test]
-    fn compute_initial_preview_plan_uses_lower_scale_on_cold_start() {
-        let slots = VisiblePageSlots {
-            anchor_page: 0,
-            trailing_page: None,
-            left_page: Some(0),
-            right_page: None,
-        };
-
-        let preview = compute_initial_preview_plan(7, slots, PageLayoutMode::Single, 1.0);
-
         assert_eq!(
-            preview,
-            Some(InitialPreviewPlan {
-                scale: 0.25,
-                page_keys: vec![RenderedPageKey::new(7, 0, 0.25)],
-            })
+            resolve_layout_dimensions(&pair_backend, PageLayoutMode::Spread, pair_slots),
+            (400.0, 300.0)
         );
     }
+
     #[test]
-    fn compute_initial_preview_plan_includes_both_spread_pages() {
-        let slots = VisiblePageSlots {
-            anchor_page: 0,
-            trailing_page: Some(1),
-            left_page: Some(0),
-            right_page: Some(1),
-        };
-
-        let preview = compute_initial_preview_plan(7, slots, PageLayoutMode::Spread, 1.0);
-
-        assert_eq!(
-            preview,
-            Some(InitialPreviewPlan {
-                scale: 0.25,
-                page_keys: vec![
+    fn compute_initial_preview_plan_builds_low_scale_keys_for_visible_slots() {
+        let cases = [
+            (
+                PageLayoutMode::Single,
+                VisiblePageSlots {
+                    anchor_page: 0,
+                    trailing_page: None,
+                    left_page: Some(0),
+                    right_page: None,
+                },
+                vec![RenderedPageKey::new(7, 0, 0.25)],
+            ),
+            (
+                PageLayoutMode::Spread,
+                VisiblePageSlots {
+                    anchor_page: 0,
+                    trailing_page: Some(1),
+                    left_page: Some(0),
+                    right_page: Some(1),
+                },
+                vec![
                     RenderedPageKey::new(7, 0, 0.25),
                     RenderedPageKey::new(7, 1, 0.25),
                 ],
-            })
-        );
-    }
-    #[test]
-    fn compute_initial_preview_plan_handles_tail_spread() {
-        let slots = VisiblePageSlots {
-            anchor_page: 2,
-            trailing_page: None,
-            left_page: Some(2),
-            right_page: None,
-        };
+            ),
+            (
+                PageLayoutMode::Spread,
+                VisiblePageSlots {
+                    anchor_page: 2,
+                    trailing_page: None,
+                    left_page: Some(2),
+                    right_page: None,
+                },
+                vec![RenderedPageKey::new(7, 2, 0.25)],
+            ),
+        ];
 
-        let preview = compute_initial_preview_plan(7, slots, PageLayoutMode::Spread, 1.0);
-
-        assert_eq!(
-            preview,
-            Some(InitialPreviewPlan {
-                scale: 0.25,
-                page_keys: vec![RenderedPageKey::new(7, 2, 0.25)],
-            })
-        );
+        for (layout, slots, expected_keys) in cases {
+            assert_eq!(
+                compute_initial_preview_plan(7, slots, layout, 1.0),
+                Some(InitialPreviewPlan {
+                    scale: 0.25,
+                    page_keys: expected_keys,
+                })
+            );
+        }
     }
 }

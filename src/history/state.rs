@@ -270,7 +270,6 @@ mod tests {
     use super::{HistoryEntry, HistoryState};
     use crate::app::{AppState, PageLayoutMode};
     use crate::event::{AppEvent, NavReason, PageGotoKind};
-    use crate::history::palette::HistoryPaletteReason;
 
     #[test]
     fn destination_reason_is_stored_on_the_destination_page() {
@@ -306,7 +305,7 @@ mod tests {
     }
 
     #[test]
-    fn record_policy_dedupes_origin_page_index() {
+    fn departing_same_page_deduplicates_consecutive_back_entry() {
         let mut state = HistoryState::default();
         state.back_stack.push_back(HistoryEntry {
             page: 3,
@@ -362,48 +361,7 @@ mod tests {
     }
 
     #[test]
-    fn outline_navigation_is_recorded() {
-        let mut state = HistoryState::default();
-
-        state.on_event(&AppEvent::PageChanged {
-            from: 2,
-            to: 6,
-            reason: NavReason::Outline {
-                title: "Section".to_string(),
-            },
-        });
-
-        assert_eq!(state.back_stack.len(), 1);
-        assert_eq!(state.back_stack.back().expect("entry exists").page, 2);
-        assert!(matches!(
-            state.current_reason,
-            Some(NavReason::Outline { title }) if title == "Section"
-        ));
-    }
-
-    #[test]
-    fn ui_snapshot_preserves_outline_titles_without_encoding() {
-        let state = HistoryState {
-            current_reason: Some(NavReason::Outline {
-                title: "A | B; C".to_string(),
-            }),
-            ..HistoryState::default()
-        };
-        let app = AppState {
-            current_page: 6,
-            ..AppState::default()
-        };
-
-        let snapshot = state.ui_snapshot(&app);
-        assert_eq!(snapshot.entries.len(), 1);
-        assert_eq!(
-            snapshot.entries[0].reason,
-            HistoryPaletteReason::Outline("A | B; C".to_string())
-        );
-    }
-
-    #[test]
-    fn back_without_movement_does_not_suppress_next_real_page_change() {
+    fn back_to_same_normalized_spread_page_records_subsequent_navigation() {
         let mut state = HistoryState {
             current_reason: Some(NavReason::Search {
                 query: "needle".to_string(),

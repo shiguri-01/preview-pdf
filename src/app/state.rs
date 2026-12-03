@@ -358,7 +358,7 @@ mod tests {
     use crate::error::AppError;
 
     #[test]
-    fn notice_action_for_invalid_argument_is_warning() {
+    fn notice_action_maps_error_severity_to_notice_level() {
         assert_eq!(
             notice_action_for_error(AppError::invalid_argument("bad command")),
             NoticeAction::Show {
@@ -366,10 +366,7 @@ mod tests {
                 message: "bad command".to_string(),
             }
         );
-    }
 
-    #[test]
-    fn notice_action_for_io_error_is_error() {
         let err = AppError::io_with_context(io::Error::other("boom"), "disk failed");
         assert_eq!(
             notice_action_for_error(err),

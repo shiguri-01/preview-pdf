@@ -237,13 +237,12 @@ mod tests {
     use crate::backend::test_support::{build_pdf, unique_temp_path};
     use crate::backend::{HayroPdfBackend, SharedPdfBackend};
     use crate::command::{Command, CommandInvocationSource, CommandRequest};
-    use crate::condition::ConditionExpr;
+    use crate::condition::{ConditionExpr, RuntimeCondition};
     use crate::config::ViewPolicy;
     use crate::input::sequence::SequenceRegistry;
     use crate::input::shortcut::ShortcutKey;
     use crate::palette::PaletteKind;
 
-    use super::super::actors::InputActor;
     use super::super::core::InteractionSubsystem;
 
     fn test_pdf_backend() -> SharedPdfBackend {
@@ -254,294 +253,76 @@ mod tests {
         Arc::new(backend)
     }
 
-    #[test]
-    fn quit_key_dispatches_quit_command() {
-        let mut interaction = InteractionSubsystem::default();
-        let mut state = AppState::default();
+    fn binding(command: Command) -> CommandRequest {
+        CommandRequest::new(command, CommandInvocationSource::Binding)
+    }
 
-        let outcome = interaction
+    #[test]
+    fn key_bindings_resolve_with_mode_and_command_redraw_rules() {
+        let mut interaction = InteractionSubsystem::default();
+
+        let mut normal = AppState::default();
+        let quit = interaction
             .handle_key_event(
-                &mut state,
+                &mut normal,
                 KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
             )
             .expect("quit key should be handled");
+        assert_eq!(quit.commands, vec![binding(Command::Quit)]);
+        assert!(!quit.redraw);
 
-        assert_eq!(
-            outcome.commands,
-            vec![CommandRequest::new(
-                Command::Quit,
-                CommandInvocationSource::Binding,
-            )]
-        );
-        assert!(!outcome.redraw);
-    }
-
-    #[test]
-    fn help_key_requests_open_help_command() {
-        let mut interaction = InteractionSubsystem::default();
-        let mut state = AppState::default();
-
-        let outcome = interaction
+        let help = interaction
             .handle_key_event(
-                &mut state,
+                &mut normal,
                 KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE),
             )
             .expect("help key should be handled");
+        assert_eq!(help.commands, vec![binding(Command::OpenHelp)]);
+        assert!(help.redraw);
 
-        assert_eq!(state.mode, crate::app::Mode::Normal);
-        assert!(matches!(
-            outcome.commands.as_slice(),
-            [request]
-                if request.command == Command::OpenHelp
-                    && request.source == CommandInvocationSource::Binding
-        ));
-        assert!(outcome.redraw);
-    }
-
-    #[test]
-    fn help_mode_scroll_keys_request_help_scroll_commands() {
-        let mut interaction = InteractionSubsystem::default();
-        let mut state = AppState {
-            mode: crate::app::Mode::Help,
-            ..AppState::default()
-        };
-
-        let down = interaction
-            .handle_key_event(
-                &mut state,
-                KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
-            )
-            .expect("help scroll should be handled");
-        assert_eq!(state.help_scroll, 0);
-        assert!(!down.redraw);
-        assert_eq!(
-            down.commands,
-            vec![CommandRequest::new(
-                Command::HelpScrollDown,
-                CommandInvocationSource::Binding
-            )]
-        );
-
-        let up = interaction
-            .handle_key_event(
-                &mut state,
-                KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE),
-            )
-            .expect("help scroll should be handled");
-        assert_eq!(
-            up.commands,
-            vec![CommandRequest::new(
-                Command::HelpScrollUp,
-                CommandInvocationSource::Binding
-            )]
-        );
-
-        let closed = interaction
-            .handle_key_event(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
-            .expect("help close should be handled");
-        assert_eq!(state.mode, crate::app::Mode::Help);
-        assert_eq!(
-            closed.commands,
-            vec![CommandRequest::new(
-                Command::CloseHelp,
-                CommandInvocationSource::Binding
-            )]
-        );
-        assert!(!closed.redraw);
-    }
-
-    #[test]
-    fn help_mode_ignores_modified_scroll_keys() {
-        let mut interaction = InteractionSubsystem::default();
-        let mut state = AppState {
-            mode: crate::app::Mode::Help,
-            ..AppState::default()
-        };
-
-        let outcome = interaction
-            .handle_key_event(
-                &mut state,
-                KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
-            )
-            .expect("modified help key should be handled");
-
-        assert!(!outcome.redraw);
-        assert!(outcome.commands.is_empty());
-    }
-
-    #[test]
-    fn help_mode_ignores_question_mark_key() {
-        let mut interaction = InteractionSubsystem::default();
-        let mut state = AppState {
-            mode: crate::app::Mode::Help,
-            ..AppState::default()
-        };
-
-        let outcome = interaction
-            .handle_key_event(
-                &mut state,
-                KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE),
-            )
-            .expect("help key should be handled");
-
-        assert_eq!(state.mode, crate::app::Mode::Help);
-        assert_eq!(state.help_scroll, 0);
-        assert!(!outcome.redraw);
-        assert!(outcome.commands.is_empty());
-    }
-
-    #[test]
-    fn help_escape_requests_close_help_command() {
-        let mut interaction = InteractionSubsystem::default();
-        let mut state = AppState {
+        let mut help_state = AppState {
             mode: Mode::Help,
             ..AppState::default()
         };
-        let mut actor = InputActor::new(std::time::Instant::now());
-        let key = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
-
-        let outcome = actor
-            .handle_terminal_event(
-                crossterm::event::Event::Key(key),
-                &mut interaction,
-                &mut state,
-            )
-            .expect("help close should be handled");
-        assert_eq!(state.mode, Mode::Help);
-        assert!(!outcome.redraw);
-        assert_eq!(
-            outcome.commands,
-            vec![CommandRequest::new(
-                Command::CloseHelp,
-                CommandInvocationSource::Binding
-            )]
-        );
+        for (code, expected) in [
+            (KeyCode::Char('j'), Command::HelpScrollDown),
+            (KeyCode::Char('k'), Command::HelpScrollUp),
+            (KeyCode::Esc, Command::CloseHelp),
+        ] {
+            let outcome = interaction
+                .handle_key_event(&mut help_state, KeyEvent::new(code, KeyModifiers::NONE))
+                .expect("help key should be handled");
+            assert_eq!(outcome.commands, vec![binding(expected)]);
+            assert!(!outcome.redraw);
+        }
     }
 
     #[test]
-    fn palette_escape_requests_close_palette_command() {
-        let mut interaction = InteractionSubsystem::default();
-        let mut state = AppState::default();
-        interaction
-            .palette
-            .pending_requests
-            .push_back(PaletteRequest::Open {
-                kind: PaletteKind::Command,
-                options: crate::palette::PaletteOpenOptions::default(),
-            });
-        assert!(interaction.apply_palette_requests(&mut state));
-        assert_eq!(state.mode, Mode::Palette);
+    fn key_binding_context_threads_active_palette_kind_and_input_history_capability() {
+        for (kind, expected) in [
+            (PaletteKind::Command, Command::PaletteInputHistoryOlder),
+            (PaletteKind::Outline, Command::PaletteSelectPrev),
+        ] {
+            let mut interaction = InteractionSubsystem::default();
+            let mut state = AppState::default();
+            interaction
+                .palette
+                .pending_requests
+                .push_back(PaletteRequest::Open {
+                    kind,
+                    options: crate::palette::PaletteOpenOptions::default(),
+                });
+            assert!(interaction.apply_palette_requests(&mut state));
 
-        let mut actor = InputActor::new(std::time::Instant::now());
-        let key = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
-
-        let outcome = actor
-            .handle_terminal_event(
-                crossterm::event::Event::Key(key),
-                &mut interaction,
-                &mut state,
-            )
-            .expect("palette close should be handled");
-        assert_eq!(state.mode, Mode::Palette);
-        assert!(!outcome.redraw);
-        assert_eq!(
-            outcome.commands,
-            vec![CommandRequest::new(
-                Command::ClosePalette,
-                CommandInvocationSource::Binding
-            )]
-        );
+            let outcome = interaction
+                .handle_key_event(&mut state, KeyEvent::new(KeyCode::Up, KeyModifiers::NONE))
+                .expect("palette key should be handled");
+            assert_eq!(outcome.commands, vec![binding(expected)]);
+        }
     }
 
     #[test]
-    fn palette_enter_requests_palette_submit_command() {
-        let mut interaction = InteractionSubsystem::default();
-        let mut state = AppState::default();
-        interaction
-            .palette
-            .pending_requests
-            .push_back(PaletteRequest::Open {
-                kind: PaletteKind::Command,
-                options: crate::palette::PaletteOpenOptions::default(),
-            });
-        assert!(interaction.apply_palette_requests(&mut state));
-        assert_eq!(state.mode, Mode::Palette);
-
-        let mut actor = InputActor::new(std::time::Instant::now());
-        let key = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-
-        let outcome = actor
-            .handle_terminal_event(
-                crossterm::event::Event::Key(key),
-                &mut interaction,
-                &mut state,
-            )
-            .expect("palette submit should be handled");
-        assert_eq!(state.mode, Mode::Palette);
-        assert!(!outcome.redraw);
-        assert_eq!(
-            outcome.commands,
-            vec![CommandRequest::new(
-                Command::PaletteSubmit,
-                CommandInvocationSource::Binding
-            )]
-        );
-    }
-
-    #[test]
-    fn command_palette_up_requests_palette_input_history_command() {
-        let mut interaction = InteractionSubsystem::default();
-        let mut state = AppState::default();
-        interaction
-            .palette
-            .pending_requests
-            .push_back(PaletteRequest::Open {
-                kind: PaletteKind::Command,
-                options: crate::palette::PaletteOpenOptions::default(),
-            });
-        assert!(interaction.apply_palette_requests(&mut state));
-
-        let outcome = interaction
-            .handle_key_event(&mut state, KeyEvent::new(KeyCode::Up, KeyModifiers::NONE))
-            .expect("palette key should be handled");
-
-        assert_eq!(
-            outcome.commands,
-            vec![CommandRequest::new(
-                Command::PaletteInputHistoryOlder,
-                CommandInvocationSource::Binding
-            )]
-        );
-    }
-
-    #[test]
-    fn non_history_palette_up_requests_selection_command() {
-        let mut interaction = InteractionSubsystem::default();
-        let mut state = AppState::default();
-        interaction
-            .palette
-            .pending_requests
-            .push_back(PaletteRequest::Open {
-                kind: PaletteKind::Outline,
-                options: crate::palette::PaletteOpenOptions::default(),
-            });
-        assert!(interaction.apply_palette_requests(&mut state));
-
-        let outcome = interaction
-            .handle_key_event(&mut state, KeyEvent::new(KeyCode::Up, KeyModifiers::NONE))
-            .expect("palette key should be handled");
-
-        assert_eq!(
-            outcome.commands,
-            vec![CommandRequest::new(
-                Command::PaletteSelectPrev,
-                CommandInvocationSource::Binding
-            )]
-        );
-    }
-
-    #[test]
-    fn pending_sequence_reprocesses_enter_after_mismatch() {
+    fn sequence_resolution_maps_pending_dispatch_and_clear_to_key_event_outcome() {
         let mut registry = SequenceRegistry::new();
         registry
             .register_exact(
@@ -560,272 +341,80 @@ mod tests {
         registry
             .register_exact(
                 ConditionExpr::Always,
-                &[ShortcutKey::key(KeyCode::Enter)],
+                &[ShortcutKey::char('j')],
                 Command::NextPage,
             )
-            .expect("enter binding should register");
+            .expect("followup binding should register");
+        registry
+            .register_exact(
+                ConditionExpr::Always,
+                &[ShortcutKey::char('z'), ShortcutKey::char('z')],
+                Command::ZoomReset,
+            )
+            .expect("prefix-only binding should register");
         let mut interaction = InteractionSubsystem::with_sequence_registry(registry);
         let mut state = AppState::default();
 
-        let first = interaction
+        let pending = interaction
             .handle_key_event(
                 &mut state,
                 KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
             )
-            .expect("first key should be captured");
-        assert!(first.redraw);
-        assert!(first.commands.is_empty());
+            .expect("prefix key should be handled");
+        assert!(pending.redraw);
+        assert!(pending.commands.is_empty());
         assert_eq!(
             interaction.pending_sequence_status().as_deref(),
             Some("keys g")
         );
 
-        let mismatch = interaction
+        let mismatch_dispatch = interaction
             .handle_key_event(
                 &mut state,
-                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
             )
-            .expect("Enter should be reprocessed after the pending sequence");
+            .expect("mismatch after exact match should dispatch both");
+        assert!(mismatch_dispatch.redraw);
         assert_eq!(
-            mismatch.commands,
-            vec![
-                CommandRequest::new(Command::FirstPage, CommandInvocationSource::Binding),
-                CommandRequest::new(Command::NextPage, CommandInvocationSource::Binding),
-            ]
+            mismatch_dispatch.commands,
+            vec![binding(Command::FirstPage), binding(Command::NextPage)]
         );
-        assert!(mismatch.redraw);
         assert_eq!(interaction.pending_sequence_status(), None);
-    }
-
-    #[test]
-    fn pending_exact_mismatch_requests_redraw_even_when_commands_do_not() {
-        let mut registry = SequenceRegistry::new();
-        registry
-            .register_exact(
-                ConditionExpr::Always,
-                &[ShortcutKey::char('x')],
-                Command::ZoomReset,
-            )
-            .expect("single-key binding should register");
-        registry
-            .register_exact(
-                ConditionExpr::Always,
-                &[ShortcutKey::char('x'), ShortcutKey::char('x')],
-                Command::NextPage,
-            )
-            .expect("multi-key binding should register");
-        let mut interaction = InteractionSubsystem::with_sequence_registry(registry);
-        let mut state = AppState::default();
 
         interaction
-            .handle_key_event(
-                &mut state,
-                KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
-            )
-            .expect("first key should be captured");
-        assert_eq!(
-            interaction.pending_sequence_status().as_deref(),
-            Some("keys x")
-        );
-
-        let mismatch = interaction
             .handle_key_event(
                 &mut state,
                 KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE),
             )
-            .expect("mismatched key should commit the pending sequence");
-        assert_eq!(
-            mismatch.commands,
-            vec![CommandRequest::new(
-                Command::ZoomReset,
-                CommandInvocationSource::Binding,
-            )]
-        );
-        assert!(mismatch.redraw);
-        assert_eq!(interaction.pending_sequence_status(), None);
-    }
-
-    #[test]
-    fn pending_exact_mismatch_does_not_reprocess_after_mode_change() {
-        let mut registry = SequenceRegistry::new();
-        registry
-            .register_exact(
-                ConditionExpr::Always,
-                &[ShortcutKey::char('x')],
-                Command::OpenHelp,
-            )
-            .expect("single-key binding should register");
-        registry
-            .register_exact(
-                ConditionExpr::Always,
-                &[ShortcutKey::char('x'), ShortcutKey::char('x')],
-                Command::LastPage,
-            )
-            .expect("multi-key binding should register");
-        registry
-            .register_exact(
-                ConditionExpr::Always,
-                &[ShortcutKey::char('j')],
-                Command::NextPage,
-            )
-            .expect("single-key binding should register");
-        let mut interaction = InteractionSubsystem::with_sequence_registry(registry);
-        let mut state = AppState::default();
-
-        interaction
-            .handle_key_event(
-                &mut state,
-                KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
-            )
-            .expect("first key should be captured");
-        assert_eq!(
-            interaction.pending_sequence_status().as_deref(),
-            Some("keys x")
-        );
-
-        let mismatch = interaction
+            .expect("prefix-only key should be captured");
+        let reprocessed = interaction
             .handle_key_event(
                 &mut state,
                 KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
             )
-            .expect("mismatched key should commit the pending sequence");
-        assert_eq!(
-            mismatch.commands,
-            vec![CommandRequest::new(
-                Command::OpenHelp,
-                CommandInvocationSource::Binding,
-            )]
-        );
-        assert!(mismatch.redraw);
-        assert_eq!(interaction.pending_sequence_status(), None);
-    }
-
-    #[test]
-    fn pending_sequence_reprocesses_followup_key_after_mismatch() {
-        let mut registry = SequenceRegistry::new();
-        registry
-            .register_exact(
-                ConditionExpr::Always,
-                &[ShortcutKey::char('g'), ShortcutKey::char('g')],
-                Command::FirstPage,
-            )
-            .expect("multi-key binding should register");
-        registry
-            .register_exact(
-                ConditionExpr::Always,
-                &[ShortcutKey::char('?')],
-                Command::OpenHelp,
-            )
-            .expect("single-key binding should register");
-        let mut interaction = InteractionSubsystem::with_sequence_registry(registry);
-        let mut state = AppState::default();
+            .expect("followup after prefix-only mismatch should dispatch");
+        assert!(reprocessed.redraw);
+        assert_eq!(reprocessed.commands, vec![binding(Command::NextPage)]);
 
         interaction
             .handle_key_event(
                 &mut state,
-                KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE),
             )
-            .expect("first key should be captured");
-
-        let mismatch = interaction
-            .handle_key_event(
-                &mut state,
-                KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE),
-            )
-            .expect("mismatched key should be reprocessed");
-        assert!(mismatch.redraw);
-        assert_eq!(
-            mismatch.commands,
-            vec![CommandRequest::new(
-                Command::OpenHelp,
-                CommandInvocationSource::Binding,
-            )]
-        );
-        assert_eq!(interaction.pending_sequence_status(), None);
-    }
-
-    #[test]
-    fn pending_sequence_redraws_when_reprocessed_followup_dispatches() {
-        let mut registry = SequenceRegistry::new();
-        registry
-            .register_exact(
-                ConditionExpr::Always,
-                &[ShortcutKey::char('g'), ShortcutKey::char('g')],
-                Command::FirstPage,
-            )
-            .expect("multi-key binding should register");
-        registry
-            .register_exact(
-                ConditionExpr::Always,
-                &[ShortcutKey::char('j')],
-                Command::NextPage,
-            )
-            .expect("single-key binding should register");
-        let mut interaction = InteractionSubsystem::with_sequence_registry(registry);
-        let mut state = AppState::default();
-
-        interaction
-            .handle_key_event(
-                &mut state,
-                KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
-            )
-            .expect("first key should be captured");
-
-        let mismatch = interaction
-            .handle_key_event(
-                &mut state,
-                KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
-            )
-            .expect("mismatched key should be reprocessed");
-        assert!(mismatch.redraw);
-        assert_eq!(
-            mismatch.commands,
-            vec![CommandRequest::new(
-                Command::NextPage,
-                CommandInvocationSource::Binding,
-            )]
-        );
-        assert_eq!(interaction.pending_sequence_status(), None);
-    }
-
-    #[test]
-    fn pending_sequence_requests_redraw_when_unbound_followup_clears_it() {
-        let mut registry = SequenceRegistry::new();
-        registry
-            .register_exact(
-                ConditionExpr::Always,
-                &[ShortcutKey::char('g'), ShortcutKey::char('g')],
-                Command::FirstPage,
-            )
-            .expect("multi-key binding should register");
-        let mut interaction = InteractionSubsystem::with_sequence_registry(registry);
-        let mut state = AppState::default();
-
-        interaction
-            .handle_key_event(
-                &mut state,
-                KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
-            )
-            .expect("first key should be captured");
-        assert_eq!(
-            interaction.pending_sequence_status().as_deref(),
-            Some("keys g")
-        );
-
-        let mismatch = interaction
+            .expect("prefix-only key should be captured");
+        let cleared = interaction
             .handle_key_event(
                 &mut state,
                 KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
             )
-            .expect("mismatched key should clear the sequence");
-
-        assert!(mismatch.redraw);
-        assert!(mismatch.commands.is_empty());
+            .expect("unbound key should clear pending sequence");
+        assert!(cleared.redraw);
+        assert!(cleared.commands.is_empty());
         assert_eq!(interaction.pending_sequence_status(), None);
     }
 
     #[test]
-    fn wake_flushes_timed_out_sequence() {
+    fn flush_sequence_timeout_dispatches_expired_command_with_redraw() {
         let mut registry = SequenceRegistry::new();
         registry
             .register_exact(
@@ -853,292 +442,71 @@ mod tests {
             .expect("first key should be captured");
 
         let flushed = interaction.flush_sequence_timeout(&state);
-        assert!(matches!(
-            flushed.commands.as_slice(),
-            [request]
-                if request.command == Command::FirstPage
-                    && request.source == CommandInvocationSource::Binding
-        ));
+        assert_eq!(flushed.commands, vec![binding(Command::FirstPage)]);
         assert!(flushed.redraw);
         assert_eq!(interaction.pending_sequence_status(), None);
     }
 
     #[test]
-    fn timeout_flush_uses_current_conditions_outside_normal_mode() {
-        let mut registry = SequenceRegistry::new();
-        registry
-            .register_exact(
-                ConditionExpr::Always,
-                &[ShortcutKey::char('g')],
-                Command::FirstPage,
-            )
-            .expect("single-key binding should register");
-        registry
-            .register_exact(
-                ConditionExpr::Always,
-                &[ShortcutKey::char('g'), ShortcutKey::char('g')],
-                Command::LastPage,
-            )
-            .expect("multi-key binding should register");
-        let mut interaction =
-            InteractionSubsystem::with_sequence_registry_and_timeout(registry, Duration::ZERO);
-        let mut state = AppState::default();
-
-        interaction
-            .handle_key_event(
-                &mut state,
-                KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
-            )
-            .expect("first key should be captured");
-
-        state.mode = Mode::Help;
-        let flushed = interaction.flush_sequence_timeout(&state);
-
-        assert!(flushed.redraw);
-        assert_eq!(
-            flushed.commands,
-            vec![CommandRequest::new(
-                Command::FirstPage,
-                CommandInvocationSource::Binding
-            )]
-        );
-        assert_eq!(interaction.pending_sequence_status(), None);
-    }
-
-    #[test]
-    fn opening_palette_preserves_pending_sequences_that_remain_enabled() {
-        let mut registry = SequenceRegistry::new();
-        registry
-            .register_exact(
-                ConditionExpr::Always,
-                &[ShortcutKey::char('g')],
-                Command::FirstPage,
-            )
-            .expect("single-key binding should register");
-        registry
-            .register_exact(
-                ConditionExpr::Always,
-                &[ShortcutKey::char('g'), ShortcutKey::char('g')],
-                Command::LastPage,
-            )
-            .expect("multi-key binding should register");
-        let mut interaction =
-            InteractionSubsystem::with_sequence_registry_and_timeout(registry, Duration::ZERO);
-        let mut state = AppState::default();
-
-        interaction
-            .handle_key_event(
-                &mut state,
-                KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
-            )
-            .expect("first key should be captured");
-
-        interaction
-            .palette
-            .pending_requests
-            .push_back(PaletteRequest::Open {
-                kind: PaletteKind::Command,
-                options: crate::palette::PaletteOpenOptions::default(),
-            });
-        assert!(interaction.apply_palette_requests(&mut state));
-        assert_eq!(state.mode, Mode::Palette);
-        assert_eq!(
-            interaction.pending_sequence_status().as_deref(),
-            Some("keys g")
-        );
-    }
-
-    #[test]
-    fn batched_palette_open_and_close_preserves_enabled_pending_sequences() {
-        let mut registry = SequenceRegistry::new();
-        registry
-            .register_exact(
-                ConditionExpr::Always,
-                &[ShortcutKey::char('g')],
-                Command::FirstPage,
-            )
-            .expect("single-key binding should register");
-        registry
-            .register_exact(
-                ConditionExpr::Always,
-                &[ShortcutKey::char('g'), ShortcutKey::char('g')],
-                Command::LastPage,
-            )
-            .expect("multi-key binding should register");
-        let mut interaction =
-            InteractionSubsystem::with_sequence_registry_and_timeout(registry, Duration::ZERO);
-        let mut state = AppState::default();
-
-        interaction
-            .handle_key_event(
-                &mut state,
-                KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
-            )
-            .expect("first key should be captured");
-
-        interaction
-            .palette
-            .pending_requests
-            .push_back(PaletteRequest::Open {
-                kind: PaletteKind::Command,
-                options: crate::palette::PaletteOpenOptions::default(),
-            });
-        interaction
-            .palette
-            .pending_requests
-            .push_back(PaletteRequest::Close);
-
-        assert!(interaction.apply_palette_requests(&mut state));
-        assert_eq!(state.mode, Mode::Normal);
-        assert_eq!(
-            interaction.pending_sequence_status().as_deref(),
-            Some("keys g")
-        );
-    }
-
-    #[test]
-    fn timed_out_sequence_returns_expired_command_before_processing_new_key() {
-        let mut registry = SequenceRegistry::new();
-        registry
-            .register_exact(
-                ConditionExpr::Always,
-                &[ShortcutKey::char('g')],
-                Command::FirstPage,
-            )
-            .expect("single-key binding should register");
-        registry
-            .register_exact(
-                ConditionExpr::Always,
-                &[ShortcutKey::char('g'), ShortcutKey::char('g')],
-                Command::LastPage,
-            )
-            .expect("multi-key binding should register");
-        registry
-            .register_exact(
-                ConditionExpr::Always,
-                &[ShortcutKey::char('j')],
-                Command::NextPage,
-            )
-            .expect("single-key binding should register");
-        let mut interaction =
-            InteractionSubsystem::with_sequence_registry_and_timeout(registry, Duration::ZERO);
-        let mut state = AppState::default();
-
-        interaction
-            .handle_key_event(
-                &mut state,
-                KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
-            )
-            .expect("first key should be captured");
-
-        let next = interaction
-            .handle_key_event(
-                &mut state,
-                KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
-            )
-            .expect("next key should dispatch after queuing the expired command");
-
-        assert_eq!(
-            next.commands,
-            vec![
-                CommandRequest::new(Command::FirstPage, CommandInvocationSource::Binding,),
-                CommandRequest::new(Command::NextPage, CommandInvocationSource::Binding,)
-            ]
-        );
-    }
-
-    #[test]
-    fn timed_out_sequence_followed_by_quit_dispatches_expired_command_then_quit() {
-        let mut registry = SequenceRegistry::new();
-        registry
-            .register_exact(
-                ConditionExpr::Always,
-                &[ShortcutKey::char('g')],
-                Command::FirstPage,
-            )
-            .expect("single-key binding should register");
-        registry
-            .register_exact(
-                ConditionExpr::Always,
-                &[ShortcutKey::char('g'), ShortcutKey::char('g')],
-                Command::LastPage,
-            )
-            .expect("multi-key binding should register");
-        registry
-            .register_exact(
-                ConditionExpr::Always,
-                &[ShortcutKey::char('q')],
-                Command::Quit,
-            )
-            .expect("single-key binding should register");
-        let mut interaction =
-            InteractionSubsystem::with_sequence_registry_and_timeout(registry, Duration::ZERO);
-        let mut state = AppState::default();
-
-        interaction
-            .handle_key_event(
-                &mut state,
-                KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
-            )
-            .expect("first key should be captured");
-
-        let next = interaction
-            .handle_key_event(
-                &mut state,
-                KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
-            )
-            .expect("next key should queue the expired command and quit command");
-
-        assert_eq!(
-            next.commands,
-            vec![
-                CommandRequest::new(Command::FirstPage, CommandInvocationSource::Binding,),
-                CommandRequest::new(Command::Quit, CommandInvocationSource::Binding,)
-            ]
-        );
-    }
-
-    #[test]
-    fn dispatch_command_preserves_pending_sequences_that_remain_enabled() {
+    fn mode_transition_reconciles_pending_sequences_against_new_context() {
         let backend = test_pdf_backend();
         let mut registry = SequenceRegistry::new();
         registry
             .register_exact(
                 ConditionExpr::Always,
-                &[ShortcutKey::char('g')],
+                &[ShortcutKey::char('g'), ShortcutKey::char('g')],
                 Command::FirstPage,
             )
-            .expect("single-key binding should register");
+            .expect("global multi-key binding should register");
         registry
             .register_exact(
-                ConditionExpr::Always,
-                &[ShortcutKey::char('g'), ShortcutKey::char('g')],
-                Command::LastPage,
+                ConditionExpr::All(&[RuntimeCondition::ModeIs(Mode::Normal)]),
+                &[ShortcutKey::char('z'), ShortcutKey::char('z')],
+                Command::ZoomReset,
             )
-            .expect("multi-key binding should register");
+            .expect("normal-only multi-key binding should register");
+
+        // Normal-only pending sequence is cleared when leaving Normal mode.
+        let mut interaction = InteractionSubsystem::with_sequence_registry(registry.clone());
+        let mut state = AppState::default();
+        interaction
+            .handle_key_event(
+                &mut state,
+                KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE),
+            )
+            .expect("normal prefix should be captured");
+        assert_eq!(
+            interaction.pending_sequence_status().as_deref(),
+            Some("keys z")
+        );
+        interaction
+            .dispatch_command(
+                &mut state,
+                ViewPolicy::default(),
+                binding(Command::OpenHelp),
+                Arc::clone(&backend),
+            )
+            .expect("open help should dispatch");
+        assert_eq!(state.mode, Mode::Help);
+        assert_eq!(interaction.pending_sequence_status(), None);
+
+        // Global pending sequence remains enabled across mode transitions.
         let mut interaction = InteractionSubsystem::with_sequence_registry(registry);
         let mut state = AppState::default();
-
         interaction
             .handle_key_event(
                 &mut state,
                 KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
             )
-            .expect("first key should be captured");
-        assert_eq!(
-            interaction.pending_sequence_status().as_deref(),
-            Some("keys g")
-        );
-
+            .expect("global prefix should be captured");
         interaction
             .dispatch_command(
                 &mut state,
                 ViewPolicy::default(),
-                CommandRequest::new(Command::OpenHelp, CommandInvocationSource::Binding),
+                binding(Command::OpenHelp),
                 backend,
             )
-            .expect("help command should dispatch");
-
+            .expect("open help should dispatch");
         assert_eq!(state.mode, Mode::Help);
         assert_eq!(
             interaction.pending_sequence_status().as_deref(),

@@ -970,3 +970,145 @@ fn parse_open_palette(args_text: &str) -> AppResult<BoundCommand> {
         options: PaletteOpenOptions::input(input),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use crate::viewport::{PageIndex, SpreadCover, SpreadDirection};
+
+    use super::{
+        BoundCommand, COMMAND_SPECS, PaletteKind, PaletteOpenOptions, PanAmount, PanDirection,
+        find_command_spec, parse_command_text, parse_user_command_text,
+    };
+
+    #[test]
+    fn command_catalog_invariants_match_enum_indices_and_unique_names() {
+        let mut names = HashSet::new();
+        for (idx, spec) in COMMAND_SPECS.iter().enumerate() {
+            assert!(!spec.name.is_empty());
+            assert!(
+                names.insert(spec.name),
+                "duplicate command name: {}",
+                spec.name
+            );
+            assert_eq!(spec.id as usize, idx, "COMMAND_SPECS index mismatch");
+            assert_eq!(spec.id.spec().name, spec.name);
+            assert_eq!(
+                find_command_spec(spec.name).map(|found| found.id),
+                Some(spec.id)
+            );
+        }
+    }
+
+    #[test]
+    fn parse_command_text_accepts_valid_commands_and_arguments() {
+        assert_eq!(
+            parse_command_text("  goto-page 3  ").expect("goto-page"),
+            BoundCommand::GotoPage(PageIndex::new(2))
+        );
+        assert_eq!(
+            parse_command_text("zoom 1.5").expect("zoom"),
+            BoundCommand::SetZoom(1.5)
+        );
+        assert_eq!(
+            parse_command_text("pan right").expect("pan default"),
+            BoundCommand::Pan {
+                direction: PanDirection::Right,
+                amount: PanAmount::DefaultStep,
+            }
+        );
+        assert_eq!(
+            parse_command_text("pan left 10").expect("pan cells"),
+            BoundCommand::Pan {
+                direction: PanDirection::Left,
+                amount: PanAmount::Cells(10),
+            }
+        );
+        assert_eq!(
+            parse_command_text("pan down 99999999999999").expect("pan pos overflow"),
+            BoundCommand::Pan {
+                direction: PanDirection::Down,
+                amount: PanAmount::Cells(i32::MAX),
+            }
+        );
+        assert_eq!(
+            parse_command_text("pan up -99999999999999").expect("pan neg overflow"),
+            BoundCommand::Pan {
+                direction: PanDirection::Up,
+                amount: PanAmount::Cells(i32::MIN),
+            }
+        );
+        assert_eq!(
+            parse_command_text("layout-spread").expect("layout-spread default"),
+            BoundCommand::LayoutSpread {
+                direction: None,
+                cover: None,
+            }
+        );
+        assert_eq!(
+            parse_command_text("layout-spread rtl cover").expect("layout-spread args"),
+            BoundCommand::LayoutSpread {
+                direction: Some(SpreadDirection::Rtl),
+                cover: Some(SpreadCover::Cover),
+            }
+        );
+        assert_eq!(
+            parse_command_text("open-palette command goto-page 2").expect("open-palette"),
+            BoundCommand::OpenPalette {
+                kind: PaletteKind::Command,
+                options: PaletteOpenOptions::input("goto-page 2"),
+            }
+        );
+    }
+
+    #[test]
+    fn parse_command_text_rejects_malformed_and_extra_arguments() {
+        for invalid in [
+            "",
+            "   ",
+            "no-such-command",
+            "quit extra",
+            "goto-page",
+            "goto-page 0",
+            "goto-page -1",
+            "goto-page abc",
+            "goto-page 1 2",
+            "zoom",
+            "zoom abc",
+            "zoom 1.0 2.0",
+            "pan",
+            "pan sideways",
+            "pan left abc",
+            "pan left 1 2",
+            "layout-spread sideways",
+            "layout-spread ltr invalid",
+            "layout-spread ltr cover extra",
+            "open-palette",
+            "open-palette unknown",
+        ] {
+            assert!(
+                parse_command_text(invalid).is_err(),
+                "expected error for {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_user_command_text_enforces_invocation_and_search_preconditions() {
+        assert!(parse_user_command_text("palette-submit", false).is_err());
+        assert!(parse_user_command_text("close-help", true).is_err());
+
+        assert!(parse_user_command_text("next-search-hit", false).is_err());
+        assert!(parse_user_command_text("cancel-search", false).is_err());
+
+        assert_eq!(
+            parse_user_command_text("next-search-hit", true).expect("active search allows hit"),
+            BoundCommand::NextSearchHit
+        );
+        assert_eq!(
+            parse_user_command_text("cancel-search", true).expect("active search allows cancel"),
+            BoundCommand::CancelSearch
+        );
+    }
+}

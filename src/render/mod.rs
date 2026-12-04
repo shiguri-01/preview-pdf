@@ -697,9 +697,10 @@ mod tests {
     use crate::pdf::test_support::doc_from_text_pages;
     use crate::terminal::GraphicsContext;
     use crate::viewer::Viewer;
+    use crate::viewport::{LayoutMode, PageIndex};
 
-    use super::RenderEngine;
     use super::pool::{EncodeComplete, RasterComplete, RenderWorkerSink};
+    use super::{PreparedScene, RenderEngine};
 
     struct RecordingBackend {
         inner: TestBackend,
@@ -787,6 +788,32 @@ mod tests {
         }
     }
 
+    fn prepare_ready_scene(
+        engine: &mut RenderEngine,
+        viewer: &mut Viewer,
+        viewer_area: Rect,
+        rx: &mpsc::Receiver<WorkerMsg>,
+    ) -> PreparedScene {
+        let doc_epoch = viewer.doc.epoch();
+        loop {
+            let prepared = engine.prepare_and_dispatch(viewer, viewer_area, false);
+            if prepared.all_ready {
+                return prepared;
+            }
+            match rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("render worker result")
+            {
+                WorkerMsg::Raster(ev) => {
+                    engine.on_raster_complete(ev, doc_epoch);
+                }
+                WorkerMsg::Encode(ev) => {
+                    engine.on_encode_complete(ev, doc_epoch);
+                }
+            }
+        }
+    }
+
     #[test]
     fn closing_overlay_reemits_image_and_clears_popup_cells_across_graphics_protocols() {
         for protocol in [
@@ -802,23 +829,7 @@ mod tests {
             let mut engine = RenderEngine::new(1, graphics, Arc::new(ChannelSink(tx)), &viewer);
 
             let viewer_area = Rect::new(0, 0, 100, 29);
-            let prepared = loop {
-                let p = engine.prepare_and_dispatch(&mut viewer, viewer_area, false);
-                if p.all_ready {
-                    break p;
-                }
-                match rx
-                    .recv_timeout(Duration::from_secs(5))
-                    .expect("render worker result")
-                {
-                    WorkerMsg::Raster(ev) => {
-                        engine.on_raster_complete(ev, doc_epoch);
-                    }
-                    WorkerMsg::Encode(ev) => {
-                        engine.on_encode_complete(ev, doc_epoch);
-                    }
-                }
-            };
+            let prepared = prepare_ready_scene(&mut engine, &mut viewer, viewer_area, &rx);
 
             let mut terminal =
                 Terminal::new(RecordingBackend::new(100, 30)).expect("test terminal init");
@@ -874,6 +885,124 @@ mod tests {
                 "{protocol:?}: closing overlay did not clear popup wing at ({}, {})",
                 popup_wing.x,
                 popup_wing.y
+            );
+        }
+    }
+
+    #[test]
+    fn switching_from_spread_to_single_clears_retired_slot_across_graphics_protocols() {
+        for protocol in [
+            ProtocolType::Halfblocks,
+            ProtocolType::Sixel,
+            ProtocolType::Iterm2,
+            ProtocolType::Kitty,
+        ] {
+            let doc = doc_from_text_pages(&["Page 1", "Page 2", "Page 3"]);
+            let doc_epoch = doc.epoch();
+            let config = AppConfig {
+                initial_layout: LayoutMode::Spread,
+                ..AppConfig::default()
+            };
+            let mut viewer = Viewer::new(Arc::clone(&doc), &config);
+            let (tx, rx) = mpsc::channel();
+            let graphics = GraphicsContext::headless_for_protocol(protocol);
+            let mut engine = RenderEngine::new(1, graphics, Arc::new(ChannelSink(tx)), &viewer);
+
+            let viewer_area = Rect::new(0, 0, 100, 29);
+            let spread_paired = prepare_ready_scene(&mut engine, &mut viewer, viewer_area, &rx);
+            assert_eq!(spread_paired.scene.slots.len(), 2);
+
+            let mut terminal =
+                Terminal::new(RecordingBackend::new(100, 30)).expect("test terminal init");
+
+            // Frame 1: draw 2-page spread (pages 1 & 2).
+            terminal
+                .draw(|f| {
+                    engine.draw_scene(f, viewer_area, doc_epoch, &spread_paired, false);
+                })
+                .expect("frame 1");
+
+            let left_anchor = terminal
+                .backend()
+                .inner
+                .buffer()
+                .area
+                .positions()
+                .find(|pos| pos.x < 48 && terminal.backend().inner.buffer()[*pos].symbol() != " ")
+                .map(|pos| (pos.x, pos.y))
+                .expect("first spread slot anchor should appear in left half");
+            let right_anchor = terminal
+                .backend()
+                .inner
+                .buffer()
+                .area
+                .positions()
+                .find(|pos| pos.x >= 50 && terminal.backend().inner.buffer()[*pos].symbol() != " ")
+                .map(|pos| (pos.x, pos.y))
+                .expect("second spread slot anchor should appear in right half");
+
+            // Frame 2: advance to odd trailing page (page 3) so right spread slot is vacated.
+            viewer.viewport.page = PageIndex::new(2);
+            let spread_odd_tail = prepare_ready_scene(&mut engine, &mut viewer, viewer_area, &rx);
+            assert_eq!(spread_odd_tail.scene.slots.len(), 1);
+            terminal
+                .draw(|f| {
+                    engine.draw_scene(f, viewer_area, doc_epoch, &spread_odd_tail, false);
+                })
+                .expect("frame 2");
+            assert_eq!(
+                terminal.backend().inner.buffer()[right_anchor].symbol(),
+                " ",
+                "{protocol:?}: vacated right spread slot anchor at {right_anchor:?} was not cleared"
+            );
+            assert!(
+                terminal
+                    .backend()
+                    .emitted
+                    .iter()
+                    .any(|(x, y, sym)| (*x, *y) == right_anchor && sym == " "),
+                "{protocol:?}: clearing space for vacated right slot at {right_anchor:?} was not emitted"
+            );
+
+            // Frame 3: return to 2-page spread, then Frame 4: switch to centered Single layout.
+            viewer.viewport.page = PageIndex::new(0);
+            let spread_again = prepare_ready_scene(&mut engine, &mut viewer, viewer_area, &rx);
+            assert_eq!(spread_again.scene.slots.len(), 2);
+            terminal
+                .draw(|f| {
+                    engine.draw_scene(f, viewer_area, doc_epoch, &spread_again, false);
+                })
+                .expect("frame 3");
+
+            viewer.viewport.layout = LayoutMode::Single;
+            let single_scene = prepare_ready_scene(&mut engine, &mut viewer, viewer_area, &rx);
+            assert_eq!(single_scene.scene.slots.len(), 1);
+            terminal
+                .draw(|f| {
+                    engine.draw_scene(f, viewer_area, doc_epoch, &single_scene, false);
+                })
+                .expect("frame 4");
+
+            assert_eq!(
+                terminal.backend().inner.buffer()[left_anchor].symbol(),
+                " ",
+                "{protocol:?}: retired left spread slot anchor at {left_anchor:?} was not cleared"
+            );
+            assert!(
+                terminal
+                    .backend()
+                    .emitted
+                    .iter()
+                    .any(|(x, y, sym)| (*x, *y) == left_anchor && sym == " "),
+                "{protocol:?}: clearing space for retired left slot at {left_anchor:?} was not emitted"
+            );
+            assert!(
+                terminal
+                    .backend()
+                    .emitted
+                    .iter()
+                    .any(|(x, _, sym)| { *x > left_anchor.0 && *x < right_anchor.0 && sym != " " }),
+                "{protocol:?}: centered single-page anchor should be emitted between {left_anchor:?} and {right_anchor:?}"
             );
         }
     }

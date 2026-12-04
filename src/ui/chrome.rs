@@ -173,3 +173,83 @@ fn elide_middle_by_width(input: &str, max_width: usize) -> String {
 
     format!("{prefix}{ELLIPSIS}{suffix}")
 }
+
+#[cfg(test)]
+mod tests {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::layout::Rect;
+    use unicode_width::UnicodeWidthStr;
+
+    use crate::ui::layout::UiLayout;
+    use crate::viewer::{Notice, NoticeKind, NoticeLevel};
+    use crate::viewport::{LayoutMode, PageIndex, VisiblePages};
+
+    use super::{ChromeModel, build_status_text, draw_chrome};
+
+    #[test]
+    fn status_line_fits_width_budget_for_narrow_widths_and_cjk_filenames() {
+        let cjk_name = "日本語のとても長いドキュメントファイル名.pdf";
+        let notice = Notice {
+            level: NoticeLevel::Warning,
+            kind: NoticeKind::SearchWarning,
+            message: "非常に長い警告メッセージで狭い幅でもはみ出さないこと".to_string(),
+        };
+        let single_pages = VisiblePages {
+            anchor: PageIndex::new(0),
+            trailing: None,
+            left: Some(PageIndex::new(0)),
+            right: None,
+        };
+
+        for presentation in [LayoutMode::Single, LayoutMode::Spread] {
+            let visible_pages = match presentation {
+                LayoutMode::Single => single_pages,
+                LayoutMode::Spread => VisiblePages {
+                    anchor: PageIndex::new(0),
+                    trailing: Some(PageIndex::new(1)),
+                    left: Some(PageIndex::new(0)),
+                    right: Some(PageIndex::new(1)),
+                },
+            };
+            let model = ChromeModel {
+                visible_pages,
+                presentation,
+                zoom: 1.25,
+                notice: None,
+                file_name: cjk_name,
+                page_count: 10,
+                right_segment: Some("SEARCH 1/3"),
+            };
+
+            for width in 0..=80 {
+                let text = build_status_text(&model, width);
+                assert!(
+                    UnicodeWidthStr::width(text.as_str()) <= width,
+                    "status text {text:?} exceeded width {width}"
+                );
+                assert!(!text.contains('\u{fffd}'));
+            }
+        }
+
+        let notice_model = ChromeModel {
+            visible_pages: single_pages,
+            presentation: LayoutMode::Single,
+            zoom: 1.0,
+            notice: Some(&notice),
+            file_name: cjk_name,
+            page_count: 10,
+            right_segment: None,
+        };
+        for width in 1..=20 {
+            let mut terminal = Terminal::new(TestBackend::new(width, 2)).expect("test backend");
+            let layout = UiLayout {
+                viewer: Rect::new(0, 0, width, 1),
+                status: Rect::new(0, 1, width, 1),
+            };
+            terminal
+                .draw(|frame| draw_chrome(frame, layout, &notice_model))
+                .expect("draw chrome in narrow width");
+        }
+    }
+}

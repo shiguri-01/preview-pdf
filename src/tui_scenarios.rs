@@ -514,3 +514,139 @@ async fn opening_help_from_palette_closes_palette_cleanly() {
         frame.screen
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jump_history_tracks_jumps_and_supports_back_forward_and_history_palette() {
+    let pdf = TempPdf::text("history", &["P1", "P2", "P3", "P4", "P5"]);
+    let steps = vec![
+        HeadlessStep::keys(":goto-page 3<enter>").expect("jump 3"),
+        HeadlessStep::keys(":goto-page 5<enter>").expect("jump 5"),
+        HeadlessStep::snapshot("at-5"),
+        HeadlessStep::keys("<c-o>").expect("back to 3"),
+        HeadlessStep::snapshot("back-3"),
+        HeadlessStep::keys("<c-o>").expect("back to 1"),
+        HeadlessStep::snapshot("back-1"),
+        HeadlessStep::keys("<c-i>").expect("forward to 3"),
+        HeadlessStep::snapshot("fwd-3"),
+        HeadlessStep::keys(":history<enter>").expect("open history"),
+        HeadlessStep::snapshot("history-open"),
+        HeadlessStep::keys("<down><enter>").expect("select back entry"),
+        HeadlessStep::snapshot("after-palette-jump"),
+    ];
+
+    let report = run_scenario(pdf.open_backend(), HeadlessConfig::default(), steps).await;
+    assert_eq!(snapshot(&report, "at-5").current_page, 4);
+    assert_eq!(snapshot(&report, "back-3").current_page, 2);
+    assert_eq!(snapshot(&report, "back-1").current_page, 0);
+    assert_eq!(snapshot(&report, "fwd-3").current_page, 2);
+
+    let opened = snapshot(&report, "history-open");
+    assert_eq!(opened.mode, Mode::Palette);
+    assert!(opened.screen.contains("Navigation History"));
+
+    let jumped = snapshot(&report, "after-palette-jump");
+    assert_eq!(jumped.mode, Mode::Normal);
+    assert_eq!(jumped.current_page, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spread_layout_and_zoom_commands_update_status_and_render_cleanly() {
+    let pdf = TempPdf::text("spread_zoom", &["P1", "P2", "P3", "P4", "P5"]);
+    let steps = vec![
+        HeadlessStep::keys(":layout-spread rtl cover<enter>").expect("spread rtl cover"),
+        HeadlessStep::snapshot("cover"),
+        HeadlessStep::keys("j").expect("next spread 1"),
+        HeadlessStep::snapshot("spread-1"),
+        HeadlessStep::keys("j").expect("next spread 2"),
+        HeadlessStep::snapshot("spread-2"),
+        HeadlessStep::keys(":layout-single<enter>").expect("single"),
+        HeadlessStep::snapshot("single"),
+        HeadlessStep::keys("+").expect("zoom in"),
+        HeadlessStep::snapshot("zoom-in"),
+        HeadlessStep::keys("=").expect("zoom reset"),
+        HeadlessStep::snapshot("zoom-reset"),
+    ];
+
+    let report = run_scenario(pdf.open_backend(), HeadlessConfig::default(), steps).await;
+
+    let cover = snapshot(&report, "cover");
+    assert!(status_line(cover).contains("p.1/5"));
+    assert!(cover.viewer_has_image);
+
+    let spread1 = snapshot(&report, "spread-1");
+    assert!(status_line(spread1).contains("pp.2-3/5"));
+    assert!(spread1.viewer_has_image);
+
+    let spread2 = snapshot(&report, "spread-2");
+    assert!(status_line(spread2).contains("pp.4-5/5"));
+
+    let single = snapshot(&report, "single");
+    assert!(status_line(single).contains("p.4/5"));
+
+    let zoom_in = snapshot(&report, "zoom-in");
+    assert!(zoom_in.zoom > 1.0);
+    assert!(!status_line(zoom_in).contains("zoom 1.00x"));
+
+    let zoom_reset = snapshot(&report, "zoom-reset");
+    assert!((zoom_reset.zoom - 1.0).abs() < 0.001);
+    assert!(status_line(zoom_reset).contains("zoom 1.00x"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn palette_tab_completion_and_input_history_work_across_sessions() {
+    let pdf = TempPdf::text("palette_history", &["P1", "P2", "P3"]);
+    let steps = vec![
+        HeadlessStep::keys(":got<tab>2<enter>").expect("complete goto-page and jump"),
+        HeadlessStep::snapshot("after-tab-jump"),
+        HeadlessStep::keys("gg").expect("back to page 1"),
+        HeadlessStep::keys(":<up><enter>").expect("recall history entry"),
+        HeadlessStep::snapshot("after-history-recall"),
+        HeadlessStep::keys(":no-such-command<enter>").expect("unknown command"),
+        HeadlessStep::snapshot("after-unknown-command"),
+        HeadlessStep::keys("<esc>").expect("close palette after unknown"),
+        HeadlessStep::keys(":goto-page 999<enter>").expect("out-of-range goto"),
+        HeadlessStep::snapshot("after-out-of-range"),
+    ];
+
+    let report = run_scenario(pdf.open_backend(), HeadlessConfig::default(), steps).await;
+
+    let tab_jump = snapshot(&report, "after-tab-jump");
+    assert_eq!(tab_jump.mode, Mode::Normal);
+    assert_eq!(tab_jump.current_page, 1);
+
+    let history_recall = snapshot(&report, "after-history-recall");
+    assert_eq!(history_recall.mode, Mode::Normal);
+    assert_eq!(history_recall.current_page, 1);
+
+    let unknown = snapshot(&report, "after-unknown-command");
+    assert_eq!(unknown.mode, Mode::Palette);
+    assert!(unknown.palette_open);
+
+    let out_of_range = snapshot(&report, "after-out-of-range");
+    assert_eq!(out_of_range.mode, Mode::Normal);
+    assert!(out_of_range.notice.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiny_terminal_dimensions_render_normal_palette_and_help_without_panicking() {
+    let pdf = TempPdf::text("tiny_term", &["Page One", "Page Two"]);
+    let steps = vec![
+        HeadlessStep::keys(":").expect("open palette"),
+        HeadlessStep::keys("<esc>").expect("close palette"),
+        HeadlessStep::keys("?").expect("open help"),
+        HeadlessStep::keys("<esc>").expect("close help"),
+        HeadlessStep::resize(8, 4),
+        HeadlessStep::snapshot("tiny-final"),
+    ];
+
+    let config = HeadlessConfig {
+        width: 16,
+        height: 6,
+        ..HeadlessConfig::default()
+    };
+    let report = run_scenario(pdf.open_backend(), config, steps).await;
+
+    let final_tiny = snapshot(&report, "tiny-final");
+    assert_eq!((final_tiny.width, final_tiny.height), (8, 4));
+    assert_eq!(final_tiny.mode, Mode::Normal);
+}

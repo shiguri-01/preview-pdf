@@ -986,3 +986,255 @@ fn build_default_keymap() -> Keymap {
 
     km
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    use crate::command::{BoundCommand, PaletteKind};
+    use crate::viewport::PageIndex;
+
+    use super::{
+        KeyContext, KeyResolution, Keymap, KeymapPreset, SequenceResolver, ShortcutKey,
+        SurfaceMode, format_shortcut_sequence, normalize_key_event, parse_key_sequence,
+        parse_keymap_patch,
+    };
+
+    fn normal_ctx(search_active: bool) -> KeyContext {
+        KeyContext {
+            surface: SurfaceMode::Normal,
+            search_active,
+            palette_input_empty: true,
+        }
+    }
+
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
+
+    #[test]
+    fn parse_and_format_key_sequences_round_trip_and_reject_invalid_syntax() {
+        for spec in [
+            "j", "gg", "<c-o>", "<m-x>", "<s-tab>", "<esc>", "<enter>", "<space>", "<f1>",
+        ] {
+            let parsed = parse_key_sequence(spec).expect(spec);
+            assert_eq!(format_shortcut_sequence(&parsed), spec);
+        }
+
+        assert_eq!(
+            parse_key_sequence("<comma>").expect("comma"),
+            vec![ShortcutKey::char(',')]
+        );
+        assert_eq!(
+            parse_key_sequence("<lt>").expect("lt"),
+            vec![ShortcutKey::char('<')]
+        );
+
+        for invalid in [
+            "",
+            "<c-o",
+            "<>",
+            "<unknown-key>",
+            "<win-j>",
+            "<c-c-j>",
+            "<f0>",
+        ] {
+            assert!(
+                parse_key_sequence(invalid).is_err(),
+                "expected error for {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_key_event_maps_meta_to_alt_lowercases_ctrl_and_drops_super() {
+        let meta = normalize_key_event(key(KeyCode::Char('x'), KeyModifiers::META))
+            .expect("meta should normalize to alt");
+        assert_eq!(
+            meta,
+            ShortcutKey::new(KeyCode::Char('x'), KeyModifiers::ALT)
+        );
+
+        let ctrl_shift = normalize_key_event(key(
+            KeyCode::Char('O'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ))
+        .expect("ctrl+shift+O should normalize");
+        assert_eq!(ctrl_shift, ShortcutKey::ctrl('o'));
+
+        let shifted_char = normalize_key_event(key(KeyCode::Char('G'), KeyModifiers::SHIFT))
+            .expect("shifted char should strip SHIFT");
+        assert_eq!(shifted_char, ShortcutKey::char('G'));
+
+        let backtab = normalize_key_event(key(KeyCode::BackTab, KeyModifiers::SHIFT))
+            .expect("BackTab should strip SHIFT");
+        assert_eq!(backtab, ShortcutKey::key(KeyCode::BackTab));
+
+        assert_eq!(
+            normalize_key_event(key(KeyCode::Char('a'), KeyModifiers::SUPER)),
+            None
+        );
+        assert_eq!(
+            normalize_key_event(key(KeyCode::Char('a'), KeyModifiers::HYPER)),
+            None
+        );
+    }
+
+    #[test]
+    fn sequence_resolver_handles_prefixes_counts_escape_and_fallback() {
+        let mut resolver = SequenceResolver::new(Keymap::default(), Duration::from_secs(1));
+        let normal = normal_ctx(false);
+
+        assert_eq!(
+            resolver.handle_key(key(KeyCode::Char('g'), KeyModifiers::NONE), &normal),
+            KeyResolution::Pending
+        );
+        assert_eq!(
+            resolver.handle_key(key(KeyCode::Char('g'), KeyModifiers::NONE), &normal),
+            KeyResolution::Dispatch(BoundCommand::FirstPage)
+        );
+
+        assert_eq!(
+            resolver.handle_key(key(KeyCode::Char('0'), KeyModifiers::NONE), &normal),
+            KeyResolution::Unbound(key(KeyCode::Char('0'), KeyModifiers::NONE))
+        );
+        assert_eq!(
+            resolver.handle_key(key(KeyCode::Char('4'), KeyModifiers::NONE), &normal),
+            KeyResolution::Pending
+        );
+        assert_eq!(
+            resolver.handle_key(key(KeyCode::Char('2'), KeyModifiers::NONE), &normal),
+            KeyResolution::Pending
+        );
+        assert_eq!(
+            resolver.handle_key(key(KeyCode::Char('G'), KeyModifiers::SHIFT), &normal),
+            KeyResolution::Dispatch(BoundCommand::GotoPage(PageIndex::new(41)))
+        );
+
+        assert_eq!(
+            resolver.handle_key(key(KeyCode::Char('g'), KeyModifiers::NONE), &normal),
+            KeyResolution::Pending
+        );
+        assert_eq!(
+            resolver.handle_key(key(KeyCode::Esc, KeyModifiers::NONE), &normal),
+            KeyResolution::Cleared
+        );
+        assert!(!resolver.has_pending());
+
+        // Mismatched prefix `gj` retries trailing `j` on its own.
+        assert_eq!(
+            resolver.handle_key(key(KeyCode::Char('g'), KeyModifiers::NONE), &normal),
+            KeyResolution::Pending
+        );
+        assert_eq!(
+            resolver.handle_key(key(KeyCode::Char('j'), KeyModifiers::NONE), &normal),
+            KeyResolution::Dispatch(BoundCommand::NextPage)
+        );
+
+        // Switching surface context clears pending state before resolving the next key.
+        assert_eq!(
+            resolver.handle_key(key(KeyCode::Char('g'), KeyModifiers::NONE), &normal),
+            KeyResolution::Pending
+        );
+        let help = KeyContext {
+            surface: SurfaceMode::Help,
+            search_active: false,
+            palette_input_empty: true,
+        };
+        assert_eq!(
+            resolver.handle_key(key(KeyCode::Esc, KeyModifiers::NONE), &help),
+            KeyResolution::Dispatch(BoundCommand::CloseHelp)
+        );
+    }
+
+    #[test]
+    fn keymap_scopes_and_patches_override_unbind_and_isolate_modes() {
+        let mut km = Keymap::from_preset(KeymapPreset::Default);
+
+        assert_eq!(
+            km.match_exact(&[ShortcutKey::char('n')], &normal_ctx(false))
+                .command,
+            None
+        );
+        assert_eq!(
+            km.match_exact(&[ShortcutKey::char('n')], &normal_ctx(true))
+                .command,
+            Some(BoundCommand::NextSearchHit)
+        );
+
+        let cmd_palette = KeyContext {
+            surface: SurfaceMode::Palette(PaletteKind::Command),
+            search_active: false,
+            palette_input_empty: true,
+        };
+        let outline_palette = KeyContext {
+            surface: SurfaceMode::Palette(PaletteKind::Outline),
+            search_active: false,
+            palette_input_empty: true,
+        };
+        assert_eq!(
+            km.match_exact(&[ShortcutKey::key(KeyCode::Up)], &cmd_palette)
+                .command,
+            Some(BoundCommand::PaletteInputHistoryOlder)
+        );
+        assert_eq!(
+            km.match_exact(&[ShortcutKey::key(KeyCode::Up)], &outline_palette)
+                .command,
+            Some(BoundCommand::PaletteSelectPrev)
+        );
+
+        let override_patch = parse_keymap_patch("normal", "j", Some("quit")).expect("valid patch");
+        km.apply_patch(override_patch);
+        assert_eq!(
+            km.match_exact(&[ShortcutKey::char('j')], &normal_ctx(false))
+                .command,
+            Some(BoundCommand::Quit)
+        );
+
+        let unbind_patch = parse_keymap_patch("normal", "k", None).expect("valid unbind");
+        km.apply_patch(unbind_patch);
+        assert_eq!(
+            km.match_exact(&[ShortcutKey::char('k')], &normal_ctx(false))
+                .command,
+            None
+        );
+
+        assert!(parse_keymap_patch("normal", "j", Some("help-scroll-down")).is_err());
+        assert!(parse_keymap_patch("help", "j", Some("palette-submit")).is_err());
+        assert!(
+            parse_keymap_patch("normal.search-inactive", "n", Some("next-search-hit")).is_err()
+        );
+        assert!(
+            parse_keymap_patch("palette.outline", "<up>", Some("palette-history-older")).is_err()
+        );
+    }
+
+    #[test]
+    fn timeout_flushes_ambiguous_prefix_binding() {
+        let mut km = Keymap::empty();
+        km.bind_exact(
+            super::KeyScope::Normal,
+            vec![ShortcutKey::char('g')],
+            BoundCommand::NextPage,
+        );
+        km.bind_exact(
+            super::KeyScope::Normal,
+            vec![ShortcutKey::char('g'), ShortcutKey::char('g')],
+            BoundCommand::FirstPage,
+        );
+
+        let mut resolver = SequenceResolver::new(km, Duration::ZERO);
+        let normal = normal_ctx(false);
+        assert_eq!(
+            resolver.handle_key(key(KeyCode::Char('g'), KeyModifiers::NONE), &normal),
+            KeyResolution::Pending
+        );
+        assert_eq!(
+            resolver.flush_timeout(&normal),
+            Some(BoundCommand::NextPage)
+        );
+        assert!(!resolver.has_pending());
+    }
+}

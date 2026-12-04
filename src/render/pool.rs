@@ -537,3 +537,138 @@ fn crop_frame_region(
         pixels: Arc::from(pixels),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Condvar, Mutex, mpsc};
+    use std::time::{Duration, Instant};
+
+    use crate::pdf::DocEpoch;
+    use crate::pdf::test_support::doc_from_text_pages;
+    use crate::render::cache::RasterKey;
+    use crate::viewport::{PageIndex, QuantizedScale};
+
+    use super::{
+        EncodeComplete, RasterComplete, RasterPool, RasterTask, RenderWorkerSink, UpsertQueue,
+        WorkClass,
+    };
+
+    #[test]
+    fn upsert_queue_orders_by_class_generation_and_deduplicates_higher_priority() {
+        let mut q: UpsertQueue<&'static str, i32> = UpsertQueue::new();
+
+        q.push_upsert("lead_old", WorkClass::DirectionalLead.rank(), 1, 10);
+        q.push_upsert("guard", WorkClass::GuardReverse.rank(), 1, 20);
+        q.push_upsert("lead_new", WorkClass::DirectionalLead.rank(), 2, 30);
+        q.push_upsert("critical_first", WorkClass::CriticalCurrent.rank(), 1, 40);
+        q.push_upsert("critical_second", WorkClass::CriticalCurrent.rank(), 1, 50);
+
+        // Downgrading an existing key's priority is ignored; upgrading replaces it.
+        q.push_upsert("critical_first", WorkClass::DirectionalLead.rank(), 99, 999);
+        q.push_upsert("lead_old", WorkClass::CriticalCurrent.rank(), 2, 100);
+        assert_eq!(q.len(), 5);
+
+        assert_eq!(q.pop(), Some(("lead_old", 100)));
+        assert_eq!(q.pop(), Some(("critical_first", 40)));
+        assert_eq!(q.pop(), Some(("critical_second", 50)));
+        assert_eq!(q.pop(), Some(("guard", 20)));
+        assert_eq!(q.pop(), Some(("lead_new", 30)));
+        assert_eq!(q.pop(), None);
+    }
+
+    struct PausedFirstTaskSink {
+        tx: mpsc::Sender<RasterComplete>,
+        pause_gate: Arc<(Mutex<(bool, bool)>, Condvar)>,
+    }
+
+    impl RenderWorkerSink for PausedFirstTaskSink {
+        fn on_raster_complete(&self, event: RasterComplete) {
+            let _ = self.tx.send(event);
+            let (lock, cv) = &*self.pause_gate;
+            let mut state = lock.lock().expect("gate lock");
+            if !state.0 {
+                state.0 = true;
+                cv.notify_all();
+                while !state.1 {
+                    state = cv.wait(state).expect("gate wait");
+                }
+            }
+        }
+
+        fn on_encode_complete(&self, _event: EncodeComplete) {}
+    }
+
+    fn make_task(
+        doc: &Arc<crate::pdf::PdfDocument>,
+        page: usize,
+        class: WorkClass,
+        generation: u64,
+    ) -> RasterTask {
+        RasterTask {
+            doc: Arc::clone(doc),
+            key: RasterKey {
+                epoch: doc.epoch(),
+                page: PageIndex::new(page),
+                scale: QuantizedScale::from_f32(1.0),
+            },
+            class,
+            generation,
+            enqueued_at: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn raster_pool_prunes_stale_prefetch_and_completes_valid_tasks() {
+        let doc_current = doc_from_text_pages(&["One", "Two", "Three"]);
+        let doc_stale = doc_from_text_pages(&["Stale"]);
+        let (tx, rx) = mpsc::channel();
+        let pause_gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let sink = Arc::new(PausedFirstTaskSink {
+            tx,
+            pause_gate: Arc::clone(&pause_gate),
+        });
+        let pool = RasterPool::spawn(1, sink);
+
+        // First task occupies the worker and pauses inside on_raster_complete.
+        pool.enqueue(make_task(&doc_current, 0, WorkClass::CriticalCurrent, 2));
+        {
+            let (lock, cv) = &*pause_gate;
+            let mut state = lock.lock().expect("gate lock");
+            while !state.0 {
+                state = cv.wait(state).expect("gate wait first");
+            }
+        }
+
+        // Queue tasks while the worker is paused so queue pruning sees them deterministically.
+        pool.enqueue(make_task(&doc_stale, 0, WorkClass::CriticalCurrent, 10));
+        pool.enqueue(make_task(&doc_current, 1, WorkClass::DirectionalLead, 1));
+        pool.enqueue(make_task(&doc_current, 2, WorkClass::DirectionalLead, 2));
+        assert_eq!(pool.queue_depth(), 3);
+
+        let pruned = pool.prune_stale_prefetch(doc_current.epoch(), 2);
+        assert_eq!(pruned, 2);
+        assert_eq!(pool.queue_depth(), 1);
+
+        // Unblock the worker so the surviving task runs to completion.
+        {
+            let (lock, cv) = &*pause_gate;
+            lock.lock().expect("gate lock").1 = true;
+            cv.notify_all();
+        }
+
+        let first = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first completion");
+        let second = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("surviving completion");
+        assert!(first.result.is_ok());
+        assert!(second.result.is_ok());
+        assert_eq!(
+            [first.key.page, second.key.page],
+            [PageIndex::new(0), PageIndex::new(2)]
+        );
+        assert!(rx.try_recv().is_err());
+        let _ = DocEpoch(0);
+    }
+}

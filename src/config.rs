@@ -286,11 +286,13 @@ fn default_config_path_from_env(
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
 
-    use crate::viewport::{LayoutMode, PageIndex};
+    use crate::keymap::ShortcutKey;
+    use crate::viewport::{LayoutMode, PageIndex, ZOOM_MAX, ZOOM_MIN};
 
-    use super::{PartialConfig, parse_toml_config};
+    use super::{PartialConfig, default_config_path_from_env, parse_toml_config};
 
     #[test]
     fn toml_and_cli_merge_resolves_view_watch_and_keymap() {
@@ -326,5 +328,135 @@ command = "next-page"
         assert_eq!(resolved.initial_zoom, 1.5);
         assert_eq!(resolved.initial_layout, LayoutMode::Spread);
         assert!(resolved.watch_enabled);
+    }
+
+    #[test]
+    fn resolve_clamps_zoom_rejects_non_finite_and_handles_zero_page() {
+        for bad_zoom in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut cfg = PartialConfig::default();
+            cfg.view.initial_zoom = Some(bad_zoom);
+            assert!(
+                cfg.resolve().is_err(),
+                "non-finite zoom {bad_zoom} should fail"
+            );
+        }
+
+        let mut low = PartialConfig::default();
+        low.view.initial_zoom = Some(0.01);
+        low.view.initial_page = Some(0);
+        let low_resolved = low.resolve().expect("clamped zoom should resolve");
+        assert!((low_resolved.initial_zoom - ZOOM_MIN).abs() < f32::EPSILON);
+        assert_eq!(low_resolved.initial_page, PageIndex::new(0));
+
+        let mut high = PartialConfig::default();
+        high.view.initial_zoom = Some(999.0);
+        let high_resolved = high.resolve().expect("clamped zoom should resolve");
+        assert!((high_resolved.initial_zoom - ZOOM_MAX).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn parse_toml_config_supports_unbind_and_rejects_invalid_keymap_entries() {
+        let parsed = parse_toml_config(
+            r#"
+[[keymap]]
+when = "normal"
+key = "j"
+command = false
+"#,
+            Path::new("unbind.toml"),
+        )
+        .expect("unbind entry should parse");
+        let resolved = parsed.resolve().expect("unbind config should resolve");
+        assert_eq!(
+            resolved
+                .keymap
+                .keys_for_command(crate::command::CommandId::NextPage),
+            Vec::<Vec<ShortcutKey>>::new()
+        );
+
+        for bad_toml in [
+            r#"
+[[keymap]]
+when = "normal"
+key = "j"
+command = true
+"#,
+            r#"
+[[keymap]]
+when = "unknown-scope"
+key = "j"
+command = "quit"
+"#,
+            r#"
+[[keymap]]
+when = "normal"
+key = "<unclosed"
+command = "quit"
+"#,
+            r#"
+[[keymap]]
+when = "normal"
+key = "j"
+command = "unknown-cmd"
+"#,
+        ] {
+            assert!(
+                parse_toml_config(bad_toml, Path::new("bad.toml")).is_err(),
+                "expected error for TOML:\n{bad_toml}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_config_path_follows_env_precedence() {
+        let explicit = PathBuf::from("/explicit/pvf.toml");
+        let xdg_file = PathBuf::from("/xdg/pvf/config.toml");
+        let home_file = PathBuf::from("/home/.config/pvf/config.toml");
+        let appdata_file = PathBuf::from("/appdata/pvf/config.toml");
+
+        let from_explicit = default_config_path_from_env(
+            |key| match key {
+                "PVF_CONFIG_PATH" => Some(OsString::from(&explicit)),
+                "XDG_CONFIG_HOME" => Some(OsString::from("/xdg")),
+                _ => None,
+            },
+            |_| true,
+        );
+        assert_eq!(from_explicit, Some(explicit));
+
+        let from_xdg = default_config_path_from_env(
+            |key| match key {
+                "PVF_CONFIG_PATH" => Some(OsString::new()),
+                "XDG_CONFIG_HOME" => Some(OsString::from("/xdg")),
+                "HOME" => Some(OsString::from("/home")),
+                _ => None,
+            },
+            |p| p == xdg_file || p == home_file,
+        );
+        assert_eq!(from_xdg, Some(xdg_file));
+
+        let from_home_when_xdg_missing = default_config_path_from_env(
+            |key| match key {
+                "XDG_CONFIG_HOME" => Some(OsString::from("/xdg")),
+                "HOME" => Some(OsString::from("/home")),
+                "APPDATA" => Some(OsString::from("/appdata")),
+                _ => None,
+            },
+            |p| p == home_file || p == appdata_file,
+        );
+        assert_eq!(from_home_when_xdg_missing, Some(home_file));
+
+        let from_appdata = default_config_path_from_env(
+            |key| match key {
+                "HOME" => Some(OsString::from("/home")),
+                "APPDATA" => Some(OsString::from("/appdata")),
+                _ => None,
+            },
+            |p| p == appdata_file,
+        );
+        assert_eq!(from_appdata, Some(appdata_file));
+
+        let none = default_config_path_from_env(|_| None, |_| false);
+        assert_eq!(none, None);
     }
 }

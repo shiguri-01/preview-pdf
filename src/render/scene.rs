@@ -480,3 +480,135 @@ fn px_to_cells_ceil(px: u32, cell_px: u16) -> u16 {
         .saturating_div(c)
         .min(u32::from(u16::MAX)) as u16
 }
+
+#[cfg(test)]
+mod tests {
+    use ratatui::layout::Rect;
+
+    use crate::pdf::test_support::doc_from_text_pages;
+    use crate::search::SearchState;
+    use crate::terminal::HorizontalAlign;
+    use crate::viewport::{
+        LayoutMode, PageIndex, PanOffset, SpreadCover, SpreadDirection, ViewportState,
+    };
+
+    use super::{CropRect, RenderQuality, SceneRequest, compute_scene};
+
+    #[test]
+    fn compute_scene_zoomed_single_crops_and_clamps_pan() {
+        let doc = doc_from_text_pages(&["Alpha"]);
+        let search = SearchState::default();
+        let viewer_area = Rect::new(0, 0, 80, 24);
+        let full_vp = ViewportState {
+            zoom: 3.0,
+            ..ViewportState::default()
+        };
+
+        let full = compute_scene(
+            &SceneRequest {
+                doc: &doc,
+                viewport_state: &full_vp,
+                target_page: PageIndex::new(0),
+                viewer_area,
+                cell_px: (10, 20),
+                max_base_render_scale: 2.5,
+                search: &search,
+                quality: RenderQuality::Full,
+                pan: PanOffset {
+                    cells_x: 10_000,
+                    cells_y: 10_000,
+                },
+            },
+            &mut |_| Some((2400, 2400)),
+        );
+
+        let slot = full.slots.as_slice()[0].expect("single slot present");
+        assert!(matches!(slot.source_crop, CropRect::Region { .. }));
+        assert!(full.effective_pan.cells_x < 10_000);
+        assert!(full.effective_pan.cells_y < 10_000);
+
+        let preview = compute_scene(
+            &SceneRequest {
+                doc: &doc,
+                viewport_state: &full_vp,
+                target_page: PageIndex::new(0),
+                viewer_area,
+                cell_px: (10, 20),
+                max_base_render_scale: 2.5,
+                search: &search,
+                quality: RenderQuality::Preview,
+                pan: full.effective_pan,
+            },
+            &mut |_| Some((2400, 2400)),
+        );
+        let preview_slot = preview.slots.as_slice()[0].expect("preview slot present");
+        assert_eq!(preview_slot.source_crop, CropRect::Full);
+        assert!(preview_slot.highlights.is_none());
+    }
+
+    #[test]
+    fn compute_scene_spread_splits_areas_and_marks_missing_side_for_clear() {
+        let doc = doc_from_text_pages(&["One", "Two", "Three"]);
+        let search = SearchState::default();
+        let viewer_area = Rect::new(0, 0, 100, 28);
+
+        let rtl_vp = ViewportState {
+            layout: LayoutMode::Spread,
+            spread_direction: SpreadDirection::Rtl,
+            spread_cover: SpreadCover::Paired,
+            ..ViewportState::default()
+        };
+        let paired = compute_scene(
+            &SceneRequest {
+                doc: &doc,
+                viewport_state: &rtl_vp,
+                target_page: PageIndex::new(0),
+                viewer_area,
+                cell_px: (10, 20),
+                max_base_render_scale: 2.5,
+                search: &search,
+                quality: RenderQuality::Full,
+                pan: PanOffset::default(),
+            },
+            &mut |_| None,
+        );
+        assert_eq!(paired.presentation, LayoutMode::Spread);
+        assert_eq!(paired.slots.len(), 2);
+        let left = paired.slots.as_slice()[0].expect("left slot");
+        let right = paired.slots.as_slice()[1].expect("right slot");
+        assert_eq!(left.page, PageIndex::new(1));
+        assert_eq!(right.page, PageIndex::new(0));
+        assert_eq!(left.align, HorizontalAlign::End);
+        assert_eq!(right.align, HorizontalAlign::Start);
+        assert!(left.target_rect.right() < right.target_rect.x);
+        assert_eq!(paired.clear_rects.len(), 1);
+
+        // On an odd total page count, trailing page in LTR leaves right slot empty and cleared.
+        let ltr_vp = ViewportState {
+            layout: LayoutMode::Spread,
+            spread_direction: SpreadDirection::Ltr,
+            spread_cover: SpreadCover::Paired,
+            ..ViewportState::default()
+        };
+        let odd_tail = compute_scene(
+            &SceneRequest {
+                doc: &doc,
+                viewport_state: &ltr_vp,
+                target_page: PageIndex::new(2),
+                viewer_area,
+                cell_px: (10, 20),
+                max_base_render_scale: 2.5,
+                search: &search,
+                quality: RenderQuality::Full,
+                pan: PanOffset::default(),
+            },
+            &mut |_| None,
+        );
+        assert_eq!(odd_tail.slots.len(), 1);
+        assert_eq!(
+            odd_tail.slots.as_slice()[0].expect("left").page,
+            PageIndex::new(2)
+        );
+        assert_eq!(odd_tail.clear_rects.len(), 2);
+    }
+}

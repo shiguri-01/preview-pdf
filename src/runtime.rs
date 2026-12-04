@@ -298,7 +298,8 @@ pub async fn run_driver<D: RuntimeDriver>(
 struct ReloadState {
     in_flight: Option<u64>,
     pending: Option<bool>,
-    retry_deadline: Option<(Instant, u32)>,
+    retry_deadline: Option<Instant>,
+    retry_attempt: u32,
     next_id: u64,
 }
 
@@ -308,6 +309,7 @@ impl ReloadState {
             in_flight: None,
             pending: None,
             retry_deadline: None,
+            retry_attempt: 0,
             next_id: 0,
         }
     }
@@ -319,11 +321,37 @@ impl ReloadState {
 
     fn request(&mut self, manual: bool, path: &Path, tx: &UnboundedSender<RuntimeEvent>) {
         self.retry_deadline = None;
+        self.retry_attempt = 0;
         if self.in_flight.is_some() {
             self.pending = Some(self.pending.unwrap_or(false) || manual);
             return;
         }
         self.start(manual, path, tx);
+    }
+
+    fn on_success(&mut self) {
+        self.retry_deadline = None;
+        self.retry_attempt = 0;
+    }
+
+    fn schedule_retry(&mut self, now: Instant) -> bool {
+        if self.retry_attempt >= MAX_RELOAD_RETRIES {
+            self.retry_attempt = 0;
+            self.retry_deadline = None;
+            return false;
+        }
+        self.retry_attempt += 1;
+        let delay = Duration::from_millis(100 * u64::from(1u32 << (self.retry_attempt - 1)));
+        self.retry_deadline = Some(now + delay);
+        true
+    }
+
+    fn take_due_retry(&mut self, now: Instant) -> bool {
+        if self.retry_deadline.is_some_and(|retry_at| now >= retry_at) {
+            self.retry_deadline = None;
+            return true;
+        }
+        false
     }
 
     fn start(&mut self, manual: bool, path: &Path, tx: &UnboundedSender<RuntimeEvent>) {
@@ -488,7 +516,7 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
             let d = last_pending_redraw + config.pending_redraw_interval;
             next_deadline = Some(next_deadline.map_or(d, |cur| cur.min(d)));
         }
-        if let Some((d, _)) = reload.retry_deadline {
+        if let Some(d) = reload.retry_deadline {
             next_deadline = Some(next_deadline.map_or(d, |cur| cur.min(d)));
         }
 
@@ -521,12 +549,8 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
                 break driver.on_break()?;
             }
         }
-        if let Some((retry_at, attempt)) = reload.retry_deadline
-            && Instant::now() >= retry_at
-        {
-            reload.retry_deadline = None;
+        if reload.take_due_retry(Instant::now()) {
             reload.start(false, viewer.doc.path(), &tx);
-            let _ = attempt;
         }
 
         // Drain incoming event(s) in batch
@@ -624,6 +648,7 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
                     }
                     match result {
                         Ok(new_doc) => {
+                            reload.on_success();
                             let old_epoch = viewer.doc.epoch();
                             viewer.clear_reload_notices();
                             viewer.on_document_reloaded(
@@ -636,15 +661,8 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
                             render.perf.record_redraw(RedrawReason::StateChanged);
                         }
                         Err(err) => {
-                            if !manual {
-                                let attempt = reload.retry_deadline.map_or(1, |(_, a)| a + 1);
-                                if attempt <= MAX_RELOAD_RETRIES {
-                                    let delay = Duration::from_millis(
-                                        100 * u64::from(1u32 << (attempt - 1)),
-                                    );
-                                    reload.retry_deadline = Some((Instant::now() + delay, attempt));
-                                    continue;
-                                }
+                            if !manual && reload.schedule_retry(Instant::now()) {
+                                continue;
                             }
                             viewer.set_notice(
                                 NoticeKind::ReloadError,
@@ -1001,5 +1019,44 @@ impl RuntimeDriver for HeadlessDriver {
             final_frame,
             exited: true,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::{MAX_RELOAD_RETRIES, ReloadState};
+
+    #[test]
+    fn reload_state_caps_retries_at_max_and_resets_after_exhaustion_or_success() {
+        let mut reload = ReloadState::new();
+        let base = Instant::now();
+
+        for (idx, expected_ms) in [100_u64, 200, 400, 800].into_iter().enumerate() {
+            assert!(
+                reload.schedule_retry(base),
+                "retry {} should be scheduled",
+                idx + 1
+            );
+            let deadline = reload.retry_deadline.expect("deadline set");
+            assert_eq!(deadline - base, Duration::from_millis(expected_ms));
+            assert!(!reload.take_due_retry(base));
+            assert!(reload.take_due_retry(deadline));
+            assert!(reload.retry_deadline.is_none());
+            assert_eq!(reload.retry_attempt, (idx + 1) as u32);
+        }
+
+        // Next failure after MAX_RELOAD_RETRIES stops retrying and resets state.
+        assert_eq!(MAX_RELOAD_RETRIES, 4);
+        assert!(!reload.schedule_retry(base));
+        assert!(reload.retry_deadline.is_none());
+        assert_eq!(reload.retry_attempt, 0);
+
+        // Success clears any active retry attempt count and deadline.
+        assert!(reload.schedule_retry(base));
+        reload.on_success();
+        assert!(reload.retry_deadline.is_none());
+        assert_eq!(reload.retry_attempt, 0);
     }
 }

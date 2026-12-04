@@ -56,10 +56,6 @@ pub enum PanDirection {
 impl PanDirection {
     pub const VALUES: [&'static str; 4] = ["left", "right", "up", "down"];
 
-    pub fn values() -> &'static [&'static str] {
-        &Self::VALUES
-    }
-
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "left" => Some(Self::Left),
@@ -121,7 +117,7 @@ pub enum ArgKind {
 #[derive(Debug, Clone, Copy)]
 pub enum ArgHint {
     None,
-    Enum(fn() -> &'static [&'static str]),
+    Enum(&'static [&'static str]),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -143,6 +139,61 @@ pub struct CommandSpec {
     pub target: CommandTarget,
     pub requires_search: bool,
     pub requires_palette_input_history: bool,
+}
+
+impl CommandSpec {
+    const fn user(id: CommandId, name: &'static str, title: &'static str) -> Self {
+        Self {
+            id,
+            name,
+            title,
+            help_section: None,
+            args: &NO_ARGS,
+            invocation: CommandInvocation::User,
+            target: CommandTarget::Any,
+            requires_search: false,
+            requires_palette_input_history: false,
+        }
+    }
+
+    const fn binding(
+        id: CommandId,
+        name: &'static str,
+        title: &'static str,
+        target: CommandTarget,
+    ) -> Self {
+        Self {
+            id,
+            name,
+            title,
+            help_section: None,
+            args: &NO_ARGS,
+            invocation: CommandInvocation::BindingOnly,
+            target,
+            requires_search: false,
+            requires_palette_input_history: false,
+        }
+    }
+
+    const fn help(mut self, section: HelpSection) -> Self {
+        self.help_section = Some(section);
+        self
+    }
+
+    const fn args(mut self, args: &'static [ArgSpec]) -> Self {
+        self.args = args;
+        self
+    }
+
+    const fn requires_search(mut self) -> Self {
+        self.requires_search = true;
+        self
+    }
+
+    const fn requires_palette_input_history(mut self) -> Self {
+        self.requires_palette_input_history = true;
+        self
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -209,7 +260,7 @@ const ARGS_PAN: [ArgSpec; 2] = [
         name: "direction",
         kind: ArgKind::String,
         required: true,
-        hint: ArgHint::Enum(PanDirection::values),
+        hint: ArgHint::Enum(&PanDirection::VALUES),
     },
     ArgSpec {
         name: "amount",
@@ -220,24 +271,18 @@ const ARGS_PAN: [ArgSpec; 2] = [
 ];
 const SPREAD_DIRECTIONS: [&str; 2] = ["ltr", "rtl"];
 const SPREAD_COVERS: [&str; 2] = ["paired", "cover"];
-fn spread_direction_values() -> &'static [&'static str] {
-    &SPREAD_DIRECTIONS
-}
-fn spread_cover_values() -> &'static [&'static str] {
-    &SPREAD_COVERS
-}
 const ARGS_LAYOUT_SPREAD: [ArgSpec; 2] = [
     ArgSpec {
         name: "direction",
         kind: ArgKind::String,
         required: false,
-        hint: ArgHint::Enum(spread_direction_values),
+        hint: ArgHint::Enum(&SPREAD_DIRECTIONS),
     },
     ArgSpec {
         name: "cover-policy",
         kind: ArgKind::String,
         required: false,
-        hint: ArgHint::Enum(spread_cover_values),
+        hint: ArgHint::Enum(&SPREAD_COVERS),
     },
 ];
 const ARGS_OPEN_PALETTE: [ArgSpec; 2] = [
@@ -256,391 +301,139 @@ const ARGS_OPEN_PALETTE: [ArgSpec; 2] = [
 ];
 
 pub static COMMAND_SPECS: [CommandSpec; 35] = [
-    CommandSpec {
-        id: CommandId::NextPage,
-        name: "next-page",
-        title: "Next Page",
-        help_section: Some(HelpSection::Navigation),
-        args: &NO_ARGS,
-        invocation: CommandInvocation::User,
-        target: CommandTarget::Any,
-        requires_search: false,
-        requires_palette_input_history: false,
-    },
-    CommandSpec {
-        id: CommandId::PrevPage,
-        name: "prev-page",
-        title: "Previous Page",
-        help_section: Some(HelpSection::Navigation),
-        args: &NO_ARGS,
-        invocation: CommandInvocation::User,
-        target: CommandTarget::Any,
-        requires_search: false,
-        requires_palette_input_history: false,
-    },
-    CommandSpec {
-        id: CommandId::FirstPage,
-        name: "first-page",
-        title: "First Page",
-        help_section: Some(HelpSection::Navigation),
-        args: &NO_ARGS,
-        invocation: CommandInvocation::User,
-        target: CommandTarget::Any,
-        requires_search: false,
-        requires_palette_input_history: false,
-    },
-    CommandSpec {
-        id: CommandId::LastPage,
-        name: "last-page",
-        title: "Last Page",
-        help_section: Some(HelpSection::Navigation),
-        args: &NO_ARGS,
-        invocation: CommandInvocation::User,
-        target: CommandTarget::Any,
-        requires_search: false,
-        requires_palette_input_history: false,
-    },
-    CommandSpec {
-        id: CommandId::GotoPage,
-        name: "goto-page",
-        title: "Go to Page",
-        help_section: Some(HelpSection::Navigation),
-        args: &ARGS_GOTO_PAGE,
-        invocation: CommandInvocation::User,
-        target: CommandTarget::Any,
-        requires_search: false,
-        requires_palette_input_history: false,
-    },
-    CommandSpec {
-        id: CommandId::SetZoom,
-        name: "zoom",
-        title: "Zoom",
-        help_section: None,
-        args: &ARGS_ZOOM,
-        invocation: CommandInvocation::User,
-        target: CommandTarget::Any,
-        requires_search: false,
-        requires_palette_input_history: false,
-    },
-    CommandSpec {
-        id: CommandId::ZoomIn,
-        name: "zoom-in",
-        title: "Zoom In",
-        help_section: Some(HelpSection::View),
-        args: &NO_ARGS,
-        invocation: CommandInvocation::User,
-        target: CommandTarget::Any,
-        requires_search: false,
-        requires_palette_input_history: false,
-    },
-    CommandSpec {
-        id: CommandId::ZoomOut,
-        name: "zoom-out",
-        title: "Zoom Out",
-        help_section: Some(HelpSection::View),
-        args: &NO_ARGS,
-        invocation: CommandInvocation::User,
-        target: CommandTarget::Any,
-        requires_search: false,
-        requires_palette_input_history: false,
-    },
-    CommandSpec {
-        id: CommandId::ZoomReset,
-        name: "zoom-reset",
-        title: "Reset Zoom",
-        help_section: Some(HelpSection::View),
-        args: &NO_ARGS,
-        invocation: CommandInvocation::User,
-        target: CommandTarget::Any,
-        requires_search: false,
-        requires_palette_input_history: false,
-    },
-    CommandSpec {
-        id: CommandId::Pan,
-        name: "pan",
-        title: "Pan",
-        help_section: Some(HelpSection::View),
-        args: &ARGS_PAN,
-        invocation: CommandInvocation::User,
-        target: CommandTarget::Any,
-        requires_search: false,
-        requires_palette_input_history: false,
-    },
-    CommandSpec {
-        id: CommandId::LayoutSingle,
-        name: "layout-single",
-        title: "Single Page Layout",
-        help_section: None,
-        args: &NO_ARGS,
-        invocation: CommandInvocation::User,
-        target: CommandTarget::Any,
-        requires_search: false,
-        requires_palette_input_history: false,
-    },
-    CommandSpec {
-        id: CommandId::LayoutSpread,
-        name: "layout-spread",
-        title: "Spread Layout",
-        help_section: None,
-        args: &ARGS_LAYOUT_SPREAD,
-        invocation: CommandInvocation::User,
-        target: CommandTarget::Any,
-        requires_search: false,
-        requires_palette_input_history: false,
-    },
-    CommandSpec {
-        id: CommandId::OpenPalette,
-        name: "open-palette",
-        title: "Command Palette",
-        help_section: Some(HelpSection::Other),
-        args: &ARGS_OPEN_PALETTE,
-        invocation: CommandInvocation::BindingOnly,
-        target: CommandTarget::Any,
-        requires_search: false,
-        requires_palette_input_history: false,
-    },
-    CommandSpec {
-        id: CommandId::ClosePalette,
-        name: "close-palette",
-        title: "Close Palette",
-        help_section: None,
-        args: &NO_ARGS,
-        invocation: CommandInvocation::BindingOnly,
-        target: CommandTarget::Palette,
-        requires_search: false,
-        requires_palette_input_history: false,
-    },
-    CommandSpec {
-        id: CommandId::PaletteSubmit,
-        name: "palette.submit",
-        title: "Submit Palette",
-        help_section: None,
-        args: &NO_ARGS,
-        invocation: CommandInvocation::BindingOnly,
-        target: CommandTarget::Palette,
-        requires_search: false,
-        requires_palette_input_history: false,
-    },
-    CommandSpec {
-        id: CommandId::PaletteComplete,
-        name: "palette.complete",
-        title: "Complete Palette Input",
-        help_section: None,
-        args: &NO_ARGS,
-        invocation: CommandInvocation::BindingOnly,
-        target: CommandTarget::Palette,
-        requires_search: false,
-        requires_palette_input_history: false,
-    },
-    CommandSpec {
-        id: CommandId::PaletteSelectNext,
-        name: "palette.select-next",
-        title: "Select Next Palette Item",
-        help_section: None,
-        args: &NO_ARGS,
-        invocation: CommandInvocation::BindingOnly,
-        target: CommandTarget::Palette,
-        requires_search: false,
-        requires_palette_input_history: false,
-    },
-    CommandSpec {
-        id: CommandId::PaletteSelectPrev,
-        name: "palette.select-prev",
-        title: "Select Previous Palette Item",
-        help_section: None,
-        args: &NO_ARGS,
-        invocation: CommandInvocation::BindingOnly,
-        target: CommandTarget::Palette,
-        requires_search: false,
-        requires_palette_input_history: false,
-    },
-    CommandSpec {
-        id: CommandId::PaletteInputHistoryOlder,
-        name: "palette.input-history-older",
-        title: "Recall Older Palette Input",
-        help_section: None,
-        args: &NO_ARGS,
-        invocation: CommandInvocation::BindingOnly,
-        target: CommandTarget::Palette,
-        requires_search: false,
-        requires_palette_input_history: true,
-    },
-    CommandSpec {
-        id: CommandId::PaletteInputHistoryNewer,
-        name: "palette.input-history-newer",
-        title: "Recall Newer Palette Input",
-        help_section: None,
-        args: &NO_ARGS,
-        invocation: CommandInvocation::BindingOnly,
-        target: CommandTarget::Palette,
-        requires_search: false,
-        requires_palette_input_history: true,
-    },
-    CommandSpec {
-        id: CommandId::OpenHelp,
-        name: "help",
-        title: "Help",
-        help_section: Some(HelpSection::Other),
-        args: &NO_ARGS,
-        invocation: CommandInvocation::User,
-        target: CommandTarget::Any,
-        requires_search: false,
-        requires_palette_input_history: false,
-    },
-    CommandSpec {
-        id: CommandId::CloseHelp,
-        name: "close-help",
-        title: "Close Help",
-        help_section: None,
-        args: &NO_ARGS,
-        invocation: CommandInvocation::BindingOnly,
-        target: CommandTarget::Help,
-        requires_search: false,
-        requires_palette_input_history: false,
-    },
-    CommandSpec {
-        id: CommandId::HelpScrollDown,
-        name: "help-scroll-down",
-        title: "Scroll Help Down",
-        help_section: None,
-        args: &NO_ARGS,
-        invocation: CommandInvocation::BindingOnly,
-        target: CommandTarget::Help,
-        requires_search: false,
-        requires_palette_input_history: false,
-    },
-    CommandSpec {
-        id: CommandId::HelpScrollUp,
-        name: "help-scroll-up",
-        title: "Scroll Help Up",
-        help_section: None,
-        args: &NO_ARGS,
-        invocation: CommandInvocation::BindingOnly,
-        target: CommandTarget::Help,
-        requires_search: false,
-        requires_palette_input_history: false,
-    },
-    CommandSpec {
-        id: CommandId::OpenSearch,
-        name: "search",
-        title: "Search",
-        help_section: Some(HelpSection::Search),
-        args: &NO_ARGS,
-        invocation: CommandInvocation::User,
-        target: CommandTarget::Any,
-        requires_search: false,
-        requires_palette_input_history: false,
-    },
-    CommandSpec {
-        id: CommandId::OpenSearchResults,
-        name: "search-results",
-        title: "Open Search Results",
-        help_section: Some(HelpSection::Search),
-        args: &NO_ARGS,
-        invocation: CommandInvocation::User,
-        target: CommandTarget::Any,
-        requires_search: true,
-        requires_palette_input_history: false,
-    },
-    CommandSpec {
-        id: CommandId::NextSearchHit,
-        name: "next-search-hit",
-        title: "Next Search Hit",
-        help_section: Some(HelpSection::Search),
-        args: &NO_ARGS,
-        invocation: CommandInvocation::User,
-        target: CommandTarget::Any,
-        requires_search: true,
-        requires_palette_input_history: false,
-    },
-    CommandSpec {
-        id: CommandId::PrevSearchHit,
-        name: "prev-search-hit",
-        title: "Previous Search Hit",
-        help_section: Some(HelpSection::Search),
-        args: &NO_ARGS,
-        invocation: CommandInvocation::User,
-        target: CommandTarget::Any,
-        requires_search: true,
-        requires_palette_input_history: false,
-    },
-    CommandSpec {
-        id: CommandId::CancelSearch,
-        name: "cancel-search",
-        title: "Cancel Search",
-        help_section: Some(HelpSection::Other),
-        args: &NO_ARGS,
-        invocation: CommandInvocation::User,
-        target: CommandTarget::Any,
-        requires_search: true,
-        requires_palette_input_history: false,
-    },
-    CommandSpec {
-        id: CommandId::HistoryBack,
-        name: "history-back",
-        title: "History Back",
-        help_section: Some(HelpSection::Navigation),
-        args: &NO_ARGS,
-        invocation: CommandInvocation::User,
-        target: CommandTarget::Any,
-        requires_search: false,
-        requires_palette_input_history: false,
-    },
-    CommandSpec {
-        id: CommandId::HistoryForward,
-        name: "history-forward",
-        title: "History Forward",
-        help_section: Some(HelpSection::Navigation),
-        args: &NO_ARGS,
-        invocation: CommandInvocation::User,
-        target: CommandTarget::Any,
-        requires_search: false,
-        requires_palette_input_history: false,
-    },
-    CommandSpec {
-        id: CommandId::OpenHistory,
-        name: "history",
-        title: "Open History",
-        help_section: Some(HelpSection::Navigation),
-        args: &NO_ARGS,
-        invocation: CommandInvocation::User,
-        target: CommandTarget::Any,
-        requires_search: false,
-        requires_palette_input_history: false,
-    },
-    CommandSpec {
-        id: CommandId::OpenOutline,
-        name: "outline",
-        title: "Open Outline",
-        help_section: Some(HelpSection::Navigation),
-        args: &NO_ARGS,
-        invocation: CommandInvocation::User,
-        target: CommandTarget::Any,
-        requires_search: false,
-        requires_palette_input_history: false,
-    },
-    CommandSpec {
-        id: CommandId::ReloadDocument,
-        name: "reload",
-        title: "Reload PDF",
-        help_section: Some(HelpSection::Other),
-        args: &NO_ARGS,
-        invocation: CommandInvocation::User,
-        target: CommandTarget::Any,
-        requires_search: false,
-        requires_palette_input_history: false,
-    },
-    CommandSpec {
-        id: CommandId::Quit,
-        name: "quit",
-        title: "Quit",
-        help_section: Some(HelpSection::Other),
-        args: &NO_ARGS,
-        invocation: CommandInvocation::User,
-        target: CommandTarget::Any,
-        requires_search: false,
-        requires_palette_input_history: false,
-    },
+    CommandSpec::user(CommandId::NextPage, "next-page", "Next Page").help(HelpSection::Navigation),
+    CommandSpec::user(CommandId::PrevPage, "prev-page", "Previous Page")
+        .help(HelpSection::Navigation),
+    CommandSpec::user(CommandId::FirstPage, "first-page", "First Page")
+        .help(HelpSection::Navigation),
+    CommandSpec::user(CommandId::LastPage, "last-page", "Last Page").help(HelpSection::Navigation),
+    CommandSpec::user(CommandId::GotoPage, "goto-page", "Go to Page")
+        .help(HelpSection::Navigation)
+        .args(&ARGS_GOTO_PAGE),
+    CommandSpec::user(CommandId::SetZoom, "zoom", "Zoom").args(&ARGS_ZOOM),
+    CommandSpec::user(CommandId::ZoomIn, "zoom-in", "Zoom In").help(HelpSection::View),
+    CommandSpec::user(CommandId::ZoomOut, "zoom-out", "Zoom Out").help(HelpSection::View),
+    CommandSpec::user(CommandId::ZoomReset, "zoom-reset", "Reset Zoom").help(HelpSection::View),
+    CommandSpec::user(CommandId::Pan, "pan", "Pan")
+        .help(HelpSection::View)
+        .args(&ARGS_PAN),
+    CommandSpec::user(
+        CommandId::LayoutSingle,
+        "layout-single",
+        "Single Page Layout",
+    ),
+    CommandSpec::user(CommandId::LayoutSpread, "layout-spread", "Spread Layout")
+        .args(&ARGS_LAYOUT_SPREAD),
+    CommandSpec::binding(
+        CommandId::OpenPalette,
+        "open-palette",
+        "Command Palette",
+        CommandTarget::Any,
+    )
+    .help(HelpSection::Other)
+    .args(&ARGS_OPEN_PALETTE),
+    CommandSpec::binding(
+        CommandId::ClosePalette,
+        "close-palette",
+        "Close Palette",
+        CommandTarget::Palette,
+    ),
+    CommandSpec::binding(
+        CommandId::PaletteSubmit,
+        "palette.submit",
+        "Submit Palette",
+        CommandTarget::Palette,
+    ),
+    CommandSpec::binding(
+        CommandId::PaletteComplete,
+        "palette.complete",
+        "Complete Palette Input",
+        CommandTarget::Palette,
+    ),
+    CommandSpec::binding(
+        CommandId::PaletteSelectNext,
+        "palette.select-next",
+        "Select Next Palette Item",
+        CommandTarget::Palette,
+    ),
+    CommandSpec::binding(
+        CommandId::PaletteSelectPrev,
+        "palette.select-prev",
+        "Select Previous Palette Item",
+        CommandTarget::Palette,
+    ),
+    CommandSpec::binding(
+        CommandId::PaletteInputHistoryOlder,
+        "palette.input-history-older",
+        "Recall Older Palette Input",
+        CommandTarget::Palette,
+    )
+    .requires_palette_input_history(),
+    CommandSpec::binding(
+        CommandId::PaletteInputHistoryNewer,
+        "palette.input-history-newer",
+        "Recall Newer Palette Input",
+        CommandTarget::Palette,
+    )
+    .requires_palette_input_history(),
+    CommandSpec::user(CommandId::OpenHelp, "help", "Help").help(HelpSection::Other),
+    CommandSpec::binding(
+        CommandId::CloseHelp,
+        "close-help",
+        "Close Help",
+        CommandTarget::Help,
+    ),
+    CommandSpec::binding(
+        CommandId::HelpScrollDown,
+        "help-scroll-down",
+        "Scroll Help Down",
+        CommandTarget::Help,
+    ),
+    CommandSpec::binding(
+        CommandId::HelpScrollUp,
+        "help-scroll-up",
+        "Scroll Help Up",
+        CommandTarget::Help,
+    ),
+    CommandSpec::user(CommandId::OpenSearch, "search", "Search").help(HelpSection::Search),
+    CommandSpec::user(
+        CommandId::OpenSearchResults,
+        "search-results",
+        "Open Search Results",
+    )
+    .help(HelpSection::Search)
+    .requires_search(),
+    CommandSpec::user(
+        CommandId::NextSearchHit,
+        "next-search-hit",
+        "Next Search Hit",
+    )
+    .help(HelpSection::Search)
+    .requires_search(),
+    CommandSpec::user(
+        CommandId::PrevSearchHit,
+        "prev-search-hit",
+        "Previous Search Hit",
+    )
+    .help(HelpSection::Search)
+    .requires_search(),
+    CommandSpec::user(CommandId::CancelSearch, "cancel-search", "Cancel Search")
+        .help(HelpSection::Other)
+        .requires_search(),
+    CommandSpec::user(CommandId::HistoryBack, "history-back", "History Back")
+        .help(HelpSection::Navigation),
+    CommandSpec::user(
+        CommandId::HistoryForward,
+        "history-forward",
+        "History Forward",
+    )
+    .help(HelpSection::Navigation),
+    CommandSpec::user(CommandId::OpenHistory, "history", "Open History")
+        .help(HelpSection::Navigation),
+    CommandSpec::user(CommandId::OpenOutline, "outline", "Open Outline")
+        .help(HelpSection::Navigation),
+    CommandSpec::user(CommandId::ReloadDocument, "reload", "Reload PDF").help(HelpSection::Other),
+    CommandSpec::user(CommandId::Quit, "quit", "Quit").help(HelpSection::Other),
 ];
 
 #[derive(Debug, Clone, PartialEq)]

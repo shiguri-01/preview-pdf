@@ -29,7 +29,7 @@ use crate::terminal::{HeadlessTerminal, HeadlessTerminalHandle};
 use crate::ui::{ChromeModel, draw_chrome, draw_help_overlay, draw_palette_overlay, split_layout};
 #[cfg(any(test, feature = "dev-tools"))]
 use crate::viewer::{Mode, Notice};
-use crate::viewer::{NoticeKind, NoticeLevel, Viewer, ViewerEffect};
+use crate::viewer::{NoticeKind, NoticeLevel, Viewer, ViewerEffects};
 
 const MAX_RELOAD_RETRIES: u32 = 4;
 #[cfg(any(test, feature = "dev-tools"))]
@@ -707,7 +707,7 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
 }
 
 fn apply_effects(
-    effects: Vec<ViewerEffect>,
+    effects: ViewerEffects,
     dirty: &mut bool,
     reload: &mut ReloadState,
     doc: &PdfDocument,
@@ -715,18 +715,14 @@ fn apply_effects(
     perf: &mut PerfStats,
     reason: RedrawReason,
 ) -> bool {
-    let mut quit = false;
-    for effect in effects {
-        match effect {
-            ViewerEffect::Redraw => {
-                *dirty = true;
-                perf.record_redraw(reason);
-            }
-            ViewerEffect::ReloadDocument => reload.request(true, doc.path(), tx),
-            ViewerEffect::Quit => quit = true,
-        }
+    if effects.redraw {
+        *dirty = true;
+        perf.record_redraw(reason);
     }
-    quit
+    if effects.reload_document {
+        reload.request(true, doc.path(), tx);
+    }
+    effects.quit
 }
 
 fn spawn_input_task(tx: UnboundedSender<RuntimeEvent>) -> tokio::task::JoinHandle<()> {

@@ -377,7 +377,7 @@ impl ActiveArgument<'_> {
 
     fn enum_values(self) -> &'static [&'static str] {
         match self.arg.hint {
-            ArgHint::Enum(values) => values(),
+            ArgHint::Enum(values) => values,
             ArgHint::None => &[],
         }
     }

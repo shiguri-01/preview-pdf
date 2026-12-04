@@ -56,11 +56,44 @@ pub enum Overlay {
     Palette(Box<PaletteSession>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ViewerEffect {
-    Redraw,
-    ReloadDocument,
-    Quit,
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ViewerEffects {
+    pub redraw: bool,
+    pub reload_document: bool,
+    pub quit: bool,
+}
+
+impl ViewerEffects {
+    pub const NONE: Self = Self {
+        redraw: false,
+        reload_document: false,
+        quit: false,
+    };
+    pub const REDRAW: Self = Self {
+        redraw: true,
+        reload_document: false,
+        quit: false,
+    };
+    pub const RELOAD: Self = Self {
+        redraw: false,
+        reload_document: true,
+        quit: false,
+    };
+    pub const QUIT: Self = Self {
+        redraw: false,
+        reload_document: false,
+        quit: true,
+    };
+
+    const fn redraw_if(changed: bool) -> Self {
+        if changed { Self::REDRAW } else { Self::NONE }
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.redraw |= other.redraw;
+        self.reload_document |= other.reload_document;
+        self.quit |= other.quit;
+    }
 }
 
 pub struct Viewer {
@@ -189,13 +222,25 @@ impl Viewer {
         }
     }
 
-    pub fn sync_overlay(&mut self, keymap: &Keymap) -> bool {
-        let Overlay::Palette(session) = &mut self.overlay else {
-            return false;
-        };
-        if session.kind() == PaletteKind::Outline {
-            let _ = self.outline.ensure_loaded(&self.doc);
+    fn read_view<'a>(&'a self, keymap: &'a Keymap) -> PaletteReadView<'a> {
+        PaletteReadView {
+            page_count: self.doc.page_count(),
+            viewport: &self.viewport,
+            search: &self.search,
+            history: &self.history,
+            outline: &self.outline,
+            keymap,
         }
+    }
+
+    fn with_palette_mut<R>(
+        &mut self,
+        keymap: &Keymap,
+        f: impl FnOnce(&mut PaletteSession, &PaletteReadView<'_>) -> R,
+    ) -> Option<R> {
+        let Overlay::Palette(session) = &mut self.overlay else {
+            return None;
+        };
         let read_view = PaletteReadView {
             page_count: self.doc.page_count(),
             viewport: &self.viewport,
@@ -204,7 +249,20 @@ impl Viewer {
             outline: &self.outline,
             keymap,
         };
-        session.sync_if_stale(&read_view, self.palette_data_revision)
+        Some(f(session, &read_view))
+    }
+
+    pub fn sync_overlay(&mut self, keymap: &Keymap) -> bool {
+        if let Overlay::Palette(session) = &self.overlay
+            && session.kind() == PaletteKind::Outline
+        {
+            let _ = self.outline.ensure_loaded(&self.doc);
+        }
+        let rev = self.palette_data_revision;
+        self.with_palette_mut(keymap, |session, read_view| {
+            session.sync_if_stale(read_view, rev)
+        })
+        .unwrap_or(false)
     }
 
     pub fn handle_key_event(
@@ -213,7 +271,7 @@ impl Viewer {
         resolver: &mut SequenceResolver,
         viewer_area: Rect,
         search_worker: Option<&mut SearchWorker>,
-    ) -> Vec<ViewerEffect> {
+    ) -> ViewerEffects {
         let ctx = self.key_context();
         match resolver.handle_key(key, &ctx) {
             KeyResolution::Dispatch(cmd) => {
@@ -227,28 +285,17 @@ impl Viewer {
                 resolver.reconcile(&next_ctx);
                 effects
             }
-            KeyResolution::Pending | KeyResolution::Cleared => vec![ViewerEffect::Redraw],
+            KeyResolution::Pending | KeyResolution::Cleared => ViewerEffects::REDRAW,
             KeyResolution::Unbound(raw_key) => {
-                let mut changed = false;
-                if let Overlay::Palette(session) = &mut self.overlay {
-                    let read_view = PaletteReadView {
-                        page_count: self.doc.page_count(),
-                        viewport: &self.viewport,
-                        search: &self.search,
-                        history: &self.history,
-                        outline: &self.outline,
-                        keymap: resolver.keymap(),
-                    };
-                    changed = session.handle_text_key(raw_key, &read_view);
-                    if changed {
-                        self.clear_notice();
-                    }
-                }
+                let changed = self
+                    .with_palette_mut(resolver.keymap(), |session, read_view| {
+                        session.handle_text_key(raw_key, read_view)
+                    })
+                    .unwrap_or(false);
                 if changed {
-                    vec![ViewerEffect::Redraw]
-                } else {
-                    Vec::new()
+                    self.clear_notice();
                 }
+                ViewerEffects::redraw_if(changed)
             }
         }
     }
@@ -312,17 +359,15 @@ impl Viewer {
         keymap: &Keymap,
         viewer_area: Rect,
         mut search_worker: Option<&mut SearchWorker>,
-    ) -> Vec<ViewerEffect> {
-        let mut effects = Vec::new();
-        let mut queue = vec![action];
+    ) -> ViewerEffects {
+        let mut effects = ViewerEffects::NONE;
+        let mut next = Some(action);
 
-        while let Some(current) = queue.pop() {
+        while let Some(current) = next.take() {
             match self.apply_single(current, keymap, viewer_area, search_worker.as_deref_mut()) {
                 Ok((step_effects, follow_up)) => {
-                    effects.extend(step_effects);
-                    if let Some(next) = follow_up {
-                        queue.push(next);
-                    }
+                    effects.merge(step_effects);
+                    next = follow_up;
                 }
                 Err(err) => {
                     let level = match err {
@@ -336,7 +381,7 @@ impl Viewer {
                         other => other.to_string(),
                     };
                     self.set_notice(NoticeKind::CommandFeedback, level, message);
-                    effects.push(ViewerEffect::Redraw);
+                    effects.redraw = true;
                 }
             }
         }
@@ -350,58 +395,46 @@ impl Viewer {
         keymap: &Keymap,
         viewer_area: Rect,
         search_worker: Option<&mut SearchWorker>,
-    ) -> AppResult<(Vec<ViewerEffect>, Option<Action>)> {
+    ) -> AppResult<(ViewerEffects, Option<Action>)> {
         match action {
             Action::SubmitSearch { query, matcher } => {
                 self.clear_notice();
                 self.search
                     .submit(search_worker, Arc::clone(&self.doc), query, matcher);
                 self.palette_data_revision += 1;
-                Ok((vec![ViewerEffect::Redraw], None))
+                Ok((ViewerEffects::REDRAW, None))
             }
             Action::JumpSearchResult { page } => {
                 self.clear_notice();
                 self.search.select_page(page);
                 let query = self.search.query().to_string();
                 let changed = self.navigate_to(page, NavCause::Search { query });
-                Ok((
-                    if changed {
-                        vec![ViewerEffect::Redraw]
-                    } else {
-                        Vec::new()
-                    },
-                    None,
-                ))
+                Ok((ViewerEffects::redraw_if(changed), None))
             }
             Action::JumpHistory { entry_id } => {
                 self.clear_notice();
-                if let Some(target) = self.history.jump_to(self.viewport.page, entry_id) {
-                    let changed = self.navigate_to(target, NavCause::HistoryMove);
-                    return Ok((
-                        if changed {
-                            vec![ViewerEffect::Redraw]
-                        } else {
-                            Vec::new()
-                        },
-                        None,
-                    ));
-                }
-                Ok((Vec::new(), None))
+                let changed = self
+                    .history
+                    .jump_to(self.viewport.page, entry_id)
+                    .is_some_and(|target| self.navigate_to(target, NavCause::HistoryMove));
+                Ok((ViewerEffects::redraw_if(changed), None))
             }
             Action::JumpOutline { page, title } => {
                 self.clear_notice();
                 let changed = self.navigate_to(page, NavCause::Outline { title });
-                Ok((
-                    if changed {
-                        vec![ViewerEffect::Redraw]
-                    } else {
-                        Vec::new()
-                    },
-                    None,
-                ))
+                Ok((ViewerEffects::redraw_if(changed), None))
             }
             Action::Command(cmd) => self.apply_command(cmd, keymap, viewer_area, search_worker),
         }
+    }
+
+    fn apply_zoom(&mut self, target: f32) -> ViewerEffects {
+        let changed = self.viewport.set_zoom(target);
+        if changed {
+            self.view_revision += 1;
+        }
+        self.clear_notice();
+        ViewerEffects::redraw_if(changed)
     }
 
     fn apply_command(
@@ -410,7 +443,7 @@ impl Viewer {
         keymap: &Keymap,
         viewer_area: Rect,
         search_worker: Option<&mut SearchWorker>,
-    ) -> AppResult<(Vec<ViewerEffect>, Option<Action>)> {
+    ) -> AppResult<(ViewerEffects, Option<Action>)> {
         if cmd.spec().requires_search && !self.search.is_active() {
             return Err(AppError::invalid_argument(format!(
                 "{} requires an active search",
@@ -425,7 +458,7 @@ impl Viewer {
                     .next_page(self.viewport.page, self.doc.page_count());
                 let changed = self.navigate_to(target, NavCause::Step);
                 self.clear_notice();
-                Ok((redraw_if(changed), None))
+                Ok((ViewerEffects::redraw_if(changed), None))
             }
             BoundCommand::PrevPage => {
                 let target = self
@@ -433,18 +466,18 @@ impl Viewer {
                     .prev_page(self.viewport.page, self.doc.page_count());
                 let changed = self.navigate_to(target, NavCause::Step);
                 self.clear_notice();
-                Ok((redraw_if(changed), None))
+                Ok((ViewerEffects::redraw_if(changed), None))
             }
             BoundCommand::FirstPage => {
                 let changed = self.navigate_to(PageIndex(0), NavCause::FirstPage);
                 self.clear_notice();
-                Ok((redraw_if(changed), None))
+                Ok((ViewerEffects::redraw_if(changed), None))
             }
             BoundCommand::LastPage => {
                 let last = PageIndex(self.doc.page_count().saturating_sub(1));
                 let changed = self.navigate_to(last, NavCause::LastPage);
                 self.clear_notice();
-                Ok((redraw_if(changed), None))
+                Ok((ViewerEffects::redraw_if(changed), None))
             }
             BoundCommand::GotoPage(page) => {
                 let page_count = self.doc.page_count();
@@ -453,7 +486,7 @@ impl Viewer {
                 }
                 let changed = self.navigate_to(page, NavCause::GotoPage);
                 self.clear_notice();
-                Ok((redraw_if(changed), None))
+                Ok((ViewerEffects::redraw_if(changed), None))
             }
             BoundCommand::SetZoom(value) => {
                 if !value.is_finite() || value <= 0.0 {
@@ -461,44 +494,18 @@ impl Viewer {
                         "zoom ratio must be a positive finite value",
                     ));
                 }
-                let changed = self.viewport.set_zoom(value);
-                if changed {
-                    self.view_revision += 1;
-                }
-                self.clear_notice();
-                Ok((redraw_if(changed), None))
+                Ok((self.apply_zoom(value), None))
             }
-            BoundCommand::ZoomIn => {
-                let next = next_zoom_step(self.viewport.zoom);
-                let changed = self.viewport.set_zoom(next);
-                if changed {
-                    self.view_revision += 1;
-                }
-                self.clear_notice();
-                Ok((redraw_if(changed), None))
-            }
+            BoundCommand::ZoomIn => Ok((self.apply_zoom(next_zoom_step(self.viewport.zoom)), None)),
             BoundCommand::ZoomOut => {
-                let prev = prev_zoom_step(self.viewport.zoom);
-                let changed = self.viewport.set_zoom(prev);
-                if changed {
-                    self.view_revision += 1;
-                }
-                self.clear_notice();
-                Ok((redraw_if(changed), None))
+                Ok((self.apply_zoom(prev_zoom_step(self.viewport.zoom)), None))
             }
-            BoundCommand::ZoomReset => {
-                let changed = self.viewport.set_zoom(1.0);
-                if changed {
-                    self.view_revision += 1;
-                }
-                self.clear_notice();
-                Ok((redraw_if(changed), None))
-            }
+            BoundCommand::ZoomReset => Ok((self.apply_zoom(1.0), None)),
             BoundCommand::Pan { direction, amount } => {
                 self.clear_notice();
                 if self.viewport.zoom <= 1.0 {
                     self.viewport.pan = PanOffset::default();
-                    return Ok((Vec::new(), None));
+                    return Ok((ViewerEffects::NONE, None));
                 }
                 let cells = match amount {
                     PanAmount::DefaultStep => {
@@ -522,7 +529,7 @@ impl Viewer {
                     }
                 }
                 self.view_revision += 1;
-                Ok((vec![ViewerEffect::Redraw], None))
+                Ok((ViewerEffects::REDRAW, None))
             }
             BoundCommand::LayoutSingle => {
                 self.clear_notice();
@@ -533,7 +540,7 @@ impl Viewer {
                     self.view_revision += 1;
                     self.palette_data_revision += 1;
                 }
-                Ok((redraw_if(changed), None))
+                Ok((ViewerEffects::redraw_if(changed), None))
             }
             BoundCommand::LayoutSpread { direction, cover } => {
                 self.clear_notice();
@@ -562,39 +569,31 @@ impl Viewer {
                     self.view_revision += 1;
                     self.palette_data_revision += 1;
                 }
-                Ok((redraw_if(changed), None))
+                Ok((ViewerEffects::redraw_if(changed), None))
             }
             BoundCommand::OpenPalette { kind, options } => {
                 self.open_palette(kind, options, keymap)?;
-                Ok((vec![ViewerEffect::Redraw], None))
+                Ok((ViewerEffects::REDRAW, None))
             }
             BoundCommand::ClosePalette => {
                 self.overlay = Overlay::None;
                 self.clear_notice();
-                Ok((vec![ViewerEffect::Redraw], None))
+                Ok((ViewerEffects::REDRAW, None))
             }
             BoundCommand::PaletteSubmit => {
                 let Overlay::Palette(session) = &self.overlay else {
-                    return Ok((Vec::new(), None));
+                    return Ok((ViewerEffects::NONE, None));
                 };
-                let read_view = PaletteReadView {
-                    page_count: self.doc.page_count(),
-                    viewport: &self.viewport,
-                    search: &self.search,
-                    history: &self.history,
-                    outline: &self.outline,
-                    keymap,
-                };
-                let effect = session.submit(&read_view)?;
+                let effect = session.submit(&self.read_view(keymap))?;
                 match effect {
                     PaletteSubmitEffect::Close => {
                         self.overlay = Overlay::None;
                         self.clear_notice();
-                        Ok((vec![ViewerEffect::Redraw], None))
+                        Ok((ViewerEffects::REDRAW, None))
                     }
                     PaletteSubmitEffect::Reopen { kind, options } => {
                         self.open_palette(kind, options, keymap)?;
-                        Ok((vec![ViewerEffect::Redraw], None))
+                        Ok((ViewerEffects::REDRAW, None))
                     }
                     PaletteSubmitEffect::Dispatch {
                         action,
@@ -605,85 +604,62 @@ impl Viewer {
                         }
                         self.overlay = Overlay::None;
                         self.clear_notice();
-                        Ok((vec![ViewerEffect::Redraw], Some(action)))
+                        Ok((ViewerEffects::REDRAW, Some(action)))
                     }
                 }
             }
             BoundCommand::PaletteComplete => {
-                let Overlay::Palette(session) = &mut self.overlay else {
-                    return Ok((Vec::new(), None));
-                };
-                let read_view = PaletteReadView {
-                    page_count: self.doc.page_count(),
-                    viewport: &self.viewport,
-                    search: &self.search,
-                    history: &self.history,
-                    outline: &self.outline,
-                    keymap,
-                };
-                let changed = session.complete(&read_view);
-                Ok((redraw_if(changed), None))
+                let changed = self
+                    .with_palette_mut(keymap, |session, read_view| session.complete(read_view))
+                    .unwrap_or(false);
+                Ok((ViewerEffects::redraw_if(changed), None))
             }
             BoundCommand::PaletteSelectNext | BoundCommand::PaletteSelectPrev => {
                 let forward = matches!(cmd, BoundCommand::PaletteSelectNext);
-                let Overlay::Palette(session) = &mut self.overlay else {
-                    return Ok((Vec::new(), None));
-                };
-                let read_view = PaletteReadView {
-                    page_count: self.doc.page_count(),
-                    viewport: &self.viewport,
-                    search: &self.search,
-                    history: &self.history,
-                    outline: &self.outline,
-                    keymap,
-                };
-                let changed = if forward {
-                    session.select_next(&read_view)
-                } else {
-                    session.select_prev(&read_view)
-                };
-                Ok((redraw_if(changed), None))
+                let changed = self
+                    .with_palette_mut(keymap, |session, read_view| {
+                        if forward {
+                            session.select_next(read_view)
+                        } else {
+                            session.select_prev(read_view)
+                        }
+                    })
+                    .unwrap_or(false);
+                Ok((ViewerEffects::redraw_if(changed), None))
             }
             BoundCommand::PaletteInputHistoryOlder | BoundCommand::PaletteInputHistoryNewer => {
                 let older = matches!(cmd, BoundCommand::PaletteInputHistoryOlder);
-                let Overlay::Palette(session) = &mut self.overlay else {
-                    return Ok((Vec::new(), None));
-                };
-                let read_view = PaletteReadView {
-                    page_count: self.doc.page_count(),
-                    viewport: &self.viewport,
-                    search: &self.search,
-                    history: &self.history,
-                    outline: &self.outline,
-                    keymap,
-                };
-                let changed = session.recall_history(older, &read_view);
-                Ok((redraw_if(changed), None))
+                let changed = self
+                    .with_palette_mut(keymap, |session, read_view| {
+                        session.recall_history(older, read_view)
+                    })
+                    .unwrap_or(false);
+                Ok((ViewerEffects::redraw_if(changed), None))
             }
             BoundCommand::OpenHelp => {
                 // Replacing `overlay` atomically guarantees Help and Palette never coexist.
                 self.overlay = Overlay::Help { scroll: 0 };
                 self.clear_notice();
-                Ok((vec![ViewerEffect::Redraw], None))
+                Ok((ViewerEffects::REDRAW, None))
             }
             BoundCommand::CloseHelp => {
                 self.overlay = Overlay::None;
                 self.clear_notice();
-                Ok((vec![ViewerEffect::Redraw], None))
+                Ok((ViewerEffects::REDRAW, None))
             }
             BoundCommand::HelpScrollDown => {
                 if let Overlay::Help { scroll } = &mut self.overlay {
                     *scroll = scroll.saturating_add(1);
-                    return Ok((vec![ViewerEffect::Redraw], None));
+                    return Ok((ViewerEffects::REDRAW, None));
                 }
-                Ok((Vec::new(), None))
+                Ok((ViewerEffects::NONE, None))
             }
             BoundCommand::HelpScrollUp => {
                 if let Overlay::Help { scroll } = &mut self.overlay {
                     *scroll = scroll.saturating_sub(1);
-                    return Ok((vec![ViewerEffect::Redraw], None));
+                    return Ok((ViewerEffects::REDRAW, None));
                 }
-                Ok((Vec::new(), None))
+                Ok((ViewerEffects::NONE, None))
             }
             BoundCommand::OpenSearch => {
                 let initial_input = self.search.query().to_string();
@@ -696,7 +672,7 @@ impl Viewer {
                     },
                     keymap,
                 )?;
-                Ok((vec![ViewerEffect::Redraw], None))
+                Ok((ViewerEffects::REDRAW, None))
             }
             BoundCommand::OpenSearchResults => {
                 self.open_palette(
@@ -704,7 +680,7 @@ impl Viewer {
                     PaletteOpenOptions::default(),
                     keymap,
                 )?;
-                Ok((vec![ViewerEffect::Redraw], None))
+                Ok((ViewerEffects::REDRAW, None))
             }
             BoundCommand::NextSearchHit | BoundCommand::PrevSearchHit => {
                 let forward = matches!(cmd, BoundCommand::NextSearchHit);
@@ -713,7 +689,7 @@ impl Viewer {
                         let query = self.search.query().to_string();
                         self.navigate_to(page, NavCause::Search { query });
                         self.clear_notice();
-                        Ok((vec![ViewerEffect::Redraw], None))
+                        Ok((ViewerEffects::REDRAW, None))
                     }
                     Err(SearchNotice::Searching) => {
                         self.set_notice(
@@ -721,46 +697,46 @@ impl Viewer {
                             NoticeLevel::Warning,
                             "searching...",
                         );
-                        Ok((vec![ViewerEffect::Redraw], None))
+                        Ok((ViewerEffects::REDRAW, None))
                     }
-                    Err(_) => Ok((Vec::new(), None)),
+                    Err(_) => Ok((ViewerEffects::NONE, None)),
                 }
             }
             BoundCommand::CancelSearch => {
                 let canceled = self.search.cancel(search_worker);
                 self.clear_notice();
                 self.palette_data_revision += 1;
-                Ok((redraw_if(canceled), None))
+                Ok((ViewerEffects::redraw_if(canceled), None))
             }
             BoundCommand::HistoryBack => {
                 self.clear_notice();
                 let Some(target) = self.history.back(self.viewport.page) else {
-                    return Ok((Vec::new(), None));
+                    return Ok((ViewerEffects::NONE, None));
                 };
                 let changed = self.navigate_to(target, NavCause::HistoryMove);
                 self.palette_data_revision += 1;
-                Ok((redraw_if(changed), None))
+                Ok((ViewerEffects::redraw_if(changed), None))
             }
             BoundCommand::HistoryForward => {
                 self.clear_notice();
                 let Some(target) = self.history.forward(self.viewport.page) else {
-                    return Ok((Vec::new(), None));
+                    return Ok((ViewerEffects::NONE, None));
                 };
                 let changed = self.navigate_to(target, NavCause::HistoryMove);
                 self.palette_data_revision += 1;
-                Ok((redraw_if(changed), None))
+                Ok((ViewerEffects::redraw_if(changed), None))
             }
             BoundCommand::OpenHistory => {
                 self.open_palette(PaletteKind::History, PaletteOpenOptions::default(), keymap)?;
-                Ok((vec![ViewerEffect::Redraw], None))
+                Ok((ViewerEffects::REDRAW, None))
             }
             BoundCommand::OpenOutline => {
                 self.outline.ensure_loaded(&self.doc)?;
                 self.open_palette(PaletteKind::Outline, PaletteOpenOptions::default(), keymap)?;
-                Ok((vec![ViewerEffect::Redraw], None))
+                Ok((ViewerEffects::REDRAW, None))
             }
-            BoundCommand::ReloadDocument => Ok((vec![ViewerEffect::ReloadDocument], None)),
-            BoundCommand::Quit => Ok((vec![ViewerEffect::Quit], None)),
+            BoundCommand::ReloadDocument => Ok((ViewerEffects::RELOAD, None)),
+            BoundCommand::Quit => Ok((ViewerEffects::QUIT, None)),
         }
     }
 
@@ -780,14 +756,7 @@ impl Viewer {
             self.outline.ensure_loaded(&self.doc)?;
         }
         let history_entries = self.input_history.snapshot_for(kind);
-        let read_view = PaletteReadView {
-            page_count: self.doc.page_count(),
-            viewport: &self.viewport,
-            search: &self.search,
-            history: &self.history,
-            outline: &self.outline,
-            keymap,
-        };
+        let read_view = self.read_view(keymap);
         let session = PaletteSession::open(
             kind,
             options,
@@ -815,13 +784,5 @@ impl Viewer {
         self.clear_render_notices();
         self.view_revision += 1;
         true
-    }
-}
-
-fn redraw_if(changed: bool) -> Vec<ViewerEffect> {
-    if changed {
-        vec![ViewerEffect::Redraw]
-    } else {
-        Vec::new()
     }
 }

@@ -100,7 +100,7 @@ pub struct PerfScenarioParameters {
     pub idle_duration_ms: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum PerfScenarioId {
     ColdFirstPage,
@@ -168,17 +168,8 @@ impl FromStr for PerfScenarioId {
     type Err = AppError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "cold-first-page" => Ok(Self::ColdFirstPage),
-            "steady-next-page" => Ok(Self::SteadyNextPage),
-            "steady-prev-page" => Ok(Self::SteadyPrevPage),
-            "rapid-next-page" => Ok(Self::RapidNextPage),
-            "zoom-step" => Ok(Self::ZoomStep),
-            "idle-settled-redraw" => Ok(Self::IdleSettledRedraw),
-            _ => Err(AppError::invalid_argument(format!(
-                "unknown perf scenario: {value}"
-            ))),
-        }
+        <Self as clap::ValueEnum>::from_str(value, false)
+            .map_err(|_| AppError::invalid_argument(format!("unknown perf scenario: {value}")))
     }
 }
 

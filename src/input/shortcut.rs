@@ -1,5 +1,3 @@
-use std::fmt;
-
 use crossterm::event::{KeyCode, KeyModifiers};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,29 +11,22 @@ pub enum ShortcutKeyError {
     UnsupportedModifiers,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
 pub enum ShortcutParseError {
+    #[error("key sequence must not be empty")]
     Empty,
+    #[error("unterminated angle key")]
     UnterminatedAngle,
+    #[error("angle key must not be empty")]
     EmptyAngle,
+    #[error("unknown key modifier: {0}")]
     UnknownModifier(String),
+    #[error("duplicate key modifier: {0}")]
     DuplicateModifier(String),
+    #[error("unknown key name: {0}")]
     UnknownKey(String),
+    #[error("unsupported key modifiers")]
     UnsupportedModifiers,
-}
-
-impl fmt::Display for ShortcutParseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Empty => write!(f, "key sequence must not be empty"),
-            Self::UnterminatedAngle => write!(f, "unterminated angle key"),
-            Self::EmptyAngle => write!(f, "angle key must not be empty"),
-            Self::UnknownModifier(value) => write!(f, "unknown key modifier: {value}"),
-            Self::DuplicateModifier(value) => write!(f, "duplicate key modifier: {value}"),
-            Self::UnknownKey(value) => write!(f, "unknown key name: {value}"),
-            Self::UnsupportedModifiers => write!(f, "unsupported key modifiers"),
-        }
-    }
 }
 
 impl ShortcutKey {

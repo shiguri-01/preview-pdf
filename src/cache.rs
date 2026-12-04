@@ -278,29 +278,16 @@ where
     }
 
     fn pop_lru_unprotected(&mut self, protected: &[K]) -> bool {
-        let mut protected_entries = Vec::new();
-        loop {
-            match self.entries.pop_lru() {
-                Some((key, entry)) if protected.contains(&key) => {
-                    protected_entries.push((key, entry));
-                }
-                Some((_key, entry)) => {
-                    for (protected_key, protected_entry) in protected_entries.into_iter().rev() {
-                        let _ = self.entries.push(protected_key.clone(), protected_entry);
-                        let _ = self.entries.demote(&protected_key);
-                    }
-                    self.memory_bytes = self.memory_bytes.saturating_sub(entry.cost_bytes);
-                    return true;
-                }
-                None => {
-                    for (protected_key, protected_entry) in protected_entries.into_iter().rev() {
-                        let _ = self.entries.push(protected_key.clone(), protected_entry);
-                        let _ = self.entries.demote(&protected_key);
-                    }
-                    return false;
-                }
-            }
-        }
+        let Some(victim) = self
+            .entries
+            .iter()
+            .rev()
+            .find(|(key, _)| !protected.contains(key))
+            .map(|(key, _)| key.clone())
+        else {
+            return false;
+        };
+        self.pop_entry(&victim)
     }
 
     fn pop_entry(&mut self, key: &K) -> bool {

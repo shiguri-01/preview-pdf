@@ -447,19 +447,9 @@ fn build_loading_message(label: &str, width: usize) -> String {
         return String::new();
     }
 
-    let message = format!("Loading {label}");
-    let (text, text_width) = message.unicode_truncate(width);
-    let left_padding = width.saturating_sub(text_width) / 2;
-    let right_padding = width
-        .saturating_sub(text_width)
-        .saturating_sub(left_padding);
-
-    format!(
-        "{}{}{}",
-        " ".repeat(left_padding),
-        text,
-        " ".repeat(right_padding)
-    )
+    format!("Loading {label}")
+        .unicode_pad(width, unicode_truncate::Alignment::Center, true)
+        .into_owned()
 }
 
 struct PaletteInputLineLayout {

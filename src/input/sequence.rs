@@ -10,11 +10,15 @@ use super::shortcut::{ShortcutKey, format_shortcut_key};
 
 pub const DEFAULT_SEQUENCE_TIMEOUT: Duration = Duration::from_millis(1000);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SequenceRegistrationError {
+    #[error("key sequence must not be empty")]
     EmptySequence,
+    #[error("<esc> cannot be used inside multi-key bindings")]
     ReservedKeyInSequence,
+    #[error("count key binding suffix must not be a digit")]
     InvalidNumericSuffix,
+    #[error("shifted character bindings must use the resulting character")]
     ShiftCharBindingUnsupported,
 }
 

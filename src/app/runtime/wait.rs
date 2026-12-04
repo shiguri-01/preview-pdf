@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use tokio::sync::mpsc::{UnboundedReceiver, error::TryRecvError};
+use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time;
 
 use crate::event::DomainEvent;
@@ -37,6 +37,7 @@ pub(in crate::app) async fn wait_next_event(
     let presenter_pending = presenter.has_pending_work();
     let extension_worker_available =
         !extension_worker_rx.is_closed() || !extension_worker_rx.is_empty();
+    let mut extension_events = Vec::new();
     tokio::select! {
         maybe_event = event_rx.recv() => {
             match maybe_event {
@@ -50,10 +51,11 @@ pub(in crate::app) async fn wait_next_event(
                 None => RuntimeEvent::Closed,
             }
         },
-        maybe_extension = extension_worker_rx.recv(), if extension_worker_available => {
-            match maybe_extension {
-                Some(event) => RuntimeEvent::Event(DomainEvent::ExtensionWorker(drain_extension_worker_batch(extension_worker_rx, event))),
-                None => RuntimeEvent::Event(DomainEvent::Wake),
+        count = extension_worker_rx.recv_many(&mut extension_events, EXTENSION_WORKER_BATCH_LIMIT), if extension_worker_available => {
+            if count == 0 {
+                RuntimeEvent::Event(DomainEvent::Wake)
+            } else {
+                RuntimeEvent::Event(DomainEvent::ExtensionWorker(extension_events))
             }
         },
         maybe_presenter = presenter.recv_background_event(), if presenter_pending => {
@@ -72,21 +74,6 @@ pub(in crate::app) async fn wait_next_event(
             RuntimeEvent::Event(DomainEvent::Wake)
         }
     }
-}
-
-fn drain_extension_worker_batch(
-    extension_worker_rx: &mut UnboundedReceiver<ExtensionWorkerEvent>,
-    first: ExtensionWorkerEvent,
-) -> Vec<ExtensionWorkerEvent> {
-    let mut events = Vec::with_capacity(EXTENSION_WORKER_BATCH_LIMIT.min(8));
-    events.push(first);
-    while events.len() < EXTENSION_WORKER_BATCH_LIMIT {
-        match extension_worker_rx.try_recv() {
-            Ok(event) => events.push(event),
-            Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
-        }
-    }
-    events
 }
 
 #[cfg(test)]

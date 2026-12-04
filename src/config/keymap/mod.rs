@@ -313,18 +313,7 @@ fn validate_numeric_suffix(suffix: ShortcutKey) -> AppResult<()> {
 }
 
 fn key_registration_error(err: SequenceRegistrationError) -> AppError {
-    AppError::invalid_argument(match err {
-        SequenceRegistrationError::EmptySequence => "key sequence must not be empty",
-        SequenceRegistrationError::ReservedKeyInSequence => {
-            "<esc> cannot be used inside multi-key bindings"
-        }
-        SequenceRegistrationError::InvalidNumericSuffix => {
-            "count key binding suffix must not be a digit"
-        }
-        SequenceRegistrationError::ShiftCharBindingUnsupported => {
-            "shifted character bindings must use the resulting character"
-        }
-    })
+    AppError::invalid_argument(err.to_string())
 }
 
 #[cfg(test)]

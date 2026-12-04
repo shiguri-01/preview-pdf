@@ -14,17 +14,14 @@ use crate::config::AppOptions;
 use crate::error::{AppError, AppResult};
 use crate::perf::{PerfScenarioId, PerfSuiteConfig, run_suite, write_report};
 
-#[cfg_attr(test, allow(dead_code))]
 pub(crate) async fn try_run() -> Option<i32> {
     let mut args = std::env::args_os();
     let _bin = args.next();
     let command = args.next()?;
-    let rest: Vec<OsString> = args.collect();
 
     if command == "tui-dump" {
-        let mut argv = Vec::with_capacity(rest.len() + 1);
-        argv.push(OsString::from("pvf tui-dump"));
-        argv.extend(rest);
+        let mut argv = vec![OsString::from("pvf tui-dump")];
+        argv.extend(args);
         let cli = TuiDumpCli::parse_from(argv);
         return Some(match run_tui_dump(cli).await {
             Ok(()) => 0,
@@ -36,9 +33,8 @@ pub(crate) async fn try_run() -> Option<i32> {
     }
 
     if command == "perf" {
-        let mut argv = Vec::with_capacity(rest.len() + 1);
-        argv.push(OsString::from("pvf perf"));
-        argv.extend(rest);
+        let mut argv = vec![OsString::from("pvf perf")];
+        argv.extend(args);
         let args = PerfCli::parse_from(argv);
         return Some(run_perf(args).await);
     }

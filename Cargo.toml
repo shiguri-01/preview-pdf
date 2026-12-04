@@ -8,7 +8,7 @@ repository = "https://github.com/shiguri-01/preview-pdf"
 readme = "README.md"
 keywords = ["pdf", "terminal", "tui", "viewer", "cli"]
 categories = ["command-line-utilities"]
-exclude = ["/.agents", "/.github", "/clippy.toml", "/mise.toml"]
+exclude = ["/.agents", "/.github", "/benches", "/clippy.toml", "/mise.toml"]
 
 [[bin]]
 name = "pvf"
@@ -40,9 +40,6 @@ futures-util = "0.3.31"
 unicode-width = "0.2.2"
 unicode-segmentation = "1.12.0"
 unicode-truncate = "2.0.1"
-
-[dev-dependencies]
-serde_json = "1.0.145"
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -1,3 +1,4 @@
+#[cfg(any(test, feature = "dev-tools"))]
 use tokio::sync::mpsc::UnboundedSender;
 
 #[cfg(any(test, feature = "dev-tools"))]
@@ -5,10 +6,12 @@ use crate::command::{CommandInvocationSource, CommandRequest};
 #[cfg(any(test, feature = "dev-tools"))]
 use crate::error::AppError;
 use crate::error::AppResult;
+#[cfg(any(test, feature = "dev-tools"))]
 use crate::event::DomainEvent;
 #[cfg(any(test, feature = "dev-tools"))]
 use crate::metrics::PerfStats;
 
+#[cfg(any(test, feature = "dev-tools"))]
 use super::state::{Mode, Notice};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +23,7 @@ pub(crate) enum RuntimeMode {
     Headless,
 }
 
+#[cfg(any(test, feature = "dev-tools"))]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RuntimeObservation {
     pub(crate) page_count: usize,
@@ -40,10 +44,10 @@ pub(crate) struct RuntimeObservation {
     pub(crate) system_idle: bool,
 }
 
+#[cfg(any(test, feature = "dev-tools"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RuntimeDriverDecision {
     Continue,
-    #[cfg(any(test, feature = "dev-tools"))]
     Finish,
 }
 
@@ -57,6 +61,7 @@ pub(crate) struct RuntimeMetricsSnapshot {
 pub(crate) trait RuntimeDriver {
     type Output;
 
+    #[cfg(any(test, feature = "dev-tools"))]
     fn on_iteration(
         &mut self,
         observation: &RuntimeObservation,
@@ -73,29 +78,27 @@ pub(crate) trait RuntimeDriver {
     fn on_break(&mut self) -> AppResult<Self::Output>;
 }
 
+#[cfg(any(test, feature = "dev-tools"))]
 pub(crate) struct RuntimeDriverHandle<'a> {
-    #[cfg_attr(not(any(test, feature = "dev-tools")), allow(dead_code))]
     event_tx: &'a UnboundedSender<DomainEvent>,
 }
 
+#[cfg(any(test, feature = "dev-tools"))]
 impl<'a> RuntimeDriverHandle<'a> {
     pub(crate) fn new(event_tx: &'a UnboundedSender<DomainEvent>) -> Self {
         Self { event_tx }
     }
 
-    #[cfg(any(test, feature = "dev-tools"))]
     pub(crate) fn enqueue_event(&mut self, event: DomainEvent) -> AppResult<()> {
         self.event_tx
             .send(event)
             .map_err(|_| AppError::unsupported("runtime event channel closed"))
     }
 
-    #[cfg(any(test, feature = "dev-tools"))]
     pub(crate) fn enqueue_command(&mut self, request: CommandRequest) -> AppResult<()> {
         self.enqueue_event(DomainEvent::Command(request))
     }
 
-    #[cfg(any(test, feature = "dev-tools"))]
     pub(crate) fn enqueue_commands(
         &mut self,
         requests: impl IntoIterator<Item = CommandRequest>,
@@ -113,6 +116,7 @@ pub(crate) struct InteractiveRuntimeDriver;
 impl RuntimeDriver for InteractiveRuntimeDriver {
     type Output = ();
 
+    #[cfg(any(test, feature = "dev-tools"))]
     fn on_iteration(
         &mut self,
         _observation: &RuntimeObservation,

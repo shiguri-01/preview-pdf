@@ -12,11 +12,10 @@ use super::runtime::{
     ActiveDocument, AppRuntime, IterationStep, RestoringSession, RuntimeControl,
     RuntimeEventSources, wait_next_event,
 };
+use super::runtime_driver::{InteractiveRuntimeDriver, RuntimeDriver, RuntimeMode};
 #[cfg(any(test, feature = "dev-tools"))]
-use super::runtime_driver::RuntimeMetricsSnapshot;
 use super::runtime_driver::{
-    InteractiveRuntimeDriver, RuntimeDriver, RuntimeDriverDecision, RuntimeDriverHandle,
-    RuntimeMode, RuntimeObservation,
+    RuntimeDriverDecision, RuntimeDriverHandle, RuntimeMetricsSnapshot, RuntimeObservation,
 };
 use super::scale::select_input_poll_timeout;
 use super::terminal_session::{InteractiveTerminalSession, TerminalSession, TerminalSurface};
@@ -104,13 +103,15 @@ impl App {
     {
         loop {
             let step = self.process_runtime_iteration(runtime, document.backend.as_ref())?;
-            let observation = self.driver_observation(runtime, &step);
-            let mut handle = RuntimeDriverHandle::new(&runtime.event_tx);
-            match driver.on_iteration(&observation, &mut handle)? {
-                RuntimeDriverDecision::Continue => {}
-                #[cfg(any(test, feature = "dev-tools"))]
-                RuntimeDriverDecision::Finish => {
-                    return driver.on_finish(observation, self.driver_metrics_snapshot());
+            #[cfg(any(test, feature = "dev-tools"))]
+            {
+                let observation = self.driver_observation(runtime, &step);
+                let mut handle = RuntimeDriverHandle::new(&runtime.event_tx);
+                match driver.on_iteration(&observation, &mut handle)? {
+                    RuntimeDriverDecision::Continue => {}
+                    RuntimeDriverDecision::Finish => {
+                        return driver.on_finish(observation, self.driver_metrics_snapshot());
+                    }
                 }
             }
 
@@ -124,6 +125,7 @@ impl App {
         }
     }
 
+    #[cfg(any(test, feature = "dev-tools"))]
     fn driver_observation<S>(
         &self,
         runtime: &AppRuntime<S>,
@@ -297,6 +299,7 @@ impl App {
         );
 
         IterationStep {
+            #[cfg(any(test, feature = "dev-tools"))]
             page_count: backend.page_count(),
             current_scale: current_view.current_scale,
             visible_pages: current_view.visible_pages,

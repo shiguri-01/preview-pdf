@@ -34,7 +34,7 @@ Keep the reader's terminal experience central when adding or changing features:
   bug-history naming (`preserve_existing`, `legacy`, `still`, `no_longer`, etc.).
 - Bug-fix flow:
   1. Reproduce the failure first at an observable boundary (a failing
-     `tui_scenarios` / CLI / contract test, or `tui_dump` output) before
+     `tui_scenarios` / CLI / contract test, or `tui-dump` output) before
      editing production code.
   2. Prefer making the bug impossible via types or clippy lints, or folding the
      case into an existing spec/invariant test, rather than adding a one-off

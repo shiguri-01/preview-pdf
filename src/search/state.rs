@@ -47,6 +47,7 @@ impl SearchRuntime {
         self.state.open_palette()
     }
 
+    #[cfg(any(test, feature = "dev-tools"))]
     pub fn is_in_progress(&self) -> bool {
         self.state.in_progress
     }

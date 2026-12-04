@@ -83,9 +83,3 @@ development tools:
 ```bash
 mise install
 ```
-
-With mise activated in your shell, run commands as usual in the project directory.
-
-```bash
-cargo test
-```

@@ -59,6 +59,18 @@ impl GraphicsContext {
         }
     }
 
+    #[cfg(test)]
+    pub fn headless_for_protocol(protocol_type: ProtocolType) -> Self {
+        let mut picker = Picker::halfblocks();
+        picker.set_protocol_type(protocol_type);
+        let cell_px = (picker.font_size().width, picker.font_size().height);
+        Self {
+            picker,
+            protocol_type,
+            cell_px,
+        }
+    }
+
     pub fn picker_for_quality(&self, preview: bool) -> Picker {
         if !preview || self.protocol_type == ProtocolType::Halfblocks {
             return self.picker.clone();
@@ -144,6 +156,15 @@ impl GraphicsBlitter {
         self.last_drawn_keys = [None, None];
         self.last_drawn_areas = [None, None];
         self.image_occluded_last_frame = false;
+    }
+
+    pub fn preserve_drawn_slots(&self, frame: &mut Frame<'_>, bounds: Rect) {
+        for area in self.last_drawn_areas.iter().flatten() {
+            let clipped = area.intersection(bounds);
+            if clipped.width > 0 && clipped.height > 0 {
+                preserve_terminal_area(frame, clipped);
+            }
+        }
     }
 
     pub fn clear_vacated_slots(&mut self, frame: &mut Frame<'_>, active_slots: usize) {

@@ -39,7 +39,7 @@ impl InteractiveTerminal {
             return Err(err);
         }
         let backend = CrosstermBackend::new(stdout);
-        let terminal = match Terminal::new(backend) {
+        let mut terminal = match Terminal::new(backend) {
             Ok(t) => t,
             Err(err) => {
                 let mut stdout = io::stdout();
@@ -48,6 +48,11 @@ impl InteractiveTerminal {
                 return Err(err);
             }
         };
+        if let Err(err) = terminal.clear() {
+            let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+            let _ = disable_raw_mode();
+            return Err(err);
+        }
         Ok(Self {
             terminal,
             active: true,

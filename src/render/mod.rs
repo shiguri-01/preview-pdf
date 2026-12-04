@@ -350,6 +350,17 @@ impl RenderEngine {
         prepared: &PreparedScene,
         occluded: bool,
     ) {
+        if occluded {
+            self.blitter.preserve_drawn_slots(frame, viewer_area);
+            self.blitter.image_occluded_last_frame = true;
+            return;
+        }
+
+        let force_redraw = self.blitter.image_occluded_last_frame;
+        let preserve_stable = true;
+        if force_redraw && viewer_area.width > 0 && viewer_area.height > 0 {
+            frame.render_widget(Clear, viewer_area);
+        }
         for rect in &prepared.scene.clear_rects {
             if rect.width > 0 && rect.height > 0 {
                 frame.render_widget(Clear, *rect);
@@ -357,9 +368,6 @@ impl RenderEngine {
         }
         self.blitter
             .clear_vacated_slots(frame, prepared.scene.slots.len());
-
-        let force_redraw = self.blitter.image_occluded_last_frame && !occluded;
-        let preserve_stable = !occluded;
         let mut any_drew = false;
         let mut loading_target = None;
 
@@ -429,19 +437,17 @@ impl RenderEngine {
         if any_drew {
             self.has_ever_drawn_image = true;
         }
-        self.blitter.image_occluded_last_frame = occluded;
+        self.blitter.image_occluded_last_frame = false;
 
-        if !occluded {
-            if prepared.any_failed {
-                draw_error_overlay(
-                    frame,
-                    viewer_area,
-                    &prepared.scene.visible_pages.format_target(),
-                );
-            } else if prepared.any_pending && !any_drew {
-                let label = prepared.scene.visible_pages.format_target();
-                draw_loading_overlay(frame, viewer_area, &label);
-            }
+        if prepared.any_failed {
+            draw_error_overlay(
+                frame,
+                viewer_area,
+                &prepared.scene.visible_pages.format_target(),
+            );
+        } else if prepared.any_pending && !any_drew {
+            let label = prepared.scene.visible_pages.format_target();
+            draw_loading_overlay(frame, viewer_area, &label);
         }
     }
 
@@ -672,4 +678,203 @@ fn hash_encode_key(key: &SlotEncodeKey) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     key.hash(&mut h);
     h.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::convert::Infallible;
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    use ratatui::Terminal;
+    use ratatui::backend::{Backend, ClearType, TestBackend, WindowSize};
+    use ratatui::buffer::Cell;
+    use ratatui::layout::{Position, Rect, Size};
+    use ratatui::widgets::{Clear, Paragraph};
+    use ratatui_image::picker::ProtocolType;
+
+    use crate::config::AppConfig;
+    use crate::pdf::test_support::doc_from_text_pages;
+    use crate::terminal::GraphicsContext;
+    use crate::viewer::Viewer;
+
+    use super::RenderEngine;
+    use super::pool::{EncodeComplete, RasterComplete, RenderWorkerSink};
+
+    struct RecordingBackend {
+        inner: TestBackend,
+        emitted: Vec<(u16, u16, String)>,
+    }
+
+    impl RecordingBackend {
+        fn new(width: u16, height: u16) -> Self {
+            Self {
+                inner: TestBackend::new(width, height),
+                emitted: Vec::new(),
+            }
+        }
+    }
+
+    impl Backend for RecordingBackend {
+        type Error = Infallible;
+
+        fn draw<'a, I>(&mut self, content: I) -> Result<(), Self::Error>
+        where
+            I: Iterator<Item = (u16, u16, &'a Cell)>,
+        {
+            self.emitted.clear();
+            let collected: Vec<(u16, u16, &'a Cell)> = content.collect();
+            for (x, y, cell) in &collected {
+                self.emitted.push((*x, *y, cell.symbol().to_string()));
+            }
+            self.inner.draw(collected.into_iter())
+        }
+
+        fn hide_cursor(&mut self) -> Result<(), Self::Error> {
+            self.inner.hide_cursor()
+        }
+
+        fn show_cursor(&mut self) -> Result<(), Self::Error> {
+            self.inner.show_cursor()
+        }
+
+        fn get_cursor_position(&mut self) -> Result<Position, Self::Error> {
+            self.inner.get_cursor_position()
+        }
+
+        fn set_cursor_position<P: Into<Position>>(
+            &mut self,
+            position: P,
+        ) -> Result<(), Self::Error> {
+            self.inner.set_cursor_position(position)
+        }
+
+        fn clear(&mut self) -> Result<(), Self::Error> {
+            self.inner.clear()
+        }
+
+        fn clear_region(&mut self, clear_type: ClearType) -> Result<(), Self::Error> {
+            self.inner.clear_region(clear_type)
+        }
+
+        fn size(&self) -> Result<Size, Self::Error> {
+            self.inner.size()
+        }
+
+        fn window_size(&mut self) -> Result<WindowSize, Self::Error> {
+            self.inner.window_size()
+        }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            self.inner.flush()
+        }
+    }
+
+    enum WorkerMsg {
+        Raster(RasterComplete),
+        Encode(EncodeComplete),
+    }
+
+    struct ChannelSink(mpsc::Sender<WorkerMsg>);
+
+    impl RenderWorkerSink for ChannelSink {
+        fn on_raster_complete(&self, event: RasterComplete) {
+            let _ = self.0.send(WorkerMsg::Raster(event));
+        }
+
+        fn on_encode_complete(&self, event: EncodeComplete) {
+            let _ = self.0.send(WorkerMsg::Encode(event));
+        }
+    }
+
+    #[test]
+    fn closing_overlay_reemits_image_and_clears_popup_cells_across_graphics_protocols() {
+        for protocol in [
+            ProtocolType::Sixel,
+            ProtocolType::Iterm2,
+            ProtocolType::Kitty,
+        ] {
+            let doc = doc_from_text_pages(&["Hello PDF"]);
+            let doc_epoch = doc.epoch();
+            let mut viewer = Viewer::new(Arc::clone(&doc), &AppConfig::default());
+            let (tx, rx) = mpsc::channel();
+            let graphics = GraphicsContext::headless_for_protocol(protocol);
+            let mut engine = RenderEngine::new(1, graphics, Arc::new(ChannelSink(tx)), &viewer);
+
+            let viewer_area = Rect::new(0, 0, 100, 29);
+            let prepared = loop {
+                let p = engine.prepare_and_dispatch(&mut viewer, viewer_area, false);
+                if p.all_ready {
+                    break p;
+                }
+                match rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("render worker result")
+                {
+                    WorkerMsg::Raster(ev) => {
+                        engine.on_raster_complete(ev, doc_epoch);
+                    }
+                    WorkerMsg::Encode(ev) => {
+                        engine.on_encode_complete(ev, doc_epoch);
+                    }
+                }
+            };
+
+            let mut terminal =
+                Terminal::new(RecordingBackend::new(100, 30)).expect("test terminal init");
+
+            // Frame 1: normal unoccluded page draw.
+            terminal
+                .draw(|f| {
+                    engine.draw_scene(f, viewer_area, doc_epoch, &prepared, false);
+                })
+                .expect("frame 1");
+
+            let image_top_left = terminal
+                .backend()
+                .inner
+                .buffer()
+                .area
+                .positions()
+                .find(|pos| terminal.backend().inner.buffer()[*pos].symbol() != " ")
+                .map(|pos| (pos.x, pos.y))
+                .expect("image anchor should be present in frame 1");
+
+            // Centered command-palette-sized popup below image top row so the anchor row stays uncovered.
+            let popup = Rect::new(14, image_top_left.1 + 2, 72, 20);
+            let popup_wing = Rect::new(15, popup.y + 1, 20, 1);
+            assert!(viewer_area.height >= popup.bottom());
+
+            // Frame 2: palette/help overlay opens over the page.
+            terminal
+                .draw(|f| {
+                    engine.draw_scene(f, viewer_area, doc_epoch, &prepared, true);
+                    f.render_widget(Clear, popup);
+                    f.render_widget(Paragraph::new("Command"), popup_wing);
+                })
+                .expect("frame 2");
+
+            // Frame 3: overlay closes (<esc>); image must re-emit and popup cells must clear.
+            terminal
+                .draw(|f| {
+                    engine.draw_scene(f, viewer_area, doc_epoch, &prepared, false);
+                })
+                .expect("frame 3");
+
+            let emitted = &terminal.backend().emitted;
+            assert!(
+                emitted.iter().any(|(x, y, _)| (*x, *y) == image_top_left),
+                "{protocol:?}: closing overlay did not re-emit image at {:?}",
+                image_top_left
+            );
+            assert!(
+                emitted
+                    .iter()
+                    .any(|(x, y, sym)| *x == popup_wing.x && *y == popup_wing.y && sym == " "),
+                "{protocol:?}: closing overlay did not clear popup wing at ({}, {})",
+                popup_wing.x,
+                popup_wing.y
+            );
+        }
+    }
 }

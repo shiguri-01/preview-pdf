@@ -1,0 +1,5 @@
+[tools]
+rust = { version = "1.100.1", profile = "minimal", components = ["rustfmt", "clippy", "rust-analyzer"] }
+gh = "2.106.0"
+jq = "1.8.2"
+typst = "0.15.1"

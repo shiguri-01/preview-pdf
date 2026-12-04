@@ -156,7 +156,14 @@ pub fn assistive_text(
         )),
         PaletteKind::SearchResults => {
             if view.search.palette_entries().is_empty() {
-                Some("0 hits".to_string())
+                Some(
+                    if view.search.is_in_progress() {
+                        "Searching…"
+                    } else {
+                        "0 hits"
+                    }
+                    .to_string(),
+                )
             } else {
                 Some(format!("{enter} jump to page"))
             }
@@ -534,7 +541,10 @@ fn submit_search(
     if query.is_empty() {
         return Ok(PaletteSubmitEffect::Reopen {
             kind: PaletteKind::Search,
-            options: PaletteOpenOptions::default(),
+            options: PaletteOpenOptions {
+                initial_selection_id: selected.map(|c| c.id.clone()),
+                ..PaletteOpenOptions::default()
+            },
         });
     }
     let matcher = selected
@@ -551,7 +561,7 @@ fn submit_search(
 
 fn list_search_results(input: &str, view: &PaletteReadView<'_>) -> Vec<PaletteCandidate> {
     let entries = view.search.palette_entries();
-    let query = input.trim().to_ascii_lowercase();
+    let query = input.trim().to_lowercase();
     if query.is_empty() {
         return entries
             .iter()
@@ -569,7 +579,7 @@ fn list_search_results(input: &str, view: &PaletteReadView<'_>) -> Vec<PaletteCa
         let candidate = search_result_candidate(one_idx, entry);
         if one_idx.to_string().contains(&query) {
             index_matches.push(candidate);
-        } else if entry.snippet.to_ascii_lowercase().contains(&query) {
+        } else if entry.snippet.to_lowercase().contains(&query) {
             snippet_matches.push(candidate);
         } else if PaletteReadView::format_page_detail(entry.page).contains(&query)
             || entry.page.display().to_string().contains(&query)

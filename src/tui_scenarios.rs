@@ -245,6 +245,49 @@ async fn search_flow_finds_matches_navigates_hits_and_cancels_cleanly() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn search_steps_from_current_page_and_clears_selection_on_manual_navigation() {
+    let pdf = TempPdf::text(
+        "search_rel",
+        &[
+            "first page needle",
+            "second page filler",
+            "third page needle",
+            "fourth page needle",
+        ],
+    );
+    let steps = vec![
+        HeadlessStep::keys("2G").expect("go to page 2"),
+        HeadlessStep::keys("/needle<enter>").expect("submit search"),
+        HeadlessStep::keys("n").expect("next hit from page 2 goes forward to page 3"),
+        HeadlessStep::snapshot("after-n"),
+        HeadlessStep::keys("N").expect("prev hit from page 3 goes back to page 1"),
+        HeadlessStep::snapshot("after-N"),
+        HeadlessStep::keys("j").expect("manual move off hit clears selected counter"),
+        HeadlessStep::snapshot("after-j"),
+        HeadlessStep::keys("n").expect("resume forward from page 2 to page 3"),
+        HeadlessStep::snapshot("after-resume-n"),
+    ];
+
+    let report = run_scenario(pdf.open_backend(), HeadlessConfig::default(), steps).await;
+
+    let after_n = snapshot(&report, "after-n");
+    assert_eq!(after_n.current_page, 2);
+    assert!(status_line(after_n).contains("SEARCH 2/3"));
+
+    let after_prev = snapshot(&report, "after-N");
+    assert_eq!(after_prev.current_page, 0);
+    assert!(status_line(after_prev).contains("SEARCH 1/3"));
+
+    let after_j = snapshot(&report, "after-j");
+    assert_eq!(after_j.current_page, 1);
+    assert!(status_line(after_j).contains("SEARCH 3 hits"));
+
+    let after_resume = snapshot(&report, "after-resume-n");
+    assert_eq!(after_resume.current_page, 2);
+    assert!(status_line(after_resume).contains("SEARCH 2/3"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn outline_palette_jumps_to_selected_chapter() {
     let pdf = TempPdf::with_outline(
         "outline",

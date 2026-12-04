@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use crate::pdf::{DocEpoch, PdfDocument, PdfRect};
-use crate::viewport::PageIndex;
+use crate::viewport::{PageIndex, VisiblePages};
 
 use super::SearchMatcherKind;
 use super::highlight::{HighlightSpan, HighlightStyle, PageHighlight};
@@ -80,9 +80,12 @@ impl SearchState {
         !self.query.is_empty()
     }
 
-    #[cfg(any(test, feature = "dev-tools"))]
     pub fn is_in_progress(&self) -> bool {
         self.in_progress
+    }
+
+    pub fn clear_current_hit(&mut self) {
+        self.current_hit = None;
     }
 
     pub fn query(&self) -> &str {
@@ -102,10 +105,12 @@ impl SearchState {
             return None;
         }
         if let Some(current_hit) = self.current_hit {
+            let suffix = if self.in_progress { "…" } else { "" };
             return Some(format!(
-                "SEARCH {}/{}",
+                "SEARCH {}/{}{}",
                 current_hit + 1,
-                self.hit_pages_progress
+                self.hit_pages_progress,
+                suffix
             ));
         }
         if self.in_progress {
@@ -195,13 +200,15 @@ impl SearchState {
                 if !self.is_current(doc_epoch, job_id) {
                     return (false, SearchNotice::None);
                 }
+                let changed =
+                    new_hit.is_some() || self.hit_pages_progress != hit_pages || !self.in_progress;
                 self.hit_pages_progress = hit_pages;
                 self.in_progress = true;
                 if let Some(hit) = new_hit {
                     self.hits.push(hit);
                     self.palette_entries = build_palette_entries(&self.hits);
                 }
-                (true, SearchNotice::None)
+                (changed, SearchNotice::None)
             }
             SearchEvent::Completed {
                 doc_epoch,
@@ -212,9 +219,14 @@ impl SearchState {
                 if !self.is_current(doc_epoch, job_id) {
                     return (false, SearchNotice::None);
                 }
+                let selected_page = self
+                    .current_hit
+                    .and_then(|idx| self.hits.get(idx))
+                    .map(|hit| hit.page);
                 self.in_progress = false;
                 self.hit_pages_progress = hits.len();
-                self.current_hit = None;
+                self.current_hit =
+                    selected_page.and_then(|page| hits.iter().position(|hit| hit.page == page));
                 self.palette_entries = build_palette_entries(&hits);
                 self.hits = hits;
                 let notice = if highlight_unavailable && !self.warned_highlight_unavailable {
@@ -240,7 +252,11 @@ impl SearchState {
         }
     }
 
-    pub fn step_hit(&mut self, forward: bool) -> Result<PageIndex, SearchNotice> {
+    pub fn step_hit(
+        &mut self,
+        forward: bool,
+        visible: VisiblePages,
+    ) -> Result<PageIndex, SearchNotice> {
         if self.hits.is_empty() {
             return Err(if self.in_progress {
                 SearchNotice::Searching
@@ -249,16 +265,30 @@ impl SearchState {
             });
         }
 
-        let next_idx = if forward {
-            match self.current_hit {
-                Some(idx) => (idx + 1) % self.hits.len(),
-                None => 0,
+        let next_idx = if let Some(idx) = self.current_hit
+            && self
+                .hits
+                .get(idx)
+                .is_some_and(|hit| visible.contains(hit.page))
+        {
+            if forward {
+                (idx + 1) % self.hits.len()
+            } else if idx == 0 {
+                self.hits.len() - 1
+            } else {
+                idx - 1
             }
+        } else if forward {
+            self.hits
+                .iter()
+                .position(|hit| hit.page >= visible.anchor)
+                .unwrap_or(0)
         } else {
-            match self.current_hit {
-                Some(0) | None => self.hits.len() - 1,
-                Some(idx) => idx - 1,
-            }
+            let end = visible.trailing.unwrap_or(visible.anchor);
+            self.hits
+                .iter()
+                .rposition(|hit| hit.page <= end)
+                .unwrap_or(self.hits.len() - 1)
         };
 
         self.current_hit = Some(next_idx);
@@ -367,5 +397,79 @@ mod tests {
         let doc2 = doc_from_text_pages(&["only one target"]);
         state.on_document_reloaded(Some(&mut worker), doc1.epoch(), doc2);
         assert!(state.is_active());
+    }
+
+    #[test]
+    fn step_hit_tracks_visible_page_and_preserves_selection_across_completion() {
+        use super::SearchPageHit;
+        use crate::viewport::VisiblePages;
+
+        let doc = doc_from_text_pages(&["hit p1", "filler", "hit p3", "hit p4"]);
+        let epoch = doc.epoch();
+        let mut state = SearchState::default();
+        state.submit(
+            None,
+            doc,
+            "hit".to_string(),
+            SearchMatcherKind::ContainsInsensitive,
+        );
+        state.in_progress = true;
+        state.active_job_id = 7;
+
+        let hit0 = SearchPageHit {
+            page: PageIndex(0),
+            occurrences: Vec::new(),
+        };
+        let hit2 = SearchPageHit {
+            page: PageIndex(2),
+            occurrences: Vec::new(),
+        };
+        let hit3 = SearchPageHit {
+            page: PageIndex(3),
+            occurrences: Vec::new(),
+        };
+
+        let (changed, _) = state.handle_event(SearchEvent::Progress {
+            doc_epoch: epoch,
+            job_id: 7,
+            hit_pages: 1,
+            new_hit: Some(hit0.clone()),
+        });
+        assert!(changed);
+
+        // No-op progress with same hit count and no new hit does not signal a redraw.
+        let (noop_changed, _) = state.handle_event(SearchEvent::Progress {
+            doc_epoch: epoch,
+            job_id: 7,
+            hit_pages: 1,
+            new_hit: None,
+        });
+        assert!(!noop_changed);
+
+        let single = |p| VisiblePages {
+            anchor: PageIndex(p),
+            trailing: None,
+            left: Some(PageIndex(p)),
+            right: None,
+        };
+        assert_eq!(state.step_hit(true, single(0)), Ok(PageIndex(0)));
+        assert_eq!(state.status_bar_segment().as_deref(), Some("SEARCH 1/1…"));
+
+        let _ = state.handle_event(SearchEvent::Completed {
+            doc_epoch: epoch,
+            job_id: 7,
+            hits: vec![hit0, hit2, hit3],
+            highlight_unavailable: false,
+        });
+        assert_eq!(state.status_bar_segment().as_deref(), Some("SEARCH 1/3"));
+
+        // Stepping forward from unhit page 2 jumps to page 3; backward wraps from page 1.
+        state.clear_current_hit();
+        assert_eq!(state.step_hit(true, single(1)), Ok(PageIndex(2)));
+        assert_eq!(state.status_bar_segment().as_deref(), Some("SEARCH 2/3"));
+
+        state.clear_current_hit();
+        assert_eq!(state.step_hit(false, single(1)), Ok(PageIndex(0)));
+        assert_eq!(state.step_hit(false, single(0)), Ok(PageIndex(3)));
     }
 }

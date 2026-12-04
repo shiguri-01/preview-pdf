@@ -39,6 +39,7 @@ pub enum NoticeLevel {
 pub enum NoticeKind {
     RenderError { epoch: DocEpoch, page: PageIndex },
     ReloadError,
+    SearchProgress,
     SearchWarning,
     CommandFeedback,
 }
@@ -222,6 +223,18 @@ impl Viewer {
         }
     }
 
+    fn clear_search_progress_notice(&mut self) -> bool {
+        if self
+            .notice
+            .as_ref()
+            .is_some_and(|n| matches!(n.kind, NoticeKind::SearchProgress))
+        {
+            self.notice = None;
+            return true;
+        }
+        false
+    }
+
     fn read_view<'a>(&'a self, keymap: &'a Keymap) -> PaletteReadView<'a> {
         PaletteReadView {
             page_count: self.doc.page_count(),
@@ -304,11 +317,17 @@ impl Viewer {
 
     pub fn handle_search_event(&mut self, event: SearchEvent, keymap: &Keymap) -> bool {
         let (changed, notice) = self.search.handle_event(event);
+        let cleared_progress =
+            if !self.search.is_in_progress() || !self.search.palette_entries().is_empty() {
+                self.clear_search_progress_notice()
+            } else {
+                false
+            };
         match notice {
             SearchNotice::None => {}
             SearchNotice::Searching => {
                 self.set_notice(
-                    NoticeKind::SearchWarning,
+                    NoticeKind::SearchProgress,
                     NoticeLevel::Warning,
                     "searching...",
                 );
@@ -317,7 +336,7 @@ impl Viewer {
                 self.set_notice(
                     NoticeKind::SearchWarning,
                     NoticeLevel::Warning,
-                    "search match found, but text highlight bounds are unavailable on this PDF",
+                    "some search highlights are unavailable",
                 );
             }
             SearchNotice::PageSkipped => {
@@ -332,7 +351,7 @@ impl Viewer {
             self.palette_data_revision += 1;
             self.sync_overlay(keymap);
         }
-        changed
+        changed || cleared_progress
     }
 
     pub fn on_document_reloaded(
@@ -686,7 +705,8 @@ impl Viewer {
             }
             BoundCommand::NextSearchHit | BoundCommand::PrevSearchHit => {
                 let forward = matches!(cmd, BoundCommand::NextSearchHit);
-                match self.search.step_hit(forward) {
+                let visible = self.viewport.visible_pages(self.doc.page_count());
+                match self.search.step_hit(forward, visible) {
                     Ok(page) => {
                         let query = self.search.query().to_string();
                         self.navigate_to(page, NavCause::Search { query });
@@ -695,13 +715,16 @@ impl Viewer {
                     }
                     Err(SearchNotice::Searching) => {
                         self.set_notice(
-                            NoticeKind::SearchWarning,
+                            NoticeKind::SearchProgress,
                             NoticeLevel::Warning,
                             "searching...",
                         );
                         Ok((ViewerEffects::REDRAW, None))
                     }
-                    Err(_) => Ok((ViewerEffects::NONE, None)),
+                    Err(_) => {
+                        let cleared = self.clear_search_progress_notice();
+                        Ok((ViewerEffects::redraw_if(cleared), None))
+                    }
                 }
             }
             BoundCommand::CancelSearch => {
@@ -776,10 +799,13 @@ impl Viewer {
         let to = self
             .viewport
             .normalize_page(raw_target, self.doc.page_count());
-        self.history.record_navigation(from, to, cause);
+        self.history.record_navigation(from, to, cause.clone());
         self.palette_data_revision += 1;
         if from == to {
             return false;
+        }
+        if !matches!(cause, NavCause::Search { .. }) {
+            self.search.clear_current_hit();
         }
         self.viewport.page = to;
         self.viewport.pan = PanOffset::default();

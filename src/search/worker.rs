@@ -336,12 +336,14 @@ fn run_query(
             }
         }
 
-        sink.send(SearchEvent::Progress {
-            doc_epoch,
-            job_id: job.job_id,
-            hit_pages: hits.len(),
-            new_hit: newly_found,
-        });
+        if newly_found.is_some() {
+            sink.send(SearchEvent::Progress {
+                doc_epoch,
+                job_id: job.job_id,
+                hit_pages: hits.len(),
+                new_hit: newly_found,
+            });
+        }
     }
 
     if active_job_id.load(Ordering::Acquire) == job.job_id {

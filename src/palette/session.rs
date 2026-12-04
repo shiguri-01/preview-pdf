@@ -5,7 +5,7 @@ use crate::command::{PaletteKind, PaletteOpenOptions};
 use crate::error::AppResult;
 
 use super::providers;
-use super::{PaletteCandidate, PaletteItemView, PaletteReadView, PaletteSubmitEffect, PaletteView};
+use super::{PaletteCandidate, PaletteReadView, PaletteSubmitEffect, PaletteView};
 
 #[derive(Debug)]
 pub struct PaletteSession {
@@ -28,7 +28,7 @@ impl PaletteSession {
         history_entries: Vec<String>,
         view: &PaletteReadView<'_>,
         current_revision: u64,
-    ) -> AppResult<Self> {
+    ) -> Self {
         let input = Input::new(options.initial_input);
         let mut session = Self {
             kind,
@@ -42,8 +42,8 @@ impl PaletteSession {
             draft_input: String::new(),
             synced_revision: current_revision,
         };
-        session.rebuild(view, options.initial_selection_id.as_deref(), true)?;
-        Ok(session)
+        session.rebuild(view, options.initial_selection_id.as_deref(), true);
+        session
     }
 
     pub fn kind(&self) -> PaletteKind {
@@ -60,7 +60,7 @@ impl PaletteSession {
         }
         self.synced_revision = current_revision;
         let selected_id = self.selected_candidate().map(|c| c.id.clone());
-        let _ = self.rebuild(view, selected_id.as_deref(), false);
+        self.rebuild(view, selected_id.as_deref(), false);
         true
     }
 
@@ -78,7 +78,7 @@ impl PaletteSession {
             let selected_id = (!reset)
                 .then(|| self.selected_candidate().map(|c| c.id.clone()))
                 .flatten();
-            let _ = self.rebuild(view, selected_id.as_deref(), false);
+            self.rebuild(view, selected_id.as_deref(), false);
         }
         changed
     }
@@ -137,7 +137,7 @@ impl PaletteSession {
         }
         self.history_cursor = None;
         self.input = Input::new(new_value);
-        let _ = self.rebuild(view, None, false);
+        self.rebuild(view, None, false);
         true
     }
 
@@ -180,7 +180,7 @@ impl PaletteSession {
         let selected_id = (!reset)
             .then(|| self.selected_candidate().map(|c| c.id.clone()))
             .flatten();
-        let _ = self.rebuild(view, selected_id.as_deref(), false);
+        self.rebuild(view, selected_id.as_deref(), false);
         true
     }
 
@@ -193,22 +193,14 @@ impl PaletteSession {
         )
     }
 
-    pub fn view(&self) -> PaletteView {
+    pub fn view(&self) -> PaletteView<'_> {
         let selected_idx = (!self.candidates.is_empty()).then_some(self.selected_idx);
-        let items = self
-            .candidates
-            .iter()
-            .map(|c| PaletteItemView {
-                label: c.label.clone(),
-                detail: c.detail.clone(),
-            })
-            .collect();
         PaletteView {
-            title: self.title.clone(),
-            input: self.input.value().to_string(),
-            cursor: self.input.visual_cursor(),
-            assistive_text: self.assistive_text.clone(),
-            items,
+            title: &self.title,
+            input: self.input.value(),
+            cursor_chars: self.input.cursor(),
+            assistive_text: self.assistive_text.as_deref(),
+            items: &self.candidates,
             selected_idx,
         }
     }
@@ -222,8 +214,8 @@ impl PaletteSession {
         view: &PaletteReadView<'_>,
         preferred_id: Option<&str>,
         initial_open: bool,
-    ) -> AppResult<()> {
-        self.candidates = providers::list(self.kind, self.input.value(), view)?;
+    ) {
+        self.candidates = providers::list(self.kind, self.input.value(), view);
         self.selected_idx = if self.candidates.is_empty() {
             0
         } else if let Some(id) = preferred_id
@@ -243,7 +235,6 @@ impl PaletteSession {
             view,
             self.selected_candidate(),
         );
-        Ok(())
     }
 }
 

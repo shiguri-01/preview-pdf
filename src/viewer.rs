@@ -164,7 +164,7 @@ impl Viewer {
         }
     }
 
-    pub fn palette_view(&self) -> Option<PaletteView> {
+    pub fn palette_view(&self) -> Option<PaletteView<'_>> {
         match &self.overlay {
             Overlay::Palette(session) => Some(session.view()),
             _ => None,
@@ -763,7 +763,7 @@ impl Viewer {
             history_entries,
             &read_view,
             self.palette_data_revision,
-        )?;
+        );
         self.overlay = Overlay::Palette(Box::new(session));
         self.clear_notice();
         Ok(())

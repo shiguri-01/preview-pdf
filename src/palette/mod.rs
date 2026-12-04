@@ -59,18 +59,12 @@ pub struct PaletteCandidate {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PaletteItemView {
-    pub label: Vec<PaletteTextPart>,
-    pub detail: Vec<PaletteTextPart>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PaletteView {
-    pub title: String,
-    pub input: String,
-    pub cursor: usize,
-    pub assistive_text: Option<String>,
-    pub items: Vec<PaletteItemView>,
+pub struct PaletteView<'a> {
+    pub title: &'a str,
+    pub input: &'a str,
+    pub cursor_chars: usize,
+    pub assistive_text: Option<&'a str>,
+    pub items: &'a [PaletteCandidate],
     pub selected_idx: Option<usize>,
 }
 

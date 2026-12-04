@@ -3,11 +3,10 @@ use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
-use unicode_segmentation::UnicodeSegmentation;
 use unicode_truncate::UnicodeTruncateStr;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::palette::{PaletteItemView, PaletteTextPart, PaletteTextTone, PaletteView};
+use crate::palette::{PaletteCandidate, PaletteTextPart, PaletteTextTone, PaletteView};
 
 use super::layout::centered_rect;
 use super::{border, error_text, hit_highlight_text, primary_text, secondary_text};
@@ -74,7 +73,7 @@ pub fn draw_error_overlay(frame: &mut Frame<'_>, area: Rect, message: &str) {
     );
 }
 
-pub fn draw_palette_overlay(frame: &mut Frame<'_>, area: Rect, view: &PaletteView) {
+pub fn draw_palette_overlay(frame: &mut Frame<'_>, area: Rect, view: &PaletteView<'_>) {
     if area.width == 0 || area.height == 0 {
         return;
     }
@@ -105,7 +104,8 @@ pub fn draw_palette_overlay(frame: &mut Frame<'_>, area: Rect, view: &PaletteVie
         ])
         .split(inner);
 
-    let input_layout = build_palette_input_line(&view.input, view.cursor, chunks[0].width as usize);
+    let input_layout =
+        build_palette_input_line(view.input, view.cursor_chars, chunks[0].width as usize);
     frame.render_widget(Paragraph::new(input_layout.line), chunks[0]);
     frame.set_cursor_position((chunks[0].x + input_layout.cursor_col, chunks[0].y));
 
@@ -118,7 +118,7 @@ pub fn draw_palette_overlay(frame: &mut Frame<'_>, area: Rect, view: &PaletteVie
     let mut lines = Vec::new();
     let mut overhead_lines = 0;
 
-    if let Some(assistive) = &view.assistive_text
+    if let Some(assistive) = view.assistive_text
         && !assistive.is_empty()
     {
         let max_assist = usize::from(inner.width).saturating_sub(PALETTE_ITEM_DECORATION_WIDTH);
@@ -165,7 +165,7 @@ pub fn draw_palette_overlay(frame: &mut Frame<'_>, area: Rect, view: &PaletteVie
     frame.render_widget(Paragraph::new(lines), list_area);
 }
 
-fn build_palette_item_line(item: &PaletteItemView, selected: bool, width: usize) -> Line<'static> {
+fn build_palette_item_line(item: &PaletteCandidate, selected: bool, width: usize) -> Line<'static> {
     let mut spans = Vec::new();
     let content_width = width.saturating_sub(PALETTE_ITEM_DECORATION_WIDTH);
     if selected {
@@ -223,7 +223,7 @@ enum PaletteRowPlan {
 }
 
 fn render_palette_row(
-    item: &PaletteItemView,
+    item: &PaletteCandidate,
     selected: bool,
     content_width: usize,
 ) -> RenderedPaletteRow {
@@ -277,7 +277,7 @@ fn render_palette_row(
     }
 }
 
-fn plan_palette_row(item: &PaletteItemView, content_width: usize) -> PaletteRowPlan {
+fn plan_palette_row(item: &PaletteCandidate, content_width: usize) -> PaletteRowPlan {
     if content_width == 0 {
         return PaletteRowPlan::Empty;
     }
@@ -437,31 +437,32 @@ fn build_palette_input_line(input: &str, cursor_chars: usize, width: usize) -> P
     }
 
     let available = width - prompt_width;
-    let graphemes: Vec<&str> = input.graphemes(true).collect();
-    let cursor_idx = cursor_chars.min(graphemes.len());
-    let mut widths: Vec<usize> = graphemes
-        .iter()
-        .map(|g| UnicodeWidthStr::width(*g))
-        .collect();
-    // Ensure scroll keeps cursor visible
-    let mut prefix_sum = vec![0usize; graphemes.len() + 1];
-    for (i, w) in widths.iter().enumerate() {
-        prefix_sum[i + 1] = prefix_sum[i] + w;
+    let mut byte_offsets = Vec::with_capacity(input.chars().count() + 1);
+    let mut prefix_widths = Vec::with_capacity(input.chars().count() + 1);
+    prefix_widths.push(0);
+    for (byte_idx, ch) in input.char_indices() {
+        byte_offsets.push(byte_idx);
+        let prev_w = *prefix_widths.last().expect("initialized");
+        prefix_widths.push(prev_w + ch.width().unwrap_or(0));
     }
-    let cursor_px = prefix_sum[cursor_idx];
+    byte_offsets.push(input.len());
+
+    let cursor_idx = cursor_chars.min(prefix_widths.len() - 1);
+    let cursor_px = prefix_widths[cursor_idx];
     let mut start_idx = 0usize;
-    while cursor_px.saturating_sub(prefix_sum[start_idx]) >= available && start_idx < cursor_idx {
+    while cursor_px.saturating_sub(prefix_widths[start_idx]) >= available && start_idx < cursor_idx
+    {
         start_idx += 1;
     }
     let mut end_idx = start_idx;
-    while end_idx < graphemes.len()
-        && prefix_sum[end_idx + 1].saturating_sub(prefix_sum[start_idx]) <= available
+    while end_idx + 1 < prefix_widths.len()
+        && prefix_widths[end_idx + 1].saturating_sub(prefix_widths[start_idx]) <= available
     {
         end_idx += 1;
     }
-    let _ = &mut widths;
-    let visible: String = graphemes[start_idx..end_idx].concat();
-    let cursor_col = (prompt_width + cursor_px.saturating_sub(prefix_sum[start_idx]))
+
+    let visible = input[byte_offsets[start_idx]..byte_offsets[end_idx]].to_string();
+    let cursor_col = (prompt_width + cursor_px.saturating_sub(prefix_widths[start_idx]))
         .min(width.saturating_sub(1)) as u16;
 
     PaletteInputLayout {
@@ -470,5 +471,27 @@ fn build_palette_input_line(input: &str, cursor_chars: usize, width: usize) -> P
             Span::styled(visible, primary_text()),
         ]),
         cursor_col,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_palette_input_line;
+
+    #[test]
+    fn build_palette_input_line_handles_cjk_cursor_and_horizontal_scrolling() {
+        let ascii = build_palette_input_line("goto-page 2", 4, 20);
+        assert_eq!(ascii.cursor_col, 7);
+        assert_eq!(ascii.line.spans[1].content, "goto-page 2");
+
+        // CJK chars have display width 2; cursor at char index 2 lands at col 3 (prompt) + 4 = 7.
+        let cjk = build_palette_input_line("検索ワード", 2, 20);
+        assert_eq!(cjk.cursor_col, 7);
+        assert_eq!(cjk.line.spans[1].content, "検索ワード");
+
+        // When scrolled horizontally in a narrow box, cursor at end stays inside bounds.
+        let scrolled = build_palette_input_line("あいうえおかき", 7, 10);
+        assert!(scrolled.cursor_col < 10);
+        assert!(scrolled.line.spans[1].content.contains('き'));
     }
 }

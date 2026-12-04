@@ -30,17 +30,13 @@ pub fn reset_selection_on_input_change(kind: PaletteKind) -> bool {
     !matches!(kind, PaletteKind::Search)
 }
 
-pub fn list(
-    kind: PaletteKind,
-    input: &str,
-    view: &PaletteReadView<'_>,
-) -> AppResult<Vec<PaletteCandidate>> {
+pub fn list(kind: PaletteKind, input: &str, view: &PaletteReadView<'_>) -> Vec<PaletteCandidate> {
     match kind {
-        PaletteKind::Command => Ok(list_commands(input, view)),
-        PaletteKind::Search => Ok(list_search_matchers()),
-        PaletteKind::SearchResults => Ok(list_search_results(input, view)),
-        PaletteKind::History => Ok(list_history(input, view)),
-        PaletteKind::Outline => Ok(list_outline(input, view)),
+        PaletteKind::Command => list_commands(input, view),
+        PaletteKind::Search => list_search_matchers(),
+        PaletteKind::SearchResults => list_search_results(input, view),
+        PaletteKind::History => list_history(input, view),
+        PaletteKind::Outline => list_outline(input, view),
     }
 }
 

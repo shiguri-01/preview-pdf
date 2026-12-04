@@ -161,10 +161,6 @@ impl AppState {
         self.set_notice(NoticeLevel::Error, message);
     }
 
-    pub fn clear_notice(&mut self) {
-        self.notice = None;
-    }
-
     pub fn reset_help_scroll(&mut self) {
         self.help_scroll = 0;
     }
@@ -340,9 +336,9 @@ impl AppState {
 
 pub fn notice_action_for_error(err: AppError) -> NoticeAction {
     match err {
-        AppError::InvalidArgument(message)
-        | AppError::Unsupported(message)
-        | AppError::Unimplemented(message) => NoticeAction::warning(message),
+        AppError::InvalidArgument(message) | AppError::Unsupported(message) => {
+            NoticeAction::warning(message)
+        }
         other => NoticeAction::error(other.to_string()),
     }
 }

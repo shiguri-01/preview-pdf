@@ -1,18 +1,29 @@
+#[cfg(any(test, feature = "dev-tools"))]
 use tokio::sync::mpsc::UnboundedSender;
 
+#[cfg(any(test, feature = "dev-tools"))]
 use crate::command::{CommandInvocationSource, CommandRequest};
-use crate::error::{AppError, AppResult};
+#[cfg(any(test, feature = "dev-tools"))]
+use crate::error::AppError;
+use crate::error::AppResult;
+#[cfg(any(test, feature = "dev-tools"))]
 use crate::event::DomainEvent;
+#[cfg(any(test, feature = "dev-tools"))]
 use crate::metrics::PerfStats;
 
+#[cfg(any(test, feature = "dev-tools"))]
 use super::state::{Mode, Notice};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RuntimeMode {
-    Interactive { watch: bool },
+    Interactive {
+        watch: bool,
+    },
+    #[cfg(any(test, feature = "dev-tools"))]
     Headless,
 }
 
+#[cfg(any(test, feature = "dev-tools"))]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RuntimeObservation {
     pub(crate) page_count: usize,
@@ -33,12 +44,14 @@ pub(crate) struct RuntimeObservation {
     pub(crate) system_idle: bool,
 }
 
+#[cfg(any(test, feature = "dev-tools"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RuntimeDriverDecision {
     Continue,
     Finish,
 }
 
+#[cfg(any(test, feature = "dev-tools"))]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RuntimeMetricsSnapshot {
     pub(crate) runtime: PerfStats,
@@ -48,12 +61,14 @@ pub(crate) struct RuntimeMetricsSnapshot {
 pub(crate) trait RuntimeDriver {
     type Output;
 
+    #[cfg(any(test, feature = "dev-tools"))]
     fn on_iteration(
         &mut self,
         observation: &RuntimeObservation,
         handle: &mut RuntimeDriverHandle<'_>,
     ) -> AppResult<RuntimeDriverDecision>;
 
+    #[cfg(any(test, feature = "dev-tools"))]
     fn on_finish(
         &mut self,
         observation: RuntimeObservation,
@@ -63,10 +78,12 @@ pub(crate) trait RuntimeDriver {
     fn on_break(&mut self) -> AppResult<Self::Output>;
 }
 
+#[cfg(any(test, feature = "dev-tools"))]
 pub(crate) struct RuntimeDriverHandle<'a> {
     event_tx: &'a UnboundedSender<DomainEvent>,
 }
 
+#[cfg(any(test, feature = "dev-tools"))]
 impl<'a> RuntimeDriverHandle<'a> {
     pub(crate) fn new(event_tx: &'a UnboundedSender<DomainEvent>) -> Self {
         Self { event_tx }
@@ -99,6 +116,7 @@ pub(crate) struct InteractiveRuntimeDriver;
 impl RuntimeDriver for InteractiveRuntimeDriver {
     type Output = ();
 
+    #[cfg(any(test, feature = "dev-tools"))]
     fn on_iteration(
         &mut self,
         _observation: &RuntimeObservation,
@@ -107,6 +125,7 @@ impl RuntimeDriver for InteractiveRuntimeDriver {
         Ok(RuntimeDriverDecision::Continue)
     }
 
+    #[cfg(any(test, feature = "dev-tools"))]
     fn on_finish(
         &mut self,
         _observation: RuntimeObservation,
@@ -120,6 +139,7 @@ impl RuntimeDriver for InteractiveRuntimeDriver {
     }
 }
 
+#[cfg(any(test, feature = "dev-tools"))]
 pub(crate) fn binding_request(command: crate::command::Command) -> CommandRequest {
     CommandRequest::new(command, CommandInvocationSource::Binding)
 }

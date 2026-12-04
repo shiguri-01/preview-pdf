@@ -5,42 +5,29 @@ use crate::backend::{PdfBackend, SharedPdfBackend};
 use crate::error::{AppError, AppResult};
 
 use super::actors::InputActor;
-use super::core::{App, RunOptions};
+use super::core::App;
 use super::event_bus::EventBusRuntime;
 use super::render_ops::PrefetchDispatchPlan;
 use super::runtime::{
     ActiveDocument, AppRuntime, IterationStep, RestoringSession, RuntimeControl,
     RuntimeEventSources, wait_next_event,
 };
+use super::runtime_driver::{InteractiveRuntimeDriver, RuntimeDriver, RuntimeMode};
+#[cfg(any(test, feature = "dev-tools"))]
 use super::runtime_driver::{
-    InteractiveRuntimeDriver, RuntimeDriver, RuntimeDriverDecision, RuntimeDriverHandle,
-    RuntimeMetricsSnapshot, RuntimeMode, RuntimeObservation,
+    RuntimeDriverDecision, RuntimeDriverHandle, RuntimeMetricsSnapshot, RuntimeObservation,
 };
 use super::scale::select_input_poll_timeout;
 use super::terminal_session::{InteractiveTerminalSession, TerminalSession, TerminalSurface};
 
 impl App {
     pub async fn run(&mut self, backend: SharedPdfBackend) -> AppResult<()> {
-        self.run_with_options(
-            backend,
-            RunOptions {
-                watch: self.watch_policy.enabled,
-            },
-        )
-        .await
-    }
-
-    pub async fn run_with_options(
-        &mut self,
-        backend: SharedPdfBackend,
-        options: RunOptions,
-    ) -> AppResult<()> {
         let session = InteractiveTerminalSession::enter()?;
         self.run_event_runtime(
             backend,
             session,
             RuntimeMode::Interactive {
-                watch: options.watch,
+                watch: self.watch_policy.enabled,
             },
             InteractiveRuntimeDriver,
         )
@@ -74,15 +61,19 @@ impl App {
             event_rx,
             event_bus,
         )?;
-        if let RuntimeMode::Interactive { watch } = event_mode {
-            runtime.event_bus.start_input(runtime.event_tx.clone());
-            if watch {
-                runtime.event_bus.start_file_watch(
-                    document.backend.path().to_path_buf(),
-                    self.watch_policy.settle_delay,
-                    runtime.event_tx.clone(),
-                )?;
+        match event_mode {
+            RuntimeMode::Interactive { watch } => {
+                runtime.event_bus.start_input(runtime.event_tx.clone());
+                if watch {
+                    runtime.event_bus.start_file_watch(
+                        document.backend.path().to_path_buf(),
+                        self.watch_policy.settle_delay,
+                        runtime.event_tx.clone(),
+                    )?;
+                }
             }
+            #[cfg(any(test, feature = "dev-tools"))]
+            RuntimeMode::Headless => {}
         }
 
         let result = self
@@ -112,12 +103,15 @@ impl App {
     {
         loop {
             let step = self.process_runtime_iteration(runtime, document.backend.as_ref())?;
-            let observation = self.driver_observation(runtime, &step);
-            let mut handle = RuntimeDriverHandle::new(&runtime.event_tx);
-            match driver.on_iteration(&observation, &mut handle)? {
-                RuntimeDriverDecision::Continue => {}
-                RuntimeDriverDecision::Finish => {
-                    return driver.on_finish(observation, self.driver_metrics_snapshot());
+            #[cfg(any(test, feature = "dev-tools"))]
+            {
+                let observation = self.driver_observation(runtime, &step);
+                let mut handle = RuntimeDriverHandle::new(&runtime.event_tx);
+                match driver.on_iteration(&observation, &mut handle)? {
+                    RuntimeDriverDecision::Continue => {}
+                    RuntimeDriverDecision::Finish => {
+                        return driver.on_finish(observation, self.driver_metrics_snapshot());
+                    }
                 }
             }
 
@@ -131,6 +125,7 @@ impl App {
         }
     }
 
+    #[cfg(any(test, feature = "dev-tools"))]
     fn driver_observation<S>(
         &self,
         runtime: &AppRuntime<S>,
@@ -170,6 +165,7 @@ impl App {
         }
     }
 
+    #[cfg(any(test, feature = "dev-tools"))]
     fn driver_metrics_snapshot(&self) -> RuntimeMetricsSnapshot {
         RuntimeMetricsSnapshot {
             runtime: self.render.runtime.perf_stats.clone(),
@@ -303,6 +299,7 @@ impl App {
         );
 
         IterationStep {
+            #[cfg(any(test, feature = "dev-tools"))]
             page_count: backend.page_count(),
             current_scale: current_view.current_scale,
             visible_pages: current_view.visible_pages,

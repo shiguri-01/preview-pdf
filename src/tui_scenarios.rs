@@ -5,9 +5,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use pvf::app::{App, HeadlessConfig, HeadlessRunReport, HeadlessStep, Mode};
-use pvf::backend::{HayroPdfBackend, SharedPdfBackend};
-use pvf::config::AppOptions;
+use crate::app::{App, HeadlessConfig, HeadlessRunReport, HeadlessStep, Mode};
+use crate::backend::{HayroPdfBackend, SharedPdfBackend};
+use crate::config::AppOptions;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 

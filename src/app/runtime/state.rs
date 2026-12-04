@@ -53,6 +53,7 @@ impl ActiveDocument {
 }
 
 pub(in crate::app) struct IterationStep {
+    #[cfg(any(test, feature = "dev-tools"))]
     pub(in crate::app) page_count: usize,
     pub(in crate::app) current_scale: f32,
     pub(in crate::app) visible_pages: super::super::state::VisiblePageSlots,

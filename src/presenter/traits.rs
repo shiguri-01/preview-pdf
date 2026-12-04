@@ -262,11 +262,13 @@ pub trait ImagePresenter {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "dev-tools"))]
     fn initialize_headless_for_perf(&mut self) -> AppResult<()> {
         self.reset_perf_metrics();
         self.initialize_terminal()
     }
 
+    #[cfg(test)]
     fn prepare(
         &mut self,
         cache_key: RenderedPageKey,
@@ -311,6 +313,7 @@ pub trait ImagePresenter {
         Ok(())
     }
 
+    #[cfg(test)]
     fn render(
         &mut self,
         frame: &mut Frame<'_>,
@@ -355,11 +358,11 @@ pub trait ImagePresenter {
         None
     }
 
+    #[cfg(any(test, feature = "dev-tools"))]
     fn reset_perf_metrics(&mut self) {}
 
+    #[cfg(any(test, feature = "dev-tools"))]
     fn enable_perf_sample_collection(&mut self) {}
-
-    fn clear_perf_blit_metrics(&mut self) {}
 }
 
 pub fn combine_feedback(left: PresenterFeedback, right: PresenterFeedback) -> PresenterFeedback {

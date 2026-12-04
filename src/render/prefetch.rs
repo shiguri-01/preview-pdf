@@ -87,12 +87,6 @@ where
         Some(item.task)
     }
 
-    pub fn cancel_stale_prefetch(&mut self, generation: u64) -> usize {
-        self.retain(|_, meta| {
-            meta.generation >= generation || meta.class.kept_on_background_stale_generation()
-        })
-    }
-
     pub fn clear(&mut self) -> usize {
         let removed = self.tasks.len();
         self.tasks.clear();
@@ -180,25 +174,6 @@ mod tests {
         assert!(!queue.push(2, meta(42, WorkClass::CriticalCurrent, 2)));
         assert_eq!(queue.len(), 1);
         assert!(contains_key(&queue, 42));
-    }
-
-    #[test]
-    fn cancel_stale_prefetch_removes_only_lead_and_background() {
-        let mut queue = PrefetchQueue::new();
-        assert!(queue.push(1, meta(1, WorkClass::CriticalCurrent, 1)));
-        assert!(queue.push(2, meta(2, WorkClass::GuardReverse, 1)));
-        assert!(queue.push(3, meta(3, WorkClass::DirectionalLead, 1)));
-        assert!(queue.push(4, meta(4, WorkClass::Background, 1)));
-        assert!(queue.push(5, meta(5, WorkClass::DirectionalLead, 2)));
-
-        let removed = queue.cancel_stale_prefetch(2);
-        assert_eq!(removed, 2);
-
-        let mut rest = Vec::new();
-        while let Some(task) = queue.pop_next() {
-            rest.push(task);
-        }
-        assert_eq!(rest, vec![1, 2, 5]);
     }
 
     #[test]

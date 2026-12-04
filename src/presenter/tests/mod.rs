@@ -65,7 +65,7 @@ async fn render_until_ready(presenter: &mut RatatuiImagePresenter, area: Rect) {
 
 #[test]
 fn prepare_caches_by_page_and_overlay_stamp() {
-    let mut presenter = RatatuiImagePresenter::new();
+    let mut presenter = RatatuiImagePresenter::default();
     let viewport = Viewport {
         x: 0,
         y: 0,
@@ -105,7 +105,7 @@ fn prepare_caches_by_page_and_overlay_stamp() {
 
 #[tokio::test]
 async fn presenter_renders_after_prepare() {
-    let mut presenter = RatatuiImagePresenter::new();
+    let mut presenter = RatatuiImagePresenter::default();
     let viewport = Viewport {
         x: 0,
         y: 0,
@@ -130,7 +130,7 @@ async fn presenter_renders_after_prepare() {
 
 #[tokio::test]
 async fn prefetch_encode_completes_entry_and_clears_pending_work() {
-    let mut presenter = RatatuiImagePresenter::new();
+    let mut presenter = RatatuiImagePresenter::default();
     let viewport = Viewport {
         x: 0,
         y: 0,
@@ -179,7 +179,7 @@ async fn prefetch_encode_completes_entry_and_clears_pending_work() {
 
 #[test]
 fn prefetch_encode_does_not_change_current_key() {
-    let mut presenter = RatatuiImagePresenter::new();
+    let mut presenter = RatatuiImagePresenter::default();
     let viewport = Viewport {
         x: 0,
         y: 0,
@@ -211,7 +211,7 @@ fn prefetch_encode_does_not_change_current_key() {
 
 #[tokio::test]
 async fn recv_background_event_requests_redraw_for_current_encode_completion() {
-    let mut presenter = RatatuiImagePresenter::new();
+    let mut presenter = RatatuiImagePresenter::default();
     let viewport = Viewport {
         x: 0,
         y: 0,
@@ -345,7 +345,7 @@ async fn render_stale_fallback_policy_for_pending_and_failed_entries() {
             PresenterFeedback::Failed,
         ),
     ] {
-        let mut presenter = RatatuiImagePresenter::new();
+        let mut presenter = RatatuiImagePresenter::default();
         presenter
             .prepare(
                 RenderedPageKey::new(9, 1, 1.0),
@@ -406,7 +406,7 @@ async fn render_stale_fallback_policy_for_pending_and_failed_entries() {
 
 #[test]
 fn render_reports_failed_feedback_when_encode_worker_is_disconnected() {
-    let mut presenter = RatatuiImagePresenter::new();
+    let mut presenter = RatatuiImagePresenter::default();
     let viewport = Viewport {
         x: 0,
         y: 0,

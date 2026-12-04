@@ -192,9 +192,7 @@ fn target_unavailable_message(spec: CommandSpec) -> String {
 
 fn app_error_message(err: AppError) -> String {
     match err {
-        AppError::InvalidArgument(message)
-        | AppError::Unsupported(message)
-        | AppError::Unimplemented(message) => message,
+        AppError::InvalidArgument(message) | AppError::Unsupported(message) => message,
         other => other.to_string(),
     }
 }

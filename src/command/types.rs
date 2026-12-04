@@ -8,7 +8,6 @@ pub enum SearchMatcherKind {
 
 impl SearchMatcherKind {
     const VARIANTS: [Self; 2] = [Self::ContainsInsensitive, Self::ContainsSensitive];
-    const VALUES: &[&str] = &["contains-insensitive", "contains-sensitive"];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -26,10 +25,6 @@ impl SearchMatcherKind {
             .iter()
             .copied()
             .find(|candidate| candidate.as_str() == value)
-    }
-
-    pub fn values() -> &'static [&'static str] {
-        Self::VALUES
     }
 }
 
@@ -221,13 +216,6 @@ mod tests {
             &[
                 SpreadCoverPolicyArg::Paired.as_str(),
                 SpreadCoverPolicyArg::Cover.as_str(),
-            ]
-        );
-        assert_eq!(
-            SearchMatcherKind::values(),
-            &[
-                SearchMatcherKind::ContainsInsensitive.as_str(),
-                SearchMatcherKind::ContainsSensitive.as_str(),
             ]
         );
     }

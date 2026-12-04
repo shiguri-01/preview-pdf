@@ -1,25 +1,48 @@
+mod app;
+mod backend;
+mod cache;
 mod cli;
+mod command;
+mod condition;
+mod config;
+#[cfg(feature = "dev-tools")]
+mod dev_tools;
+mod error;
+mod event;
+mod extension;
+mod highlight;
+mod history;
+mod input;
+mod metrics;
+mod outline;
+mod palette;
+#[cfg(any(test, feature = "dev-tools"))]
+mod perf;
+mod presenter;
+mod render;
+mod search;
+#[cfg(test)]
+mod tui_scenarios;
+mod ui;
+mod work;
 
-#[cfg(not(test))]
-use pvf::app::AppBuilder;
-#[cfg(not(test))]
-use pvf::backend::open_default_backend;
-#[cfg(not(test))]
-use pvf::error::AppResult;
-#[cfg(not(test))]
-#[cfg(not(test))]
+use crate::app::AppBuilder;
+use crate::backend::open_default_backend;
+use crate::error::AppResult;
+
 #[tokio::main(flavor = "multi_thread")]
 async fn main() {
+    #[cfg(feature = "dev-tools")]
+    if let Some(exit_code) = dev_tools::try_run().await {
+        std::process::exit(exit_code);
+    }
+
     if let Err(err) = run().await {
         eprintln!("{err}");
         std::process::exit(1);
     }
 }
 
-#[cfg(test)]
-fn main() {}
-
-#[cfg(not(test))]
 async fn run() -> AppResult<()> {
     let options = cli::parse();
 

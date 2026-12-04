@@ -163,6 +163,7 @@ where
             .any(predicate)
     }
 
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }

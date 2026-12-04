@@ -74,10 +74,12 @@ pub struct PerfStats {
 }
 
 impl PerfStats {
+    #[cfg(any(test, feature = "dev-tools"))]
     pub fn reset(&mut self) {
         *self = Self::default();
     }
 
+    #[cfg(any(test, feature = "dev-tools"))]
     pub fn enable_sample_collection(&mut self) {
         self.collect_samples = true;
     }
@@ -187,13 +189,10 @@ impl PerfStats {
         self.encode_queue_depth_samples = presenter.encode_queue_depth_samples.clone();
         self.encode_in_flight_samples = presenter.encode_in_flight_samples.clone();
     }
+}
 
-    pub fn clear_blit_metrics(&mut self) {
-        self.blit_ms = 0.0;
-        self.blit_samples = 0;
-        self.blit_samples_ms.clear();
-    }
-
+#[cfg(any(test, feature = "dev-tools"))]
+impl PerfStats {
     pub(crate) fn render_samples_ms(&self) -> &[f64] {
         &self.render_samples_ms
     }

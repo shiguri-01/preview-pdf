@@ -47,6 +47,7 @@ impl SearchRuntime {
         self.state.open_palette()
     }
 
+    #[cfg(any(test, feature = "dev-tools"))]
     pub fn is_in_progress(&self) -> bool {
         self.state.in_progress
     }
@@ -882,7 +883,7 @@ mod tests {
                 SearchMatcherKind::ContainsInsensitive,
             )
             .expect("submit should succeed");
-        app.clear_notice();
+        app.notice = None;
         state
             .cancel(Arc::clone(&backend), &mut engine)
             .expect("cancel should succeed");

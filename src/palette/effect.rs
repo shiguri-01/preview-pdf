@@ -4,6 +4,7 @@ use crate::command::Command;
 use crate::input::InputHistoryRecord;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum PalettePostAction {
     Close,
     Reopen {

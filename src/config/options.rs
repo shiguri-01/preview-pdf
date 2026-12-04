@@ -3,7 +3,9 @@ use serde::{Deserialize, Serialize};
 use crate::app::{PageLayoutMode, SpreadCoverPolicy, SpreadDirection};
 use crate::presenter::GraphicsProtocol;
 
-pub use super::keymap::{KeymapBinding, KeymapOptions, KeymapPreset, KeymapWhen};
+#[cfg(test)]
+pub use super::keymap::{KeymapBinding, KeymapWhen};
+pub use super::keymap::{KeymapOptions, KeymapPreset};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

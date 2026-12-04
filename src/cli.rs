@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 
+use crate::app::PageLayoutMode;
+use crate::config::{AppOptions, ConfigFileSelection, RenderOptions, ViewOptions, WatchOptions};
+use crate::presenter::GraphicsProtocol;
 use clap::{ArgAction, Parser};
-use pvf::app::PageLayoutMode;
-use pvf::config::{AppOptions, ConfigFileSelection, RenderOptions, ViewOptions, WatchOptions};
-use pvf::presenter::GraphicsProtocol;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct CliOptions {
@@ -62,7 +62,6 @@ struct Cli {
     pdf_path: PathBuf,
 }
 
-#[cfg(not(test))]
 pub(super) fn parse() -> CliOptions {
     parse_cli(Cli::parse())
 }
@@ -106,10 +105,10 @@ fn parse_cli(cli: Cli) -> CliOptions {
 mod tests {
     use std::path::PathBuf;
 
+    use crate::app::PageLayoutMode;
+    use crate::config::ConfigFileSelection;
+    use crate::presenter::GraphicsProtocol;
     use clap::{Parser, error::ErrorKind};
-    use pvf::app::PageLayoutMode;
-    use pvf::config::ConfigFileSelection;
-    use pvf::presenter::GraphicsProtocol;
 
     use super::{Cli, parse_cli};
 

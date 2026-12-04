@@ -197,6 +197,7 @@ impl Default for HeadlessConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(all(test, feature = "dev-tools")), allow(dead_code))]
 pub enum HeadlessStep {
     Key(KeyEvent),
     Keys(Vec<KeyEvent>),
@@ -205,11 +206,8 @@ pub enum HeadlessStep {
     Snapshot { label: String },
 }
 
+#[cfg(test)]
 impl HeadlessStep {
-    pub fn key(key: KeyEvent) -> Self {
-        Self::Key(key)
-    }
-
     pub fn keys(spec: &str) -> AppResult<Self> {
         Ok(Self::Keys(parse_key_sequence(spec)?))
     }
@@ -245,6 +243,7 @@ pub struct HeadlessFrameSnapshot {
     pub exited: bool,
 }
 
+#[cfg(test)]
 impl HeadlessFrameSnapshot {
     pub fn status_line(&self) -> &str {
         self.screen.rsplit('\n').next().unwrap_or("")
@@ -255,9 +254,11 @@ impl HeadlessFrameSnapshot {
 pub struct HeadlessRunReport {
     pub frames: Vec<HeadlessFrameSnapshot>,
     pub final_frame: HeadlessFrameSnapshot,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub exited: bool,
 }
 
+#[cfg(test)]
 impl HeadlessRunReport {
     pub fn frame(&self, label: &str) -> Option<&HeadlessFrameSnapshot> {
         self.frames.iter().find(|frame| frame.label == label)

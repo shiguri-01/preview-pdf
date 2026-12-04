@@ -126,10 +126,6 @@ impl PaletteSessionController {
         Ok(())
     }
 
-    pub fn is_open(&self) -> bool {
-        self.active.is_some()
-    }
-
     pub fn active_kind(&self) -> Option<PaletteKind> {
         self.active.as_ref().map(|session| session.kind)
     }
@@ -491,7 +487,7 @@ mod tests {
         let app = AppState::default();
         let extensions = ExtensionUiSnapshot::default();
 
-        assert!(!session.is_open());
+        assert!(session.active_kind().is_none());
         assert_eq!(session.active_kind(), None);
         assert!(!session.active_input_is_empty());
         assert!(!session.close());

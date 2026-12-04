@@ -57,10 +57,6 @@ impl InputHistoryService {
     pub fn search_snapshot(&self) -> InputHistorySnapshot {
         self.search_queries.snapshot()
     }
-
-    pub fn last_command(&self) -> Option<&str> {
-        self.commands.last()
-    }
 }
 
 #[derive(Debug, Default)]
@@ -90,10 +86,6 @@ impl HistoryRing {
             entries: self.entries.iter().cloned().collect(),
         }
     }
-
-    fn last(&self) -> Option<&str> {
-        self.entries.back().map(String::as_str)
-    }
 }
 
 #[cfg(test)]
@@ -115,7 +107,6 @@ mod tests {
             snapshot.entries(),
             &["prev-page".to_string(), "next-page".to_string()]
         );
-        assert_eq!(history.last_command(), Some("next-page"));
     }
 
     #[test]

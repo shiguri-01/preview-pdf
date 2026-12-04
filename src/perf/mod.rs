@@ -1,3 +1,4 @@
+#[cfg(feature = "dev-tools")]
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -125,10 +126,6 @@ impl PerfScenarioId {
         &Self::ALL
     }
 
-    pub fn id(self) -> &'static str {
-        self.as_str()
-    }
-
     pub fn parameters(self, run: &PerfSuiteConfig) -> PerfScenarioParameters {
         PerfScenarioParameters {
             page_steps: match self {
@@ -228,12 +225,6 @@ impl PerfIterationSnapshot {
 pub struct PerfPdfInfo {
     pub path: String,
     pub doc_id: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct PerfScenarioInfo {
-    pub id: PerfScenarioId,
-    pub parameters: PerfScenarioParameters,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -386,6 +377,7 @@ fn validate_suite_config(config: &PerfSuiteConfig) -> AppResult<()> {
     Ok(())
 }
 
+#[cfg(feature = "dev-tools")]
 pub fn write_report(report: &PerfSuiteReport, out: Option<&Path>) -> AppResult<()> {
     let json = serde_json::to_string_pretty(report)
         .map_err(|err| AppError::unsupported(format!("failed to serialize perf report: {err}")))?;
@@ -487,7 +479,10 @@ mod tests {
     #[test]
     fn parses_perf_scenarios() {
         for scenario in PerfScenarioId::all() {
-            assert_eq!(PerfScenarioId::from_str(scenario.id()).unwrap(), *scenario);
+            assert_eq!(
+                PerfScenarioId::from_str(&scenario.to_string()).unwrap(),
+                *scenario
+            );
         }
         assert!(PerfScenarioId::from_str("all").is_err());
         assert!(PerfScenarioId::from_str("unknown").is_err());

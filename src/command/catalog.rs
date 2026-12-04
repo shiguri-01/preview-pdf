@@ -130,8 +130,10 @@ macro_rules! define_commands {
         }
 
         impl CommandId {
+            #[cfg(test)]
             pub const ALL: &'static [Self] = &[$(Self::$variant,)+];
 
+            #[cfg(test)]
             pub fn all() -> &'static [Self] {
                 Self::ALL
             }

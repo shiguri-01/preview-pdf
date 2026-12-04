@@ -101,11 +101,6 @@ impl SearchState {
         &self.palette_entries
     }
 
-    #[cfg(test)]
-    pub fn total_hit_pages(&self) -> usize {
-        self.hits.len()
-    }
-
     pub fn status_bar_segment(&self) -> Option<String> {
         if self.query.is_empty() {
             return None;
@@ -373,8 +368,8 @@ mod tests {
             std::thread::yield_now();
         };
         assert!(completed);
-        assert_eq!(state.total_hit_pages(), 2);
         assert_eq!(state.palette_entries().len(), 2);
+        assert_eq!(state.status_bar_segment().as_deref(), Some("SEARCH 2 hits"));
         assert!(state.highlight_for_page(PageIndex(0)).is_some());
         assert!(state.highlight_for_page(PageIndex(1)).is_none());
         assert!(state.highlight_for_page(PageIndex(2)).is_some());

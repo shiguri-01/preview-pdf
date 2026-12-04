@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::PdfDocument;
+use super::{PdfDocument, TextPage};
 
 static TEMP_PATH_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -175,6 +175,10 @@ pub(crate) fn build_pdf_from_objects(objects: &[String]) -> Vec<u8> {
     );
 
     bytes
+}
+
+pub(crate) fn plain_text(page: &TextPage) -> String {
+    page.glyphs.iter().map(|glyph| glyph.ch).collect()
 }
 
 fn escape_literal_string(text: &str) -> String {

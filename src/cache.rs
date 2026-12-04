@@ -147,16 +147,6 @@ where
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn memory_bytes(&self) -> usize {
-        self.memory_bytes
-    }
-
     pub(crate) fn hit_rate(&self) -> f64 {
         let lookups = self.hits + self.misses;
         if lookups == 0 {
@@ -297,7 +287,7 @@ mod tests {
 
         assert_eq!(cache.peek(&1), Some(&"one"));
         assert_eq!(cache.peek(&2), None);
-        assert_eq!(cache.memory_bytes(), 2);
+        assert_eq!(cache.memory_bytes, 2);
         assert_eq!(cache.hit_rate(), 0.5);
     }
 
@@ -324,7 +314,7 @@ mod tests {
         assert!(cache.insert(3, "three", 6, false));
 
         assert_eq!(cache.peek(&1), None);
-        assert_eq!(cache.memory_bytes(), 10);
+        assert_eq!(cache.memory_bytes, 10);
     }
 
     #[test]
@@ -334,8 +324,8 @@ mod tests {
 
         assert!(cache.insert(1, "uno", 7, false));
 
-        assert_eq!(cache.len(), 1);
-        assert_eq!(cache.memory_bytes(), 7);
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.memory_bytes, 7);
         assert_eq!(cache.peek(&1), Some(&"uno"));
     }
 
@@ -347,12 +337,12 @@ mod tests {
         assert!(!cache.insert(2, "two", 6, false));
         assert_eq!(cache.peek(&1), Some(&"one"));
         assert_eq!(cache.peek(&2), None);
-        assert_eq!(cache.memory_bytes(), 4);
+        assert_eq!(cache.memory_bytes, 4);
 
         assert!(cache.insert(2, "two", 6, true));
         assert_eq!(cache.peek(&1), None);
         assert_eq!(cache.peek(&2), Some(&"two"));
-        assert_eq!(cache.memory_bytes(), 6);
+        assert_eq!(cache.memory_bytes, 6);
     }
 
     #[test]
@@ -383,7 +373,7 @@ mod tests {
         assert_eq!(cache.peek(&1), Some(&"one"));
         assert_eq!(cache.peek(&2), Some(&"two"));
         assert_eq!(cache.peek(&3), None);
-        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.entries.len(), 2);
     }
 
     #[test]
@@ -396,8 +386,8 @@ mod tests {
         assert_eq!(cache.peek(&1), Some(&"one"));
 
         assert!(cache.try_insert_without_eviction(1, "uno", 5));
-        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.entries.len(), 1);
         assert_eq!(cache.peek(&1), Some(&"uno"));
-        assert_eq!(cache.memory_bytes(), 5);
+        assert_eq!(cache.memory_bytes, 5);
     }
 }

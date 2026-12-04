@@ -94,7 +94,7 @@ fn pan_cell_origin_px(cells: i32, cell_px: u16, max_px: u32) -> u32 {
         .min(max_px)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct QuantizedScale(u32);
 
 impl QuantizedScale {
@@ -108,11 +108,6 @@ impl QuantizedScale {
 
     pub fn as_f32(self) -> f32 {
         self.0 as f32 / 1000.0
-    }
-
-    #[cfg(test)]
-    pub const fn milli(self) -> u32 {
-        self.0
     }
 }
 
@@ -373,8 +368,8 @@ mod tests {
         let large =
             compute_target_scale(Rect::new(0, 0, 240, 80), (10, 20), (612.0, 792.0), 1.0, 2.5);
 
-        assert!(small.milli() <= medium.milli());
-        assert!(medium.milli() <= large.milli());
+        assert!(small <= medium);
+        assert!(medium <= large);
         assert!(large.as_f32() <= 2.5);
 
         // Giant zoom on US Letter is capped by pixel budget instead of scaling to 10.0x (~194 MiB).

@@ -64,10 +64,3 @@ pub struct TextPage {
     pub glyphs: Vec<TextGlyph>,
     pub dropped_glyphs: usize,
 }
-
-impl TextPage {
-    #[cfg(test)]
-    pub fn plain_text(&self) -> String {
-        self.glyphs.iter().map(|glyph| glyph.ch).collect()
-    }
-}

@@ -1,17 +1,15 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config::{AppConfig, PartialConfig};
 use crate::keymap::parse_keymap_patch;
 use crate::pdf::PdfDocument;
-use crate::runtime::{HeadlessConfig, HeadlessRunReport, HeadlessStep, run_headless};
+use crate::pdf::test_support::{build_pdf, build_pdf_with_outline, unique_temp_path};
+use crate::runtime::{
+    HeadlessConfig, HeadlessFrameSnapshot, HeadlessRunReport, HeadlessStep, run_headless,
+};
 use crate::viewer::Mode;
-
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 struct TempPdf {
     path: PathBuf,
@@ -19,28 +17,18 @@ struct TempPdf {
 
 impl TempPdf {
     fn from_bytes(label: &str, bytes: &[u8]) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock should be after unix epoch")
-            .as_nanos();
-        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let mut path = std::env::temp_dir();
-        path.push(format!(
-            "pvf_tui_{label}_{}_{}_{}.pdf",
-            process::id(),
-            nanos,
-            counter
-        ));
+        let mut path = unique_temp_path(label);
+        path.set_extension("pdf");
         fs::write(&path, bytes).expect("temp pdf should be written");
         Self { path }
     }
 
     fn text(label: &str, pages: &[&str]) -> Self {
-        Self::from_bytes(label, &build_pdf(pages, &[]))
+        Self::from_bytes(label, &build_pdf(pages))
     }
 
     fn with_outline(label: &str, pages: &[&str], outline: &[(&str, usize)]) -> Self {
-        Self::from_bytes(label, &build_pdf(pages, outline))
+        Self::from_bytes(label, &build_pdf_with_outline(pages, outline))
     }
 
     fn path(&self) -> &Path {
@@ -58,106 +46,16 @@ impl Drop for TempPdf {
     }
 }
 
-fn build_pdf(page_texts: &[&str], outline: &[(&str, usize)]) -> Vec<u8> {
-    let page_count = page_texts.len().max(1);
-    let page_ids: Vec<usize> = (0..page_count).map(|i| 4 + i * 2).collect();
-    let outlines_id = 4 + page_count * 2;
-
-    let mut objects = Vec::new();
-    if outline.is_empty() {
-        objects.push("<< /Type /Catalog /Pages 2 0 R >>".to_string());
-    } else {
-        objects.push(format!(
-            "<< /Type /Catalog /Pages 2 0 R /Outlines {outlines_id} 0 R >>"
-        ));
-    }
-
-    let kids = page_ids
-        .iter()
-        .map(|id| format!("{id} 0 R"))
-        .collect::<Vec<_>>()
-        .join(" ");
-    objects.push(format!(
-        "<< /Type /Pages /Kids [{kids}] /Count {page_count} >>"
-    ));
-    objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string());
-
-    for index in 0..page_count {
-        let text = page_texts.get(index).copied().unwrap_or("");
-        let escaped = escape_pdf_string(text);
-        let stream = format!("BT /F1 14 Tf 36 260 Td ({escaped}) Tj ET");
-        let content_id = 5 + index * 2;
-        objects.push(format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << /Font << /F1 3 0 R >> >> /Contents {content_id} 0 R >>"
-        ));
-        objects.push(format!(
-            "<< /Length {} >>\nstream\n{stream}\nendstream",
-            stream.len()
-        ));
-    }
-
-    if !outline.is_empty() {
-        let first_id = outlines_id + 1;
-        let last_id = outlines_id + outline.len();
-        objects.push(format!(
-            "<< /First {first_id} 0 R /Last {last_id} 0 R /Count {} >>",
-            outline.len()
-        ));
-        for (idx, (title, target_page)) in outline.iter().enumerate() {
-            let item_id = first_id + idx;
-            let page_obj_id = page_ids[*target_page];
-            let prev = if idx > 0 {
-                format!(" /Prev {} 0 R", item_id - 1)
-            } else {
-                String::new()
-            };
-            let next = if idx + 1 < outline.len() {
-                format!(" /Next {} 0 R", item_id + 1)
-            } else {
-                String::new()
-            };
-            let escaped_title = escape_pdf_string(title);
-            objects.push(format!(
-                "<< /Title ({escaped_title}) /Parent {outlines_id} 0 R /Dest [{page_obj_id} 0 R /Fit]{prev}{next} >>"
-            ));
-        }
-    }
-
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
-    let mut offsets = vec![0_usize];
-    for (index, object) in objects.iter().enumerate() {
-        offsets.push(bytes.len());
-        bytes.extend_from_slice(format!("{} 0 obj\n{object}\nendobj\n", index + 1).as_bytes());
-    }
-    let xref_start = bytes.len();
-    bytes.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
-    bytes.extend_from_slice(b"0000000000 65535 f \n");
-    for offset in offsets.iter().skip(1) {
-        bytes.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
-    }
-    bytes.extend_from_slice(
-        format!(
-            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
-            objects.len() + 1,
-            xref_start
-        )
-        .as_bytes(),
-    );
-    bytes
+fn status_line(frame: &HeadlessFrameSnapshot) -> &str {
+    frame.screen.rsplit('\n').next().unwrap_or("")
 }
 
-fn escape_pdf_string(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '(' => out.push_str("\\("),
-            ')' => out.push_str("\\)"),
-            _ => out.push(ch),
-        }
-    }
-    out
+fn snapshot<'a>(report: &'a HeadlessRunReport, label: &str) -> &'a HeadlessFrameSnapshot {
+    report
+        .frames
+        .iter()
+        .find(|frame| frame.label == label)
+        .unwrap_or_else(|| panic!("missing snapshot {label}"))
 }
 
 async fn run_scenario(
@@ -190,9 +88,9 @@ async fn initial_open_renders_first_page_with_image_and_status() {
         frame.notice
     );
     assert!(
-        frame.status_line().contains("p.1/3"),
+        status_line(frame).contains("p.1/3"),
         "expected p.1/3 in status line, got: {:?}",
-        frame.status_line()
+        status_line(frame)
     );
     assert!(
         !frame.screen.contains("error:") && !frame.screen.contains("Could not render"),
@@ -226,15 +124,13 @@ async fn keyboard_navigation_updates_page_and_status_bar() {
         ("after-gg", 0, "p.1/3"),
         ("after-G", 2, "p.3/3"),
     ] {
-        let frame = report
-            .frame(label)
-            .unwrap_or_else(|| panic!("missing snapshot {label}"));
+        let frame = snapshot(&report, label);
         assert_eq!(frame.current_page, expected_page, "{label} page mismatch");
         assert!(frame.viewer_has_image, "{label} should render page image");
         assert!(
-            frame.status_line().contains(expected_status),
+            status_line(frame).contains(expected_status),
             "{label} expected {expected_status} in status line, got: {:?}",
-            frame.status_line()
+            status_line(frame)
         );
     }
 }
@@ -253,7 +149,7 @@ async fn command_palette_goto_jumps_and_escape_cancels_cleanly() {
 
     let report = run_scenario(pdf.open_backend(), HeadlessConfig::default(), steps).await;
 
-    let opened = report.frame("palette-open").expect("palette-open snapshot");
+    let opened = snapshot(&report, "palette-open");
     assert_eq!(opened.mode, Mode::Palette);
     assert!(opened.palette_open);
     assert_eq!(opened.current_page, 0);
@@ -263,9 +159,7 @@ async fn command_palette_goto_jumps_and_escape_cancels_cleanly() {
         opened.screen
     );
 
-    let escaped = report
-        .frame("palette-escaped")
-        .expect("palette-escaped snapshot");
+    let escaped = snapshot(&report, "palette-escaped");
     assert_eq!(escaped.mode, Mode::Normal);
     assert!(!escaped.palette_open);
     assert_eq!(escaped.current_page, 0);
@@ -275,14 +169,14 @@ async fn command_palette_goto_jumps_and_escape_cancels_cleanly() {
         escaped.screen
     );
 
-    let after_goto = report.frame("after-goto").expect("after-goto snapshot");
+    let after_goto = snapshot(&report, "after-goto");
     assert_eq!(after_goto.mode, Mode::Normal);
     assert!(!after_goto.palette_open);
     assert_eq!(after_goto.current_page, 1);
     assert!(
-        after_goto.status_line().contains("p.2/3"),
+        status_line(after_goto).contains("p.2/3"),
         "expected p.2/3 after :goto 2, got: {:?}",
-        after_goto.status_line()
+        status_line(after_goto)
     );
 }
 
@@ -309,38 +203,36 @@ async fn search_flow_finds_matches_navigates_hits_and_cancels_cleanly() {
 
     let report = run_scenario(pdf.open_backend(), HeadlessConfig::default(), steps).await;
 
-    let done = report.frame("search-done").expect("search-done snapshot");
+    let done = snapshot(&report, "search-done");
     assert_eq!(done.mode, Mode::Normal);
     assert!(
-        done.status_line().contains("SEARCH 2 hits"),
+        status_line(done).contains("SEARCH 2 hits"),
         "expected SEARCH 2 hits in status line, got: {:?}",
-        done.status_line()
+        status_line(done)
     );
 
-    let hit1 = report.frame("hit-1").expect("hit-1 snapshot");
+    let hit1 = snapshot(&report, "hit-1");
     assert_eq!(hit1.current_page, 0);
     assert!(
-        hit1.status_line().contains("SEARCH 1/2"),
+        status_line(hit1).contains("SEARCH 1/2"),
         "expected SEARCH 1/2 in status line, got: {:?}",
-        hit1.status_line()
+        status_line(hit1)
     );
 
-    let hit2 = report.frame("hit-2").expect("hit-2 snapshot");
+    let hit2 = snapshot(&report, "hit-2");
     assert_eq!(hit2.current_page, 2);
     assert!(
-        hit2.status_line().contains("SEARCH 2/2") && hit2.status_line().contains("p.3/3"),
+        status_line(hit2).contains("SEARCH 2/2") && status_line(hit2).contains("p.3/3"),
         "expected SEARCH 2/2 and p.3/3 in status line, got: {:?}",
-        hit2.status_line()
+        status_line(hit2)
     );
 
-    let canceled = report
-        .frame("search-canceled")
-        .expect("search-canceled snapshot");
+    let canceled = snapshot(&report, "search-canceled");
     assert_eq!(canceled.mode, Mode::Normal);
     assert!(
-        !canceled.status_line().contains("SEARCH"),
+        !status_line(canceled).contains("SEARCH"),
         "expected SEARCH indicator cleared after <esc>, got: {:?}",
-        canceled.status_line()
+        status_line(canceled)
     );
 }
 
@@ -360,7 +252,7 @@ async fn outline_palette_jumps_to_selected_chapter() {
 
     let report = run_scenario(pdf.open_backend(), HeadlessConfig::default(), steps).await;
 
-    let opened = report.frame("outline-open").expect("outline-open snapshot");
+    let opened = snapshot(&report, "outline-open");
     assert_eq!(opened.mode, Mode::Palette);
     assert!(opened.palette_open);
     assert!(
@@ -369,14 +261,14 @@ async fn outline_palette_jumps_to_selected_chapter() {
         opened.screen
     );
 
-    let jumped = report.frame("after-jump").expect("after-jump snapshot");
+    let jumped = snapshot(&report, "after-jump");
     assert_eq!(jumped.mode, Mode::Normal);
     assert!(!jumped.palette_open);
     assert_eq!(jumped.current_page, 2);
     assert!(
-        jumped.status_line().contains("p.3/3"),
+        status_line(jumped).contains("p.3/3"),
         "expected p.3/3 after jumping to Conclusion, got: {:?}",
-        jumped.status_line()
+        status_line(jumped)
     );
 }
 
@@ -392,7 +284,7 @@ async fn help_overlay_displays_and_closes_on_escape() {
 
     let report = run_scenario(pdf.open_backend(), HeadlessConfig::default(), steps).await;
 
-    let opened = report.frame("help-open").expect("help-open snapshot");
+    let opened = snapshot(&report, "help-open");
     assert_eq!(opened.mode, Mode::Help);
     assert!(
         opened.screen.contains("Help") && opened.screen.contains("Navigation"),
@@ -400,7 +292,7 @@ async fn help_overlay_displays_and_closes_on_escape() {
         opened.screen
     );
 
-    let closed = report.frame("help-closed").expect("help-closed snapshot");
+    let closed = snapshot(&report, "help-closed");
     assert_eq!(closed.mode, Mode::Normal);
     assert!(closed.viewer_has_image);
     assert!(
@@ -421,13 +313,11 @@ async fn terminal_resize_rerenders_cleanly() {
 
     let report = run_scenario(pdf.open_backend(), HeadlessConfig::default(), steps).await;
 
-    let before = report
-        .frame("before-resize")
-        .expect("before-resize snapshot");
+    let before = snapshot(&report, "before-resize");
     assert_eq!((before.width, before.height), (100, 30));
     assert_eq!(before.screen.split('\n').count(), 30);
 
-    let after = report.frame("after-resize").expect("after-resize snapshot");
+    let after = snapshot(&report, "after-resize");
     assert_eq!((after.width, after.height), (60, 20));
     assert_eq!(after.screen.split('\n').count(), 20);
     assert!(after.viewer_has_image, "expected image after resize");
@@ -437,9 +327,9 @@ async fn terminal_resize_rerenders_cleanly() {
         after.notice
     );
     assert!(
-        after.status_line().contains("p.1/3"),
+        status_line(after).contains("p.1/3"),
         "expected status line after resize, got: {:?}",
-        after.status_line()
+        status_line(after)
     );
 }
 
@@ -449,7 +339,7 @@ async fn document_reload_clamps_current_page_and_updates_page_count() {
     // HayroPdfBackend reads bytes into memory on open(), so rewriting the file on
     // disk afterward lets ReloadFile exercise the full reload path from disk.
     let backend = pdf.open_backend();
-    fs::write(pdf.path(), build_pdf(&["New 1", "New 2"], &[]))
+    fs::write(pdf.path(), build_pdf(&["New 1", "New 2"]))
         .expect("shorter replacement pdf should be written");
 
     let steps = vec![
@@ -461,18 +351,16 @@ async fn document_reload_clamps_current_page_and_updates_page_count() {
 
     let report = run_scenario(backend, HeadlessConfig::default(), steps).await;
 
-    let before = report
-        .frame("before-reload")
-        .expect("before-reload snapshot");
+    let before = snapshot(&report, "before-reload");
     assert_eq!(before.current_page, 2);
     assert_eq!(before.page_count, 3);
     assert!(
-        before.status_line().contains("p.3/3"),
+        status_line(before).contains("p.3/3"),
         "expected p.3/3 before reload, got: {:?}",
-        before.status_line()
+        status_line(before)
     );
 
-    let after = report.frame("after-reload").expect("after-reload snapshot");
+    let after = snapshot(&report, "after-reload");
     assert_eq!(after.current_page, 1);
     assert_eq!(after.page_count, 2);
     assert!(
@@ -485,9 +373,9 @@ async fn document_reload_clamps_current_page_and_updates_page_count() {
         after.notice
     );
     assert!(
-        after.status_line().contains("p.2/2"),
+        status_line(after).contains("p.2/2"),
         "expected clamped p.2/2 after reload, got: {:?}",
-        after.status_line()
+        status_line(after)
     );
 }
 
@@ -503,7 +391,7 @@ async fn quit_key_exits_headless_runtime_cleanly() {
 
     assert!(report.exited, "expected headless runtime to report exited");
     assert!(report.final_frame.exited);
-    assert!(report.frame("before-quit").is_some());
+    let _ = snapshot(&report, "before-quit");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -516,7 +404,7 @@ async fn document_reload_updates_open_outline_palette_and_prevents_stale_jump() 
     let backend = pdf.open_backend();
     fs::write(
         pdf.path(),
-        build_pdf(&["New 1", "New 2"], &[("Alpha", 0), ("Beta", 1)]),
+        build_pdf_with_outline(&["New 1", "New 2"], &[("Alpha", 0), ("Beta", 1)]),
     )
     .expect("replacement pdf should be written");
 
@@ -531,10 +419,10 @@ async fn document_reload_updates_open_outline_palette_and_prevents_stale_jump() 
 
     let report = run_scenario(backend, HeadlessConfig::default(), steps).await;
 
-    let before = report.frame("before-reload").expect("before-reload");
+    let before = snapshot(&report, "before-reload");
     assert!(before.screen.contains("Conclusion"));
 
-    let after_reload = report.frame("after-reload").expect("after-reload");
+    let after_reload = snapshot(&report, "after-reload");
     assert_eq!(after_reload.page_count, 2);
     assert_eq!(after_reload.mode, Mode::Palette);
     assert!(
@@ -548,7 +436,7 @@ async fn document_reload_updates_open_outline_palette_and_prevents_stale_jump() 
         after_reload.screen
     );
 
-    let after_jump = report.frame("after-jump").expect("after-jump");
+    let after_jump = snapshot(&report, "after-jump");
     assert_eq!(after_jump.mode, Mode::Normal);
     assert!(!after_jump.palette_open);
     assert_eq!(after_jump.current_page, 1);
@@ -570,8 +458,8 @@ async fn help_scroll_clamps_to_bottom_and_scrolls_up_immediately() {
         ..HeadlessConfig::default()
     };
     let report = run_scenario(pdf.open_backend(), config, steps).await;
-    let at_bottom = report.frame("at-bottom").expect("at-bottom");
-    let after_k = report.frame("after-one-k").expect("after-one-k");
+    let at_bottom = snapshot(&report, "at-bottom");
+    let after_k = snapshot(&report, "after-one-k");
     assert_ne!(
         at_bottom.screen, after_k.screen,
         "pressing k once after scrolling past bottom should immediately scroll up"
@@ -590,8 +478,8 @@ async fn pan_clamps_to_edge_and_reverses_immediately() {
     steps.push(HeadlessStep::snapshot("after-one-H"));
 
     let report = run_scenario(pdf.open_backend(), HeadlessConfig::default(), steps).await;
-    let at_edge = report.frame("at-edge").expect("at-edge");
-    let after_h = report.frame("after-one-H").expect("after-one-H");
+    let at_edge = snapshot(&report, "at-edge");
+    let after_h = snapshot(&report, "after-one-H");
     assert_ne!(
         at_edge.screen, after_h.screen,
         "pressing H once after panning past right edge should move image immediately"
@@ -617,7 +505,7 @@ async fn opening_help_from_palette_closes_palette_cleanly() {
         .await
         .expect("headless run should succeed");
 
-    let frame = report.frame("help-active").expect("help-active");
+    let frame = snapshot(&report, "help-active");
     assert_eq!(frame.mode, Mode::Help);
     assert!(!frame.palette_open, "palette should close when help opens");
     assert!(

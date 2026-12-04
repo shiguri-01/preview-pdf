@@ -160,7 +160,9 @@ mod tests {
     use hayro::hayro_syntax::Pdf;
 
     use crate::pdf::TextPage;
-    use crate::pdf::test_support::{build_pdf_from_objects, build_pdf_with_raw_streams};
+    use crate::pdf::test_support::{
+        build_pdf_from_objects, build_pdf_with_raw_streams, plain_text,
+    };
 
     use super::extract_text_page_with_device;
 
@@ -176,11 +178,11 @@ mod tests {
     #[test]
     fn fill_and_stroke_rendering_modes_extract_text_once_with_original_bounds() {
         let fill = extract_stream("BT /F1 14 Tf 36 260 Td (hello) Tj ET");
-        assert_eq!(fill.plain_text(), "hello");
+        assert_eq!(plain_text(&fill), "hello");
 
         for mode in [2, 6] {
             let page = extract_stream(&format!("BT /F1 14 Tf {mode} Tr 36 260 Td (hello) Tj ET"));
-            assert_eq!(page.plain_text(), "hello", "rendering mode {mode}");
+            assert_eq!(plain_text(&page), "hello", "rendering mode {mode}");
             assert_eq!(page.glyphs, fill.glyphs, "rendering mode {mode}");
             assert_eq!(page.dropped_glyphs, fill.dropped_glyphs);
         }
@@ -192,7 +194,7 @@ mod tests {
             let page = extract_stream(&format!(
                 "BT /F1 14 Tf {mode} Tr 36 260 Td (hello ff) Tj ET"
             ));
-            assert_eq!(page.plain_text(), "hello ff", "rendering mode {mode}");
+            assert_eq!(plain_text(&page), "hello ff", "rendering mode {mode}");
         }
     }
 
@@ -204,7 +206,7 @@ mod tests {
                     "BT /F1 14 Tf {mode} Tr 1 0 0 1 36 260 Tm ({text}) Tj \
                      1 0 0 1 36 260 Tm ({text}) Tj ET"
                 ));
-                assert_eq!(page.plain_text(), text.repeat(2), "rendering mode {mode}");
+                assert_eq!(plain_text(&page), text.repeat(2), "rendering mode {mode}");
             }
         }
     }
@@ -218,7 +220,7 @@ mod tests {
              BT /F1 14 Tf 1 Tr 36 260 Td (hello) Tj ET",
         ] {
             let page = extract_stream(stream);
-            assert_eq!(page.plain_text(), "hellohello");
+            assert_eq!(plain_text(&page), "hellohello");
             assert_ne!(page.glyphs[0].bbox, page.glyphs[5].bbox);
         }
     }
@@ -246,7 +248,7 @@ mod tests {
                 ),
                 format!("<< /Length {} >>\nstream\n{cmap}\nendstream", cmap.len()),
             ]));
-            assert_eq!(page.plain_text(), "ffiffi", "rendering mode {mode}");
+            assert_eq!(plain_text(&page), "ffiffi", "rendering mode {mode}");
             assert_eq!(page.glyphs.len(), 6);
         }
     }
@@ -276,7 +278,7 @@ mod tests {
                     char_proc.len()
                 ),
             ]));
-            assert_eq!(page.plain_text(), "AA", "rendering mode {mode}");
+            assert_eq!(plain_text(&page), "AA", "rendering mode {mode}");
             assert!(page.glyphs.iter().all(|glyph| glyph.bbox.is_none()));
             assert_eq!(page.dropped_glyphs, 2, "rendering mode {mode}");
         }

@@ -15,7 +15,7 @@ use crate::command::Action;
 use crate::config::AppConfig;
 use crate::error::{AppError, AppResult};
 use crate::keymap::SequenceResolver;
-#[cfg(test)]
+#[cfg(any(test, feature = "dev-tools"))]
 use crate::keymap::parse_key_sequence;
 use crate::metrics::{PerfStats, RedrawReason};
 use crate::pdf::PdfDocument;
@@ -199,7 +199,6 @@ pub enum HeadlessStep {
 
 #[cfg(any(test, feature = "dev-tools"))]
 impl HeadlessStep {
-    #[cfg(test)]
     pub fn keys(spec: &str) -> AppResult<Self> {
         let shortcuts = parse_key_sequence(spec)?;
         let events: Vec<KeyEvent> = shortcuts
@@ -248,26 +247,12 @@ pub struct HeadlessFrameSnapshot {
     pub exited: bool,
 }
 
-#[cfg(test)]
-impl HeadlessFrameSnapshot {
-    pub fn status_line(&self) -> &str {
-        self.screen.rsplit('\n').next().unwrap_or("")
-    }
-}
-
 #[cfg(any(test, feature = "dev-tools"))]
 #[derive(Debug, Clone, PartialEq)]
 pub struct HeadlessRunReport {
     pub frames: Vec<HeadlessFrameSnapshot>,
     pub final_frame: HeadlessFrameSnapshot,
     pub exited: bool,
-}
-
-#[cfg(test)]
-impl HeadlessRunReport {
-    pub fn frame(&self, label: &str) -> Option<&HeadlessFrameSnapshot> {
-        self.frames.iter().find(|frame| frame.label == label)
-    }
 }
 
 #[cfg(any(test, feature = "dev-tools"))]

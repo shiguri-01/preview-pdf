@@ -123,12 +123,6 @@ impl PdfDocument {
         }
     }
 
-    #[cfg(test)]
-    pub fn render_page(&self, page: usize, scale: f32) -> AppResult<RgbaFrame> {
-        let render_cache = RenderCache::new();
-        self.render_page_with_cache(page, scale, &render_cache)
-    }
-
     fn render_page_with_cache<'a>(
         &'a self,
         page: usize,
@@ -200,7 +194,7 @@ mod tests {
 
     use crate::error::AppError;
     use crate::pdf::test_support::{
-        build_pdf, build_pdf_from_objects, build_pdf_with_raw_streams, unique_temp_path,
+        build_pdf, build_pdf_from_objects, build_pdf_with_raw_streams, plain_text, unique_temp_path,
     };
 
     use super::PdfDocument;
@@ -237,7 +231,10 @@ mod tests {
         assert!((width - 300.0).abs() < f32::EPSILON);
         assert!((height - 300.0).abs() < f32::EPSILON);
 
-        let frame = doc.render_page(0, 1.0).expect("render should succeed");
+        let frame = doc
+            .render_context()
+            .render_page(0, 1.0)
+            .expect("render should succeed");
         assert!(frame.width > 0);
         assert!(frame.height > 0);
         assert_eq!(
@@ -264,7 +261,10 @@ mod tests {
         fs::write(&file, build_pdf(&["hello"])).expect("test file should be created");
         let doc = PdfDocument::open(&file).expect("doc should open");
 
-        let err = doc.render_page(8, 1.0).expect_err("page should be invalid");
+        let err = doc
+            .render_context()
+            .render_page(8, 1.0)
+            .expect_err("page should be invalid");
         assert!(matches!(
             err,
             AppError::InvalidArgument(message) if message == "page index is out of range"
@@ -280,10 +280,8 @@ mod tests {
             .expect("test file should be created");
 
         let doc = PdfDocument::open(&file).expect("doc should open");
-        let text = doc
-            .extract_text_page(0)
-            .expect("extract should succeed")
-            .plain_text();
+        let page = doc.extract_text_page(0).expect("extract should succeed");
+        let text = plain_text(&page);
         let normalized: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
         assert!(normalized.contains("helloworld"));
         assert!(!normalized.contains("secondpage"));
@@ -301,11 +299,8 @@ mod tests {
         .expect("test file should be created");
 
         let doc = PdfDocument::open(&file).expect("doc should open");
-        let text = doc
-            .extract_text_page(0)
-            .expect("extract should succeed")
-            .plain_text()
-            .to_lowercase();
+        let page = doc.extract_text_page(0).expect("extract should succeed");
+        let text = plain_text(&page).to_lowercase();
         assert!(text.contains("helloworld") && !text.contains("hello world"));
 
         fs::remove_file(&file).expect("test file should be removed");

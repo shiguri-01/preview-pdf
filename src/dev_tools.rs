@@ -5,12 +5,10 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use clap::Parser;
-use crossterm::event::KeyEvent;
 use unicode_width::UnicodeWidthStr;
 
 use crate::config::AppConfig;
 use crate::error::{AppError, AppResult};
-use crate::keymap::parse_key_sequence;
 use crate::pdf::PdfDocument;
 use crate::perf::{PerfScenarioId, PerfSuiteConfig, run_suite, write_report};
 use crate::runtime::{HeadlessConfig, HeadlessFrameSnapshot, HeadlessStep, run_headless};
@@ -104,15 +102,7 @@ fn parse_cli_steps(spec: Option<&str>) -> AppResult<Vec<HeadlessStep>> {
         if segment.is_empty() {
             continue;
         }
-        let keys: Vec<KeyEvent> = parse_key_sequence(segment)?
-            .into_iter()
-            .map(|s| KeyEvent::new(s.code(), s.modifiers()))
-            .collect();
-        if keys.len() == 1 {
-            steps.push(HeadlessStep::Key(keys[0]));
-        } else {
-            steps.push(HeadlessStep::Keys(keys));
-        }
+        steps.push(HeadlessStep::keys(segment)?);
     }
 
     if steps.is_empty() {

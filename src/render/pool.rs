@@ -196,16 +196,24 @@ impl RasterPool {
         cv.notify_one();
     }
 
-    pub fn prune_stale_prefetch(&self, current_epoch: DocEpoch, current_generation: u64) -> usize {
+    pub fn prune_stale_prefetch(
+        &self,
+        current_epoch: DocEpoch,
+        current_generation: u64,
+    ) -> Vec<RasterKey> {
         let (lock, _) = &*self.shared;
         let mut q = lock.lock().expect("raster queue lock");
-        let before = q.len();
-        q.entries.retain(|_, (_, task)| {
-            task.doc.epoch() == current_epoch
+        let mut removed = Vec::new();
+        q.entries.retain(|key, (_, task)| {
+            let keep = task.doc.epoch() == current_epoch
                 && (!matches!(task.class, WorkClass::DirectionalLead)
-                    || task.generation >= current_generation)
+                    || task.generation >= current_generation);
+            if !keep {
+                removed.push(*key);
+            }
+            keep
         });
-        before.saturating_sub(q.len())
+        removed
     }
 
     pub fn queue_depth(&self) -> usize {
@@ -640,13 +648,17 @@ mod tests {
         }
 
         // Queue tasks while the worker is paused so queue pruning sees them deterministically.
+        let stale_key = make_task(&doc_stale, 0, WorkClass::CriticalCurrent, 10).key;
+        let pruned_lead_key = make_task(&doc_current, 1, WorkClass::DirectionalLead, 1).key;
         pool.enqueue(make_task(&doc_stale, 0, WorkClass::CriticalCurrent, 10));
         pool.enqueue(make_task(&doc_current, 1, WorkClass::DirectionalLead, 1));
         pool.enqueue(make_task(&doc_current, 2, WorkClass::DirectionalLead, 2));
         assert_eq!(pool.queue_depth(), 3);
 
         let pruned = pool.prune_stale_prefetch(doc_current.epoch(), 2);
-        assert_eq!(pruned, 2);
+        assert_eq!(pruned.len(), 2);
+        assert!(pruned.contains(&stale_key));
+        assert!(pruned.contains(&pruned_lead_key));
         assert_eq!(pool.queue_depth(), 1);
 
         // Unblock the worker so the surviving task runs to completion.

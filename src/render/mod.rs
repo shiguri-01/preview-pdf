@@ -148,14 +148,23 @@ impl RenderEngine {
         self.prefetch_due && !self.prefetch_queue.is_empty()
     }
 
+    fn prune_stale_raster_prefetch(&mut self, epoch: DocEpoch) {
+        let canceled = self
+            .raster_pool
+            .prune_stale_prefetch(epoch, self.nav.generation);
+        for key in &canceled {
+            self.raster_in_flight.remove(key);
+        }
+        self.perf.add_render_canceled(canceled.len());
+        self.perf.set_render_in_flight(self.raster_in_flight.len());
+        self.perf.set_queue_depth(self.raster_pool.queue_depth());
+    }
+
     pub fn on_document_reloaded(&mut self, old_epoch: DocEpoch, viewer: &Viewer) {
         self.l1.remove_epoch(old_epoch);
         self.l2.remove_epoch(old_epoch);
-        let canceled_r = self
-            .raster_pool
-            .prune_stale_prefetch(viewer.doc.epoch(), self.nav.generation);
+        self.prune_stale_raster_prefetch(viewer.doc.epoch());
         let canceled_e = self.encode_pool.prune_epoch(viewer.doc.epoch());
-        self.perf.add_render_canceled(canceled_r);
         self.perf.add_encode_canceled(canceled_e);
         self.raster_in_flight
             .retain(|k| k.epoch == viewer.doc.epoch());
@@ -220,10 +229,7 @@ impl RenderEngine {
         interactive: bool,
     ) -> PreparedScene {
         if self.nav.sync(viewer) {
-            let canceled = self
-                .raster_pool
-                .prune_stale_prefetch(viewer.doc.epoch(), self.nav.generation);
-            self.perf.add_render_canceled(canceled);
+            self.prune_stale_raster_prefetch(viewer.doc.epoch());
             self.rebuild_prefetch_plan(viewer);
         }
 
@@ -952,5 +958,104 @@ mod tests {
                 "{protocol:?}: centered single-page anchor should be emitted between {left_anchor:?} and {right_anchor:?}"
             );
         }
+    }
+
+    #[test]
+    fn pruned_prefetch_keys_clear_in_flight_and_can_be_rendered_when_visited() {
+        use std::sync::{Condvar, Mutex};
+        use std::time::Instant;
+
+        struct PausingSink {
+            tx: mpsc::Sender<WorkerMsg>,
+            pause_page: PageIndex,
+            gate: Arc<(Mutex<(bool, bool)>, Condvar)>,
+        }
+
+        impl RenderWorkerSink for PausingSink {
+            fn on_raster_complete(&self, event: RasterComplete) {
+                let page = event.key.page;
+                let _ = self.tx.send(WorkerMsg::Raster(event));
+                if page == self.pause_page {
+                    let (lock, cv) = &*self.gate;
+                    let mut state = lock.lock().expect("gate lock");
+                    state.0 = true;
+                    cv.notify_all();
+                    while !state.1 {
+                        state = cv.wait(state).expect("gate wait");
+                    }
+                }
+            }
+
+            fn on_encode_complete(&self, event: EncodeComplete) {
+                let _ = self.tx.send(WorkerMsg::Encode(event));
+            }
+        }
+
+        let doc = doc_from_text_pages(&["P1", "P2", "P3", "P4", "P5", "P6"]);
+        let doc_epoch = doc.epoch();
+        let mut viewer = Viewer::new(Arc::clone(&doc), &AppConfig::default());
+        let (tx, rx) = mpsc::channel();
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let sink = Arc::new(PausingSink {
+            tx,
+            pause_page: PageIndex::new(3),
+            gate: Arc::clone(&gate),
+        });
+        let graphics = GraphicsContext::headless_for_protocol(ProtocolType::Halfblocks);
+        let mut engine = RenderEngine::new(1, graphics, sink, &viewer);
+        let viewer_area = Rect::new(0, 0, 80, 24);
+
+        // Render page 0, step 0 -> 1 -> 2 so streak >= 2 queues directional leads for pages 3, 4, 5.
+        let _ = prepare_ready_scene(&mut engine, &mut viewer, viewer_area, &rx);
+        viewer.viewport.page = PageIndex::new(1);
+        viewer.view_revision += 1;
+        let _ = prepare_ready_scene(&mut engine, &mut viewer, viewer_area, &rx);
+        viewer.viewport.page = PageIndex::new(2);
+        viewer.view_revision += 1;
+        let _ = prepare_ready_scene(&mut engine, &mut viewer, viewer_area, &rx);
+
+        // Wait until the single raster worker pops page 3 (leaving pages 4 & 5 queued in raster_pool).
+        {
+            let (lock, cv) = &*gate;
+            let mut state = lock.lock().expect("gate lock");
+            while !state.0 {
+                state = cv.wait(state).expect("wait for page 3 pause");
+            }
+        }
+
+        // Jump back to page 0 while directional leads for pages 4 & 5 are still queued.
+        viewer.viewport.page = PageIndex::new(0);
+        viewer.view_revision += 1;
+        let _ = engine.prepare_and_dispatch(&mut viewer, viewer_area, false);
+
+        // Unblock page 3 and drain all remaining queued work from workers.
+        {
+            let (lock, cv) = &*gate;
+            lock.lock().expect("gate lock").1 = true;
+            cv.notify_all();
+        }
+        let drain_deadline = Instant::now() + Duration::from_secs(2);
+        while engine.is_busy() && Instant::now() < drain_deadline {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(WorkerMsg::Raster(ev)) => {
+                    engine.on_raster_complete(ev, doc_epoch);
+                }
+                Ok(WorkerMsg::Encode(ev)) => {
+                    engine.on_encode_complete(ev, doc_epoch);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(
+            !engine.is_busy(),
+            "pruned prefetch tasks left raster_in_flight non-empty"
+        );
+
+        // Visiting previously-pruned page 4 must dispatch and complete rendering.
+        viewer.viewport.page = PageIndex::new(4);
+        viewer.view_revision += 1;
+        let page4 = prepare_ready_scene(&mut engine, &mut viewer, viewer_area, &rx);
+        assert!(page4.all_ready);
     }
 }

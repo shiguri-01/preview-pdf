@@ -290,6 +290,7 @@ impl App {
         if dispatch.lifecycle == CommandLifecycleEffect::Quit {
             match runtime.mode {
                 RuntimeMode::Interactive { .. } => terminate_process_now(runtime),
+                #[cfg(any(test, feature = "dev-tools"))]
                 RuntimeMode::Headless => return Ok(RuntimeControl::Break),
             }
         }

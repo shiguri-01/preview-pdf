@@ -1,3 +1,4 @@
+#[cfg(feature = "dev-tools")]
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -125,6 +126,7 @@ impl PerfScenarioId {
         &Self::ALL
     }
 
+    #[cfg(test)]
     pub fn id(self) -> &'static str {
         self.as_str()
     }
@@ -228,12 +230,6 @@ impl PerfIterationSnapshot {
 pub struct PerfPdfInfo {
     pub path: String,
     pub doc_id: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct PerfScenarioInfo {
-    pub id: PerfScenarioId,
-    pub parameters: PerfScenarioParameters,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -386,6 +382,7 @@ fn validate_suite_config(config: &PerfSuiteConfig) -> AppResult<()> {
     Ok(())
 }
 
+#[cfg(feature = "dev-tools")]
 pub fn write_report(report: &PerfSuiteReport, out: Option<&Path>) -> AppResult<()> {
     let json = serde_json::to_string_pretty(report)
         .map_err(|err| AppError::unsupported(format!("failed to serialize perf report: {err}")))?;

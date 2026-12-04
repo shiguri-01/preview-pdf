@@ -126,6 +126,7 @@ impl PaletteSessionController {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn is_open(&self) -> bool {
         self.active.is_some()
     }

@@ -8,6 +8,7 @@ pub enum SearchMatcherKind {
 
 impl SearchMatcherKind {
     const VARIANTS: [Self; 2] = [Self::ContainsInsensitive, Self::ContainsSensitive];
+    #[cfg(test)]
     const VALUES: &[&str] = &["contains-insensitive", "contains-sensitive"];
 
     pub fn as_str(self) -> &'static str {
@@ -28,6 +29,7 @@ impl SearchMatcherKind {
             .find(|candidate| candidate.as_str() == value)
     }
 
+    #[cfg(test)]
     pub fn values() -> &'static [&'static str] {
         Self::VALUES
     }

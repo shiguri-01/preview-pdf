@@ -146,14 +146,17 @@ impl RatatuiImagePresenter {
         }
     }
 
+    #[cfg(test)]
     pub fn new() -> Self {
         Self::default()
     }
 
+    #[cfg(test)]
     pub fn perf_stats(&self) -> &PerfStats {
         &self.state.perf_stats
     }
 
+    #[cfg(test)]
     pub fn l2_cache_len(&self) -> usize {
         self.state.l2_cache.len()
     }
@@ -404,6 +407,7 @@ impl ImagePresenter for RatatuiImagePresenter {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "dev-tools"))]
     fn initialize_headless_for_perf(&mut self) -> AppResult<()> {
         self.config.protocol_type = ProtocolType::Halfblocks;
         self.config.protocol_label = "halfblocks";
@@ -571,14 +575,17 @@ impl ImagePresenter for RatatuiImagePresenter {
         Some(self.state.perf_stats.clone())
     }
 
+    #[cfg(any(test, feature = "dev-tools"))]
     fn reset_perf_metrics(&mut self) {
         self.state.perf_stats.reset();
     }
 
+    #[cfg(any(test, feature = "dev-tools"))]
     fn enable_perf_sample_collection(&mut self) {
         self.state.perf_stats.enable_sample_collection();
     }
 
+    #[cfg(test)]
     fn clear_perf_blit_metrics(&mut self) {
         self.state.perf_stats.clear_blit_metrics();
     }

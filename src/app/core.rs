@@ -1,9 +1,11 @@
 use std::collections::VecDeque;
 
 use crate::config::keymap::build_default_sequence_registry;
+#[cfg(any(test, feature = "dev-tools"))]
+use crate::config::load_default_app_options;
 use crate::config::{
     AppOptions, AppOptionsResolver, EventLoopPolicy, InputPolicy, RenderPolicy, ResolvedAppOptions,
-    ViewPolicy, WatchPolicy, load_default_app_options,
+    ViewPolicy, WatchPolicy,
 };
 use crate::error::AppResult;
 use crate::extension::ExtensionHost;
@@ -92,11 +94,6 @@ pub struct App {
     pub(crate) watch_policy: WatchPolicy,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct RunOptions {
-    pub watch: bool,
-}
-
 #[derive(Default)]
 pub struct AppBuilder {
     options: AppOptionsResolver,
@@ -126,11 +123,13 @@ impl AppBuilder {
 }
 
 impl App {
+    #[cfg(any(test, feature = "dev-tools"))]
     pub fn new() -> AppResult<Self> {
         let options = load_default_app_options()?;
         Self::new_with_options(options)
     }
 
+    #[cfg(any(test, feature = "dev-tools"))]
     pub fn new_with_options(options: AppOptions) -> AppResult<Self> {
         AppBuilder::new().replace_options(options).build()
     }
@@ -159,6 +158,7 @@ impl App {
         })
     }
 
+    #[cfg(any(test, feature = "dev-tools"))]
     pub(crate) fn enable_metrics_collection(&mut self) -> AppResult<()> {
         self.render.runtime.perf_stats.reset();
         self.render.presenter.initialize_headless_for_perf()?;

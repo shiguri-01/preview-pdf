@@ -4,6 +4,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::command::Command;
 use crate::condition::{BindingCondition, ConditionExpr, RuntimeConditionContext};
+#[cfg(test)]
 use crate::extension::ExtensionUiSnapshot;
 
 use super::shortcut::{ShortcutKey, format_shortcut_key};
@@ -28,6 +29,7 @@ pub struct KeyBindingContext<'a> {
 }
 
 impl<'a> KeyBindingContext<'a> {
+    #[cfg(test)]
     pub fn normal(extensions: &'a ExtensionUiSnapshot) -> Self {
         Self {
             runtime: RuntimeConditionContext::normal(extensions),
@@ -507,10 +509,6 @@ impl SequenceResolver {
         }
     }
 
-    pub fn clear(&mut self) -> bool {
-        self.state.clear()
-    }
-
     pub fn reconcile(&mut self, ctx: KeyBindingContext<'_>) -> bool {
         if self.state.is_empty() {
             return false;
@@ -526,16 +524,13 @@ impl SequenceResolver {
         self.registry.snapshot()
     }
 
+    #[cfg(test)]
     pub fn timeout(&self) -> Duration {
         self.state.timeout
     }
 
     pub fn pending_display(&self) -> Option<String> {
         (!self.state.is_empty()).then(|| format_pending_buffer(self.state.as_slice()))
-    }
-
-    pub fn has_pending(&self) -> bool {
-        !self.state.is_empty()
     }
 
     fn confirm_pending(&mut self, ctx: KeyBindingContext<'_>) -> SequenceResolution {

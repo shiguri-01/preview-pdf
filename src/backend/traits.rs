@@ -157,6 +157,7 @@ pub struct TextPage {
 }
 
 impl TextPage {
+    #[cfg(test)]
     pub fn plain_text(&self) -> String {
         self.glyphs.iter().map(|glyph| glyph.ch).collect()
     }

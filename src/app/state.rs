@@ -161,6 +161,7 @@ impl AppState {
         self.set_notice(NoticeLevel::Error, message);
     }
 
+    #[cfg(test)]
     pub fn clear_notice(&mut self) {
         self.notice = None;
     }
@@ -340,9 +341,9 @@ impl AppState {
 
 pub fn notice_action_for_error(err: AppError) -> NoticeAction {
     match err {
-        AppError::InvalidArgument(message)
-        | AppError::Unsupported(message)
-        | AppError::Unimplemented(message) => NoticeAction::warning(message),
+        AppError::InvalidArgument(message) | AppError::Unsupported(message) => {
+            NoticeAction::warning(message)
+        }
         other => NoticeAction::error(other.to_string()),
     }
 }

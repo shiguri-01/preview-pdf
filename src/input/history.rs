@@ -58,6 +58,7 @@ impl InputHistoryService {
         self.search_queries.snapshot()
     }
 
+    #[cfg(test)]
     pub fn last_command(&self) -> Option<&str> {
         self.commands.last()
     }
@@ -91,6 +92,7 @@ impl HistoryRing {
         }
     }
 
+    #[cfg(test)]
     fn last(&self) -> Option<&str> {
         self.entries.back().map(String::as_str)
     }

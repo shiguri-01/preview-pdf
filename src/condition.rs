@@ -3,6 +3,7 @@ use crate::extension::ExtensionUiSnapshot;
 use crate::palette::PaletteKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub enum ConditionExpr {
     Always,
     All(&'static [RuntimeCondition]),
@@ -88,6 +89,7 @@ fn sort_and_dedup_alternatives(alternatives: &mut Vec<Vec<RuntimeCondition>>) {
 /// command target requirements for mandatory receivers such as an active
 /// palette or active help.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum RuntimeCondition {
     ModeIs(Mode),
     ModeIsNot(Mode),
@@ -147,6 +149,7 @@ impl<'a> RuntimeConditionContext<'a> {
         }
     }
 
+    #[cfg(test)]
     pub fn normal(extensions: &'a ExtensionUiSnapshot) -> RuntimeConditionContext<'a> {
         Self::new(Mode::Normal, None, extensions)
     }

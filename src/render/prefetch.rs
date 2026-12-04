@@ -87,6 +87,7 @@ where
         Some(item.task)
     }
 
+    #[cfg(test)]
     pub fn cancel_stale_prefetch(&mut self, generation: u64) -> usize {
         self.retain(|_, meta| {
             meta.generation >= generation || meta.class.kept_on_background_stale_generation()

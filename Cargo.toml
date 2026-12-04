@@ -9,18 +9,13 @@ readme = "README.md"
 keywords = ["pdf", "terminal", "tui", "viewer", "cli"]
 categories = ["command-line-utilities"]
 exclude = ["/.agents", "/.github", "/clippy.toml", "/mise.toml"]
-default-run = "pvf"
-
-[lib]
-name = "pvf"
 
 [[bin]]
 name = "pvf"
 path = "src/main.rs"
 
-[[bench]]
-name = "perf"
-harness = false
+[features]
+dev-tools = ["dep:serde_json"]
 
 [dependencies]
 hayro = "0.9.0"
@@ -38,13 +33,16 @@ flume = "0.12.0"
 figment = "0.10.19"
 notify-debouncer-full = "0.7.0"
 serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.145"
+serde_json = { version = "1.0.145", optional = true }
 toml = "1.1.2"
 thiserror = "2.0.17"
 futures-util = "0.3.31"
 unicode-width = "0.2.2"
 unicode-segmentation = "1.12.0"
 unicode-truncate = "2.0.1"
+
+[dev-dependencies]
+serde_json = "1.0.145"
 
 [lints.rust]
 unsafe_code = "forbid"

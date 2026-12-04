@@ -5,8 +5,9 @@ description: Run or compare pvf headless benchmarks and interpret performance re
 
 # Bench
 
-Use `benches/perf.rs` as the entry point, `benches/fixtures/` as the fixture
-source, and `target/bench/` for generated fixtures and reports.
+Use `cargo run --release --features dev-tools -- perf` as the entry point,
+`benches/fixtures/` as the fixture source, and `target/bench/` for generated
+fixtures and reports.
 
 Choose the smallest run that answers the measurement question. Run benchmarks
 sequentially to avoid contention and keep unrelated variables stable.

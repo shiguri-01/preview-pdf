@@ -7,6 +7,7 @@ mod core;
 mod event_bus;
 mod event_loop;
 mod frame_ops;
+#[cfg(any(test, feature = "dev-tools"))]
 mod headless;
 mod input_ops;
 mod nav;
@@ -20,17 +21,25 @@ mod state;
 pub(crate) mod terminal_session;
 mod view_ops;
 
-pub use core::{App, AppBuilder, RunOptions};
-pub use headless::{
-    HeadlessConfig, HeadlessFrameSnapshot, HeadlessRunReport, HeadlessStep, parse_key_sequence,
-};
+#[cfg(any(test, feature = "dev-tools"))]
+pub use core::App;
+pub use core::AppBuilder;
+#[cfg(test)]
+pub use headless::HeadlessRunReport;
+#[cfg(any(test, feature = "dev-tools"))]
+pub use headless::{HeadlessConfig, HeadlessStep};
+#[cfg(feature = "dev-tools")]
+pub use headless::{HeadlessFrameSnapshot, parse_key_sequence};
+#[cfg(test)]
 pub use render_runtime::RenderRuntime;
 pub use state::{
     AppState, Mode, Notice, NoticeAction, NoticeLevel, PageLayoutMode, PaletteRequest,
-    SpreadCoverPolicy, SpreadDirection, VisiblePageSlots, notice_action_for_error,
+    SpreadCoverPolicy, SpreadDirection, VisiblePageSlots,
 };
 
+#[cfg(any(test, feature = "dev-tools"))]
 pub(crate) use headless::HeadlessTerminalSession;
+#[cfg(any(test, feature = "dev-tools"))]
 pub(crate) use runtime_driver::{
     RuntimeDriver, RuntimeDriverDecision, RuntimeDriverHandle, RuntimeMetricsSnapshot, RuntimeMode,
     RuntimeObservation, binding_request,

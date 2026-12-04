@@ -10,7 +10,6 @@ on:
       - src/**
       - tests/**
       - benches/**
-      - examples/**
       - .github/workflows/ci.yml
   push:
     branches:
@@ -23,7 +22,6 @@ on:
       - src/**
       - tests/**
       - benches/**
-      - examples/**
       - .github/workflows/ci.yml
 
 concurrency:

@@ -102,6 +102,7 @@ impl TerminalFrameCache {
         self.entries.hit_rate()
     }
 
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }

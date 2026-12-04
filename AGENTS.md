@@ -40,9 +40,9 @@ Keep the reader's terminal experience central when adding or changing features:
      case into an existing spec/invariant test, rather than adding a one-off
      post-hoc test that affirms the patch.
   3. Prove the fix with real runtime execution, not just passing unit mocks.
-- Run headless TUI scenarios with `cargo test --test tui_scenarios`, or inspect
+- Run headless TUI scenarios with `cargo test tui_scenarios`, or inspect
   rendered terminal frames directly with
-  `cargo run --example tui_dump -- --pdf <path> --keys "<seq>"`.
+  `cargo run --features dev-tools -- tui-dump --pdf <path> --keys "<seq>"`.
 
 ## Validation & Git
 

@@ -70,10 +70,6 @@ impl RenderScheduler {
             .retain(|task, _| !should_cancel(task, nav_intent, scale))
     }
 
-    pub fn cancel_stale_prefetch(&mut self, generation: u64) -> usize {
-        self.tasks.cancel_stale_prefetch(generation)
-    }
-
     pub fn clear(&mut self) -> usize {
         self.tasks.clear()
     }

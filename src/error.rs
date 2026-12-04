@@ -18,8 +18,6 @@ pub enum AppError {
     InvalidArgument(String),
     #[error("unsupported: {0}")]
     Unsupported(String),
-    #[error("unimplemented: {0}")]
-    Unimplemented(String),
 }
 
 impl From<std::io::Error> for AppError {
@@ -58,10 +56,6 @@ impl AppError {
 
     pub fn unsupported(message: impl Into<String>) -> Self {
         Self::Unsupported(message.into())
-    }
-
-    pub fn unimplemented(message: impl Into<String>) -> Self {
-        Self::Unimplemented(message.into())
     }
 }
 

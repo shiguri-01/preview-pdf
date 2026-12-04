@@ -1,11 +1,15 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(test)]
+use std::time::Instant;
 
 use crate::backend::{PdfBackend, RgbaFrame};
+#[cfg(test)]
 use crate::error::{AppError, AppResult};
 use crate::metrics::PerfStats;
 use crate::presenter::ImagePresenter;
 use crate::render::cache::{RenderedPageCache, RenderedPageKey};
 use crate::render::scheduler::{NavIntent, RenderScheduler, RenderTask, build_prefetch_plan};
+#[cfg(test)]
 use crate::work::WorkClass;
 
 mod prepare;
@@ -63,6 +67,7 @@ impl RenderRuntime {
         self.enqueue_prefetch_tasks(tasks);
     }
 
+    #[cfg(test)]
     pub fn run_next_prefetch(&mut self, backend: &dyn PdfBackend) -> AppResult<Option<RenderTask>> {
         let Some(task) = self.scheduler.next_task() else {
             self.sync_queue_depth();
@@ -112,6 +117,7 @@ impl RenderRuntime {
         self.sync_queue_depth();
     }
 
+    #[cfg(test)]
     fn resolve_task_frame(
         &mut self,
         backend: &dyn PdfBackend,

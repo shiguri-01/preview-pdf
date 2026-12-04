@@ -9,8 +9,10 @@ mod traits;
 mod tests;
 
 pub use ratatui::RatatuiImagePresenter;
+#[cfg(test)]
+pub use traits::PresenterCaps;
 pub use traits::{
-    GraphicsProtocol, ImagePresenter, PanOffset, PresenterBackgroundEvent, PresenterCaps,
-    PresenterFeedback, PresenterHorizontalAlign, PresenterRenderMode, PresenterRenderOptions,
-    PresenterRenderOutcome, PresenterRenderSlot, PresenterSlot, PresenterSlotOutcome, Viewport,
+    GraphicsProtocol, ImagePresenter, PanOffset, PresenterBackgroundEvent, PresenterFeedback,
+    PresenterHorizontalAlign, PresenterRenderMode, PresenterRenderOptions, PresenterRenderOutcome,
+    PresenterRenderSlot, PresenterSlot, PresenterSlotOutcome, Viewport,
 };

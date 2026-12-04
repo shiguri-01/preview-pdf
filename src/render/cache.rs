@@ -44,6 +44,7 @@ impl RenderedPageCache {
         self.entries.get(key)
     }
 
+    #[cfg(test)]
     pub fn get_cloned(&mut self, key: &RenderedPageKey) -> Option<RgbaFrame> {
         self.get(key).cloned()
     }
@@ -70,22 +71,16 @@ impl RenderedPageCache {
             .remove_where(|key, _frame| key.doc_id == doc_id);
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.entries.len()
-    }
-
-    pub fn max_entries(&self) -> usize {
-        self.entries.max_entries()
-    }
-
-    pub fn memory_budget_bytes(&self) -> usize {
-        self.entries.memory_budget_bytes()
     }
 
     pub fn contains(&self, key: &RenderedPageKey) -> bool {
         self.entries.peek(key).is_some()
     }
 
+    #[cfg(test)]
     pub fn memory_bytes(&self) -> usize {
         self.entries.memory_bytes()
     }

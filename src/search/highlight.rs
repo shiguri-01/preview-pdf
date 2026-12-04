@@ -59,28 +59,21 @@ fn quantize(value: f32) -> i32 {
 }
 
 pub fn merge_text_glyph_rects(glyphs: &[TextGlyph]) -> Vec<PdfRect> {
-    let glyphs: Vec<HighlightGlyph> = glyphs
+    let rects_in: Vec<PdfRect> = glyphs
         .iter()
-        .filter_map(|glyph| {
-            if glyph.ch.is_whitespace() {
-                None
-            } else {
-                glyph.bbox.map(|bbox| HighlightGlyph { bbox })
-            }
-        })
+        .filter_map(|glyph| (!glyph.ch.is_whitespace()).then_some(glyph.bbox).flatten())
         .collect();
-    if glyphs.is_empty() {
+    if rects_in.is_empty() {
         return Vec::new();
     }
 
-    let merge_axis = infer_merge_axis(&glyphs);
-    let median_width = median_rect_extent(&glyphs, RectExtent::Width);
-    let median_height = median_rect_extent(&glyphs, RectExtent::Height);
+    let merge_axis = infer_merge_axis(&rects_in);
+    let median_width = median_rect_extent(&rects_in, RectExtent::Width);
+    let median_height = median_rect_extent(&rects_in, RectExtent::Height);
     let mut rects = Vec::new();
-    let mut current = glyphs[0].bbox;
+    let mut current = rects_in[0];
 
-    for glyph in glyphs.iter().skip(1) {
-        let bbox = glyph.bbox;
+    for &bbox in rects_in.iter().skip(1) {
         if belongs_to_run(current, bbox, merge_axis, median_width, median_height) {
             current = union_rects(current, bbox);
         } else {
@@ -93,21 +86,14 @@ pub fn merge_text_glyph_rects(glyphs: &[TextGlyph]) -> Vec<PdfRect> {
     rects
 }
 
-#[derive(Debug, Clone, Copy)]
-struct HighlightGlyph {
-    bbox: PdfRect,
-}
-
-fn infer_merge_axis(glyphs: &[HighlightGlyph]) -> MergeAxis {
+fn infer_merge_axis(glyphs: &[PdfRect]) -> MergeAxis {
     let mut horizontal_score = 0.0f32;
     let mut vertical_score = 0.0f32;
 
     for pair in glyphs.windows(2) {
-        let [left, right] = pair else {
+        let [left_bbox, right_bbox] = pair else {
             continue;
         };
-        let left_bbox = left.bbox;
-        let right_bbox = right.bbox;
         horizontal_score +=
             overlap_ratio_1d(left_bbox.y0, left_bbox.y1, right_bbox.y0, right_bbox.y1);
         vertical_score +=
@@ -176,12 +162,12 @@ fn union_rects(left: PdfRect, right: PdfRect) -> PdfRect {
     }
 }
 
-fn median_rect_extent(glyphs: &[HighlightGlyph], extent: RectExtent) -> f32 {
+fn median_rect_extent(glyphs: &[PdfRect], extent: RectExtent) -> f32 {
     let mut values: Vec<f32> = glyphs
         .iter()
-        .map(|glyph| match extent {
-            RectExtent::Width => glyph.bbox.width(),
-            RectExtent::Height => glyph.bbox.height(),
+        .map(|bbox| match extent {
+            RectExtent::Width => bbox.width(),
+            RectExtent::Height => bbox.height(),
         })
         .filter(|value| *value > 0.0)
         .collect();

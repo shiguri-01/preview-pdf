@@ -37,8 +37,7 @@ pub struct GraphicsContext {
 }
 
 impl GraphicsContext {
-    pub fn probe_interactive(requested: Option<GraphicsProtocol>) -> Self {
-        let picker = resolve_picker(requested);
+    fn from_picker(picker: Picker) -> Self {
         let protocol_type = picker.protocol_type();
         let cell_px = (picker.font_size().width, picker.font_size().height);
         Self {
@@ -48,27 +47,20 @@ impl GraphicsContext {
         }
     }
 
+    pub fn probe_interactive(requested: Option<GraphicsProtocol>) -> Self {
+        Self::from_picker(resolve_picker(requested))
+    }
+
     #[cfg(any(test, feature = "dev-tools"))]
     pub fn headless_halfblocks() -> Self {
-        let picker = Picker::halfblocks();
-        let cell_px = (picker.font_size().width, picker.font_size().height);
-        Self {
-            picker,
-            protocol_type: ProtocolType::Halfblocks,
-            cell_px,
-        }
+        Self::from_picker(Picker::halfblocks())
     }
 
     #[cfg(test)]
     pub fn headless_for_protocol(protocol_type: ProtocolType) -> Self {
         let mut picker = Picker::halfblocks();
         picker.set_protocol_type(protocol_type);
-        let cell_px = (picker.font_size().width, picker.font_size().height);
-        Self {
-            picker,
-            protocol_type,
-            cell_px,
-        }
+        Self::from_picker(picker)
     }
 
     pub fn picker_for_quality(&self, preview: bool) -> Picker {
@@ -135,23 +127,31 @@ pub fn encode_slot_protocol(
     })
 }
 
-#[derive(Default)]
-pub struct GraphicsBlitter {
-    last_drawn_keys: [Option<u64>; 2],
+pub struct GraphicsBlitter<K> {
+    last_drawn_keys: [Option<K>; 2],
     last_drawn_areas: [Option<Rect>; 2],
     pub image_occluded_last_frame: bool,
 }
 
+impl<K> Default for GraphicsBlitter<K> {
+    fn default() -> Self {
+        Self {
+            last_drawn_keys: [None, None],
+            last_drawn_areas: [None, None],
+            image_occluded_last_frame: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
-pub struct DrawSlotParams {
+pub struct DrawSlotParams<K> {
     pub slot_index: usize,
-    pub key_hash: u64,
+    pub key: K,
     pub target_area: Rect,
-    pub preserve_stable: bool,
     pub force_redraw: bool,
 }
 
-impl GraphicsBlitter {
+impl<K: Copy + Eq> GraphicsBlitter<K> {
     pub fn reset(&mut self) {
         self.last_drawn_keys = [None, None];
         self.last_drawn_areas = [None, None];
@@ -183,19 +183,17 @@ impl GraphicsBlitter {
         &mut self,
         frame: &mut Frame<'_>,
         encoded: &mut EncodedSlot,
-        params: DrawSlotParams,
+        params: DrawSlotParams<K>,
     ) -> AppResult<()> {
         let DrawSlotParams {
             slot_index,
-            key_hash,
+            key,
             target_area,
-            preserve_stable,
             force_redraw,
         } = params;
         let render_area = encoded.fit_area;
-        if preserve_stable
-            && !force_redraw
-            && self.last_drawn_keys.get(slot_index).copied().flatten() == Some(key_hash)
+        if !force_redraw
+            && self.last_drawn_keys.get(slot_index).copied().flatten() == Some(key)
             && self.last_drawn_areas.get(slot_index).copied().flatten() == Some(render_area)
         {
             preserve_terminal_area(frame, render_area);
@@ -224,7 +222,7 @@ impl GraphicsBlitter {
         }
 
         if slot_index < 2 {
-            self.last_drawn_keys[slot_index] = Some(key_hash);
+            self.last_drawn_keys[slot_index] = Some(key);
             self.last_drawn_areas[slot_index] = Some(render_area);
         }
         Ok(())

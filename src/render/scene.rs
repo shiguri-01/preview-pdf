@@ -1,9 +1,8 @@
-use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use ratatui::layout::Rect;
 
-use crate::pdf::PdfDocument;
+use crate::pdf::{DocEpoch, PdfDocument};
 use crate::search::{PageHighlight, SearchState};
 use crate::terminal::HorizontalAlign;
 use crate::viewport::{
@@ -52,8 +51,12 @@ impl PageSlotSpec {
     }
 
     pub fn encode_key(&self, doc: &PdfDocument) -> SlotEncodeKey {
+        self.encode_key_for_epoch(doc.epoch())
+    }
+
+    pub fn encode_key_for_epoch(&self, epoch: DocEpoch) -> SlotEncodeKey {
         SlotEncodeKey {
-            epoch: doc.epoch(),
+            epoch,
             page: self.page,
             scale: self.scale,
             quality: self.quality,
@@ -61,10 +64,6 @@ impl PageSlotSpec {
             source_crop: self.source_crop,
             highlight_stamp: self.highlights.as_ref().map(|h| h.stamp),
         }
-    }
-
-    pub fn highlight_stamp(&self) -> Option<NonZeroU64> {
-        self.highlights.as_ref().map(|h| h.stamp)
     }
 }
 
@@ -108,7 +107,6 @@ pub struct SceneRequest<'a> {
     pub cell_px: (u16, u16),
     pub max_base_render_scale: f32,
     pub search: &'a SearchState,
-    pub quality: RenderQuality,
     pub pan: PanOffset,
 }
 
@@ -126,7 +124,7 @@ pub fn compute_scene(
         .viewport_state
         .visible_pages_for(req.target_page, req.doc.page_count());
     let presentation = req.viewport_state.presentation_for(visible_pages);
-    let enable_crop = req.viewport_state.zoom > 1.0 && req.quality == RenderQuality::Full;
+    let enable_crop = req.viewport_state.zoom > 1.0;
 
     match presentation {
         LayoutMode::Single => {
@@ -151,7 +149,6 @@ fn compute_single_scene(
         cell_px,
         max_base_render_scale,
         search,
-        quality,
         pan,
         ..
     } = req;
@@ -159,17 +156,13 @@ fn compute_single_scene(
     let page_pt = doc
         .page_dimensions(page.get())
         .unwrap_or(DEFAULT_PAGE_SIZE_PT);
-    let full_scale = compute_target_scale(
+    let scale = compute_target_scale(
         viewer_area,
         cell_px,
         page_pt,
         viewport_state.zoom,
         max_base_render_scale,
     );
-    let scale = match quality {
-        RenderQuality::Full => full_scale,
-        RenderQuality::Preview => QuantizedScale::from_f32(full_scale.as_f32() * 0.25),
-    };
 
     let (effective_pan, source_crop) = if enable_crop {
         let dims = frame_dims(RasterKey {
@@ -201,10 +194,7 @@ fn compute_single_scene(
         (PanOffset::default(), CropRect::Full)
     };
 
-    let highlights = match quality {
-        RenderQuality::Full => search.highlight_for_page(page).map(Arc::new),
-        RenderQuality::Preview => None,
-    };
+    let highlights = search.highlight_for_page(page).map(Arc::new);
 
     let mut slots = SlotList::default();
     slots.push(PageSlotSpec {
@@ -212,7 +202,7 @@ fn compute_single_scene(
         target_rect: viewer_area,
         source_crop,
         scale,
-        quality,
+        quality: RenderQuality::Full,
         align: HorizontalAlign::Center,
         page_pt,
         highlights,
@@ -240,7 +230,6 @@ fn compute_spread_scene(
         cell_px,
         max_base_render_scale,
         search,
-        quality,
         pan,
         ..
     } = req;
@@ -248,17 +237,13 @@ fn compute_spread_scene(
     let anchor_pt = doc
         .page_dimensions(visible_pages.anchor.get())
         .unwrap_or(DEFAULT_PAGE_SIZE_PT);
-    let full_scale = compute_target_scale(
+    let scale = compute_target_scale(
         left_area,
         cell_px,
         anchor_pt,
         viewport_state.zoom,
         max_base_render_scale,
     );
-    let scale = match quality {
-        RenderQuality::Full => full_scale,
-        RenderQuality::Preview => QuantizedScale::from_f32(full_scale.as_f32() * 0.25),
-    };
 
     let side_specs = [
         (visible_pages.left, left_area, HorizontalAlign::End),
@@ -281,16 +266,13 @@ fn compute_spread_scene(
             let page_pt = doc
                 .page_dimensions(page.get())
                 .unwrap_or(DEFAULT_PAGE_SIZE_PT);
-            let highlights = match quality {
-                RenderQuality::Full => search.highlight_for_page(page).map(Arc::new),
-                RenderQuality::Preview => None,
-            };
+            let highlights = search.highlight_for_page(page).map(Arc::new);
             slots.push(PageSlotSpec {
                 page,
                 target_rect: area,
                 source_crop: CropRect::Full,
                 scale,
-                quality,
+                quality: RenderQuality::Full,
                 align,
                 page_pt,
                 highlights,
@@ -393,7 +375,7 @@ fn compute_spread_scene(
                 height: crop_h,
             },
             scale,
-            quality,
+            quality: RenderQuality::Full,
             align: HorizontalAlign::Center,
             page_pt,
             highlights: search.highlight_for_page(page).map(Arc::new),
@@ -492,7 +474,7 @@ mod tests {
         LayoutMode, PageIndex, PanOffset, SpreadCover, SpreadDirection, ViewportState,
     };
 
-    use super::{CropRect, RenderQuality, SceneRequest, compute_scene};
+    use super::{CropRect, SceneRequest, compute_scene};
 
     #[test]
     fn compute_scene_zoomed_single_crops_and_clamps_pan() {
@@ -504,7 +486,7 @@ mod tests {
             ..ViewportState::default()
         };
 
-        let full = compute_scene(
+        let zoomed = compute_scene(
             &SceneRequest {
                 doc: &doc,
                 viewport_state: &full_vp,
@@ -513,7 +495,6 @@ mod tests {
                 cell_px: (10, 20),
                 max_base_render_scale: 2.5,
                 search: &search,
-                quality: RenderQuality::Full,
                 pan: PanOffset {
                     cells_x: 10_000,
                     cells_y: 10_000,
@@ -522,28 +503,27 @@ mod tests {
             &mut |_| Some((2400, 2400)),
         );
 
-        let slot = full.slots.as_slice()[0].expect("single slot present");
+        let slot = zoomed.slots.as_slice()[0].expect("single slot present");
         assert!(matches!(slot.source_crop, CropRect::Region { .. }));
-        assert!(full.effective_pan.cells_x < 10_000);
-        assert!(full.effective_pan.cells_y < 10_000);
+        assert!(zoomed.effective_pan.cells_x < 10_000);
+        assert!(zoomed.effective_pan.cells_y < 10_000);
 
-        let preview = compute_scene(
+        let unzoomed = compute_scene(
             &SceneRequest {
                 doc: &doc,
-                viewport_state: &full_vp,
+                viewport_state: &ViewportState::default(),
                 target_page: PageIndex::new(0),
                 viewer_area,
                 cell_px: (10, 20),
                 max_base_render_scale: 2.5,
                 search: &search,
-                quality: RenderQuality::Preview,
-                pan: full.effective_pan,
+                pan: zoomed.effective_pan,
             },
             &mut |_| Some((2400, 2400)),
         );
-        let preview_slot = preview.slots.as_slice()[0].expect("preview slot present");
-        assert_eq!(preview_slot.source_crop, CropRect::Full);
-        assert!(preview_slot.highlights.is_none());
+        let unzoomed_slot = unzoomed.slots.as_slice()[0].expect("unzoomed slot present");
+        assert_eq!(unzoomed_slot.source_crop, CropRect::Full);
+        assert_eq!(unzoomed.effective_pan, PanOffset::default());
     }
 
     #[test]
@@ -567,7 +547,6 @@ mod tests {
                 cell_px: (10, 20),
                 max_base_render_scale: 2.5,
                 search: &search,
-                quality: RenderQuality::Full,
                 pan: PanOffset::default(),
             },
             &mut |_| None,
@@ -599,7 +578,6 @@ mod tests {
                 cell_px: (10, 20),
                 max_base_render_scale: 2.5,
                 search: &search,
-                quality: RenderQuality::Full,
                 pan: PanOffset::default(),
             },
             &mut |_| None,

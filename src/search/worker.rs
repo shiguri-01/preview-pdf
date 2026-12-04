@@ -32,12 +32,6 @@ pub trait SearchEventSink: Send + Sync + 'static {
     fn send(&self, event: SearchEvent);
 }
 
-impl SearchEventSink for tokio::sync::mpsc::UnboundedSender<SearchEvent> {
-    fn send(&self, event: SearchEvent) {
-        let _ = tokio::sync::mpsc::UnboundedSender::send(self, event);
-    }
-}
-
 pub struct SearchWorker {
     request_tx: Sender<WorkerRequest>,
     active_job_id: Arc<AtomicU64>,
@@ -345,8 +339,6 @@ fn run_query(
         sink.send(SearchEvent::Progress {
             doc_epoch,
             job_id: job.job_id,
-            scanned_pages: page + 1,
-            total_pages,
             hit_pages: hits.len(),
             new_hit: newly_found,
         });

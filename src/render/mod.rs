@@ -3,7 +3,6 @@ pub mod pool;
 pub mod scene;
 
 use std::collections::{HashSet, VecDeque};
-use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -105,7 +104,7 @@ pub struct RenderEngine {
     encode_pool: EncodePool,
     raster_in_flight: HashSet<RasterKey>,
     encode_in_flight: HashSet<SlotEncodeKey>,
-    blitter: GraphicsBlitter,
+    blitter: GraphicsBlitter<SlotEncodeKey>,
     graphics: GraphicsContext,
     nav: NavState,
     prefetch_queue: VecDeque<PrefetchStep>,
@@ -239,7 +238,6 @@ impl RenderEngine {
                 cell_px,
                 max_base_render_scale: max_scale,
                 search: &viewer.search,
-                quality: RenderQuality::Full,
                 pan: viewer.viewport.pan,
             },
             &mut |rkey| match self.l1.peek(&rkey) {
@@ -315,7 +313,7 @@ impl RenderEngine {
                         });
                     }
                     if !self.has_ever_drawn_image {
-                        self.ensure_preview_enqueued(viewer, viewer_area, slot);
+                        self.ensure_preview_enqueued(viewer, slot);
                     }
                 }
             }
@@ -357,7 +355,6 @@ impl RenderEngine {
         }
 
         let force_redraw = self.blitter.image_occluded_last_frame;
-        let preserve_stable = true;
         if force_redraw && viewer_area.width > 0 && viewer_area.height > 0 {
             frame.render_widget(Clear, viewer_area);
         }
@@ -369,30 +366,14 @@ impl RenderEngine {
         self.blitter
             .clear_vacated_slots(frame, prepared.scene.slots.len());
         let mut any_drew = false;
-        let mut loading_target = None;
 
         for (slot_idx, slot_opt) in prepared.scene.slots.as_slice().iter().enumerate() {
             let Some(slot) = slot_opt else {
                 continue;
             };
-            let full_key = SlotEncodeKey {
-                epoch: doc_epoch,
-                page: slot.page,
-                scale: slot.scale,
-                quality: slot.quality,
-                target_rect: slot.target_rect,
-                source_crop: slot.source_crop,
-                highlight_stamp: slot.highlight_stamp(),
-            };
+            let full_key = slot.encode_key_for_epoch(doc_epoch);
 
-            let drawn = self.try_draw_l2(
-                frame,
-                slot_idx,
-                full_key,
-                slot.target_rect,
-                preserve_stable,
-                force_redraw,
-            );
+            let drawn = self.try_draw_l2(frame, slot_idx, full_key, slot.target_rect, force_redraw);
             if drawn {
                 self.last_ready_slots[slot_idx] = Some(full_key);
                 any_drew = true;
@@ -402,14 +383,7 @@ impl RenderEngine {
             // Try preview key during cold start
             if !self.has_ever_drawn_image
                 && let Some(preview_key) = self.find_preview_key(doc_epoch, slot)
-                && self.try_draw_l2(
-                    frame,
-                    slot_idx,
-                    preview_key,
-                    slot.target_rect,
-                    preserve_stable,
-                    force_redraw,
-                )
+                && self.try_draw_l2(frame, slot_idx, preview_key, slot.target_rect, force_redraw)
             {
                 any_drew = true;
                 continue;
@@ -419,18 +393,7 @@ impl RenderEngine {
             if let Some(prev_key) = self.last_ready_slots[slot_idx]
                 && prev_key != full_key
             {
-                let _ = self.try_draw_l2(
-                    frame,
-                    slot_idx,
-                    prev_key,
-                    slot.target_rect,
-                    preserve_stable,
-                    force_redraw,
-                );
-            }
-
-            if loading_target.is_none() {
-                loading_target = Some((slot.target_rect, slot.page));
+                let _ = self.try_draw_l2(frame, slot_idx, prev_key, slot.target_rect, force_redraw);
             }
         }
 
@@ -457,13 +420,11 @@ impl RenderEngine {
         slot_idx: usize,
         key: SlotEncodeKey,
         target_area: Rect,
-        preserve_stable: bool,
         force_redraw: bool,
     ) -> bool {
         let Some(L2Entry::Ready(encoded)) = self.l2.get_mut(&key) else {
             return false;
         };
-        let key_hash = hash_encode_key(&key);
         let blit_start = Instant::now();
         let ok = self
             .blitter
@@ -472,9 +433,8 @@ impl RenderEngine {
                 encoded,
                 DrawSlotParams {
                     slot_index: slot_idx,
-                    key_hash,
+                    key,
                     target_area,
-                    preserve_stable,
                     force_redraw,
                 },
             )
@@ -499,12 +459,7 @@ impl RenderEngine {
         matches!(self.l2.peek(&key), Some(L2Entry::Ready(_))).then_some(key)
     }
 
-    fn ensure_preview_enqueued(
-        &mut self,
-        viewer: &Viewer,
-        viewer_area: Rect,
-        full_slot: &PageSlotSpec,
-    ) {
+    fn ensure_preview_enqueued(&mut self, viewer: &Viewer, full_slot: &PageSlotSpec) {
         let preview_scale = scene_preview_scale(full_slot.scale);
         let rkey = RasterKey {
             epoch: viewer.doc.epoch(),
@@ -548,7 +503,6 @@ impl RenderEngine {
                 enqueued_at: Instant::now(),
             });
         }
-        let _ = viewer_area;
     }
 
     fn rebuild_prefetch_plan(&mut self, viewer: &Viewer) {
@@ -623,7 +577,6 @@ impl RenderEngine {
                     cell_px,
                     max_base_render_scale: max_scale,
                     search: &viewer.search,
-                    quality: RenderQuality::Full,
                     pan: viewer.viewport.pan,
                 },
                 &mut |rkey| match self.l1.peek(&rkey) {
@@ -672,12 +625,6 @@ impl RenderEngine {
 
 fn scene_preview_scale(full: crate::viewport::QuantizedScale) -> crate::viewport::QuantizedScale {
     crate::viewport::QuantizedScale::from_f32(full.as_f32() * 0.25)
-}
-
-fn hash_encode_key(key: &SlotEncodeKey) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    key.hash(&mut h);
-    h.finish()
 }
 
 #[cfg(test)]

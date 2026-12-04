@@ -27,7 +27,6 @@ pub struct SearchPageHit {
 pub struct SearchPaletteEntry {
     pub id: String,
     pub page: PageIndex,
-    pub occurrence_index: usize,
     pub snippet: String,
     pub match_start: Option<usize>,
     pub match_end: Option<usize>,
@@ -38,8 +37,6 @@ pub enum SearchEvent {
     Progress {
         doc_epoch: DocEpoch,
         job_id: u64,
-        scanned_pages: usize,
-        total_pages: usize,
         hit_pages: usize,
         new_hit: Option<SearchPageHit>,
     },
@@ -70,7 +67,6 @@ pub struct SearchState {
     active_doc_epoch: Option<DocEpoch>,
     active_job_id: u64,
     in_progress: bool,
-    total_pages: usize,
     hit_pages_progress: usize,
     hits: Vec<SearchPageHit>,
     palette_entries: Arc<[SearchPaletteEntry]>,
@@ -134,7 +130,6 @@ impl SearchState {
         self.query = trimmed.clone();
         self.matcher = matcher;
         self.active_doc_epoch = Some(doc.epoch());
-        self.total_pages = doc.page_count();
         self.hit_pages_progress = 0;
         self.hits.clear();
         self.palette_entries = Arc::from([]);
@@ -156,7 +151,6 @@ impl SearchState {
         self.query.clear();
         self.active_doc_epoch = None;
         self.in_progress = false;
-        self.total_pages = 0;
         self.hit_pages_progress = 0;
         self.hits.clear();
         self.palette_entries = Arc::from([]);
@@ -195,15 +189,12 @@ impl SearchState {
             SearchEvent::Progress {
                 doc_epoch,
                 job_id,
-                total_pages,
                 hit_pages,
                 new_hit,
-                ..
             } => {
                 if !self.is_current(doc_epoch, job_id) {
                     return (false, SearchNotice::None);
                 }
-                self.total_pages = total_pages;
                 self.hit_pages_progress = hit_pages;
                 self.in_progress = true;
                 if let Some(hit) = new_hit {
@@ -304,11 +295,10 @@ fn build_palette_entries(hits: &[SearchPageHit]) -> Arc<[SearchPaletteEntry]> {
     let mut entries = Vec::new();
     let mut global_idx = 0usize;
     for hit in hits {
-        for (occ_idx, occ) in hit.occurrences.iter().enumerate() {
+        for occ in &hit.occurrences {
             entries.push(SearchPaletteEntry {
                 id: format!("result-{global_idx}"),
                 page: hit.page,
-                occurrence_index: occ_idx,
                 snippet: occ.snippet.clone(),
                 match_start: occ.snippet_match_start,
                 match_end: occ.snippet_match_end,

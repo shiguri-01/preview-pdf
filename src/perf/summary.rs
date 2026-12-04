@@ -11,39 +11,7 @@ pub(super) fn merge_stats<'a>(stats: impl Iterator<Item = &'a PerfStats>) -> Per
     let mut stat_count = 0usize;
     for stat in stats {
         stat_count += 1;
-        merged.render_ms = stat.render_ms;
-        merged.convert_ms = stat.convert_ms;
-        merged.blit_ms = stat.blit_ms;
-        merged.cache_hit_rate_l1 += stat.cache_hit_rate_l1;
-        merged.cache_hit_rate_l2 += stat.cache_hit_rate_l2;
-        merged.queue_depth = stat.queue_depth;
-        merged.render_in_flight = stat.render_in_flight;
-        merged.encode_queue_depth = stat.encode_queue_depth;
-        merged.encode_in_flight = stat.encode_in_flight;
-        merged.canceled_tasks += stat.canceled_tasks;
-        merged.render_canceled_tasks += stat.render_canceled_tasks;
-        merged.encode_canceled_tasks += stat.encode_canceled_tasks;
-        merged.render_samples += stat.render_samples;
-        merged.convert_samples += stat.convert_samples;
-        merged.blit_samples += stat.blit_samples;
-        merged.redraw_requests_total += stat.redraw_requests_total;
-        merged.redraw_by_reason.input += stat.redraw_by_reason.input;
-        merged.redraw_by_reason.command += stat.redraw_by_reason.command;
-        merged.redraw_by_reason.app_event += stat.redraw_by_reason.app_event;
-        merged.redraw_by_reason.render_complete += stat.redraw_by_reason.render_complete;
-        merged.redraw_by_reason.pending_work += stat.redraw_by_reason.pending_work;
-        merged.redraw_by_reason.timer += stat.redraw_by_reason.timer;
-        merged.redraw_by_reason.input_error += stat.redraw_by_reason.input_error;
-        merged.redraw_by_reason.state_changed += stat.redraw_by_reason.state_changed;
-        merged.extend_render_samples_ms(stat.render_samples_ms());
-        merged.extend_encode_samples_ms(stat.encode_samples_ms());
-        merged.extend_blit_samples_ms(stat.blit_samples_ms());
-        merged.extend_render_queue_wait_samples_ms(stat.render_queue_wait_samples_ms());
-        merged.extend_encode_queue_wait_samples_ms(stat.encode_queue_wait_samples_ms());
-        merged.extend_render_queue_depth_samples(stat.render_queue_depth_samples());
-        merged.extend_render_in_flight_samples(stat.render_in_flight_samples());
-        merged.extend_encode_queue_depth_samples(stat.encode_queue_depth_samples());
-        merged.extend_encode_in_flight_samples(stat.encode_in_flight_samples());
+        merged.merge_from(stat);
     }
     if stat_count > 0 {
         merged.cache_hit_rate_l1 /= stat_count as f64;
@@ -96,11 +64,11 @@ struct PerfMetricsReport {
 fn build_metrics_report(stats: &PerfStats) -> PerfMetricsReport {
     PerfMetricsReport {
         phase_metrics: PhaseMetricsSummary {
-            render_ms: summarize_metric(stats.render_samples_ms()),
-            encode_ms: summarize_metric(stats.encode_samples_ms()),
-            blit_ms: summarize_metric(stats.blit_samples_ms()),
-            render_queue_wait_ms: summarize_metric(stats.render_queue_wait_samples_ms()),
-            encode_queue_wait_ms: summarize_metric(stats.encode_queue_wait_samples_ms()),
+            render_ms: summarize_metric(&stats.render_samples_ms),
+            encode_ms: summarize_metric(&stats.encode_samples_ms),
+            blit_ms: summarize_metric(&stats.blit_samples_ms),
+            render_queue_wait_ms: summarize_metric(&stats.render_queue_wait_samples_ms),
+            encode_queue_wait_ms: summarize_metric(&stats.encode_queue_wait_samples_ms),
         },
         redraw: RedrawSummary {
             total: stats.redraw_requests_total,
@@ -111,11 +79,11 @@ fn build_metrics_report(stats: &PerfStats) -> PerfMetricsReport {
             ),
         },
         queues: QueueSummary {
-            render_depth: summarize_scalar(stats.render_queue_depth_samples()),
-            render_in_flight: summarize_scalar(stats.render_in_flight_samples()),
+            render_depth: summarize_scalar(&stats.render_queue_depth_samples),
+            render_in_flight: summarize_scalar(&stats.render_in_flight_samples),
             render_canceled_total: stats.render_canceled_tasks,
-            encode_depth: summarize_scalar(stats.encode_queue_depth_samples()),
-            encode_in_flight: summarize_scalar(stats.encode_in_flight_samples()),
+            encode_depth: summarize_scalar(&stats.encode_queue_depth_samples),
+            encode_in_flight: summarize_scalar(&stats.encode_in_flight_samples),
             encode_canceled_total: stats.encode_canceled_tasks,
         },
         cache: CacheSummary {

@@ -1,14 +1,22 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use tokio::sync::mpsc::UnboundedSender;
 
 use crate::config::{AppConfig, PartialConfig};
+use crate::error::{AppError, AppResult};
 use crate::keymap::parse_keymap_patch;
+use crate::metrics::PerfStats;
 use crate::pdf::PdfDocument;
 use crate::pdf::test_support::{build_pdf, build_pdf_with_outline, unique_temp_path};
 use crate::runtime::{
-    HeadlessConfig, HeadlessFrameSnapshot, HeadlessRunReport, HeadlessStep, run_headless,
+    DriverDecision, HeadlessConfig, HeadlessFrameSnapshot, HeadlessRunReport, HeadlessStep,
+    RuntimeDriver, RuntimeEvent, RuntimeObservation, run_driver, run_headless,
 };
+use crate::terminal::{HeadlessTerminal, HeadlessTerminalHandle};
 use crate::viewer::Mode;
 
 struct TempPdf {
@@ -649,4 +657,140 @@ async fn tiny_terminal_dimensions_render_normal_palette_and_help_without_panicki
     let final_tiny = snapshot(&report, "tiny-final");
     assert_eq!((final_tiny.width, final_tiny.height), (8, 4));
     assert_eq!(final_tiny.mode, Mode::Normal);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_key_sequence_clears_from_status_on_timeout_unbound_and_noop() {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Phase {
+        Initial,
+        Pending,
+        Timeout,
+    }
+
+    struct TimeoutStatusDriver {
+        handle: HeadlessTerminalHandle,
+        phase: Phase,
+        deadline: Instant,
+        pending_screen: String,
+    }
+
+    impl RuntimeDriver for TimeoutStatusDriver {
+        type Output = (String, String);
+
+        fn on_iteration(
+            &mut self,
+            obs: &RuntimeObservation,
+            tx: &UnboundedSender<RuntimeEvent>,
+        ) -> AppResult<DriverDecision> {
+            match self.phase {
+                Phase::Initial => {
+                    if !obs.system_idle {
+                        return Ok(DriverDecision::ContinueUntil(self.deadline));
+                    }
+                    self.phase = Phase::Pending;
+                    self.deadline = Instant::now() + Duration::from_secs(2);
+                    tx.send(RuntimeEvent::Input(Event::Key(KeyEvent::new(
+                        KeyCode::Char('g'),
+                        KeyModifiers::NONE,
+                    ))))
+                    .map_err(|_| AppError::unsupported("runtime event channel closed"))?;
+                    Ok(DriverDecision::Continue)
+                }
+                Phase::Pending => {
+                    if !obs.pending_key_sequence || !obs.system_idle {
+                        if Instant::now() >= self.deadline {
+                            return Err(AppError::unsupported("timed out waiting for pending key"));
+                        }
+                        return Ok(DriverDecision::ContinueUntil(self.deadline));
+                    }
+                    self.pending_screen = self.handle.screen_text();
+                    self.phase = Phase::Timeout;
+                    self.deadline = Instant::now() + Duration::from_secs(2);
+                    Ok(DriverDecision::ContinueUntil(self.deadline))
+                }
+                Phase::Timeout => {
+                    if obs.pending_key_sequence || !obs.system_idle {
+                        if Instant::now() >= self.deadline {
+                            return Err(AppError::unsupported("timed out waiting for key timeout"));
+                        }
+                        return Ok(DriverDecision::ContinueUntil(self.deadline));
+                    }
+                    Ok(DriverDecision::Finish)
+                }
+            }
+        }
+
+        fn on_finish(
+            &mut self,
+            _obs: RuntimeObservation,
+            _perf: PerfStats,
+        ) -> AppResult<Self::Output> {
+            Ok((
+                std::mem::take(&mut self.pending_screen),
+                self.handle.screen_text(),
+            ))
+        }
+
+        fn on_break(&mut self) -> AppResult<Self::Output> {
+            Err(AppError::unsupported("driver exited unexpectedly"))
+        }
+    }
+
+    let pdf = TempPdf::text("key_timeout", &["Page One", "Page Two"]);
+    let (terminal, handle) = HeadlessTerminal::new(80, 24).expect("headless terminal");
+    let config = AppConfig {
+        sequence_timeout: Duration::from_millis(50),
+        ..AppConfig::default()
+    };
+    let (pending_screen, timed_out_screen) = run_driver(
+        pdf.open_backend(),
+        config,
+        terminal,
+        false,
+        TimeoutStatusDriver {
+            handle,
+            phase: Phase::Initial,
+            deadline: Instant::now() + Duration::from_secs(5),
+            pending_screen: String::new(),
+        },
+    )
+    .await
+    .expect("timeout driver should succeed");
+
+    let pending_status = pending_screen.rsplit('\n').next().unwrap_or("");
+    let timed_out_status = timed_out_screen.rsplit('\n').next().unwrap_or("");
+    assert!(
+        pending_status.contains("keys g"),
+        "expected pending keys status while waiting, got: {pending_status:?}"
+    );
+    assert!(
+        !timed_out_status.contains("keys g"),
+        "expected keys status to clear on timeout, got: {timed_out_status:?}"
+    );
+
+    let report = run_scenario(
+        pdf.open_backend(),
+        HeadlessConfig::default(),
+        vec![
+            HeadlessStep::keys("gx").expect("unbound trailing key"),
+            HeadlessStep::snapshot("after-unbound"),
+            HeadlessStep::keys("gg").expect("noop first-page on page 1"),
+            HeadlessStep::snapshot("after-noop-gg"),
+        ],
+    )
+    .await;
+
+    let after_unbound = snapshot(&report, "after-unbound");
+    assert!(
+        !status_line(after_unbound).contains("keys g"),
+        "expected keys status to clear on unbound trailing key, got: {:?}",
+        status_line(after_unbound)
+    );
+    let after_noop = snapshot(&report, "after-noop-gg");
+    assert!(
+        !status_line(after_noop).contains("keys g"),
+        "expected keys status to clear on noop completed sequence, got: {:?}",
+        status_line(after_noop)
+    );
 }

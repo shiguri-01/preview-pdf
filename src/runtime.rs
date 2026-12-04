@@ -14,9 +14,9 @@ use ratatui::layout::Rect;
 use crate::command::Action;
 use crate::config::AppConfig;
 use crate::error::{AppError, AppResult};
-use crate::keymap::SequenceResolver;
 #[cfg(any(test, feature = "dev-tools"))]
 use crate::keymap::parse_key_sequence;
+use crate::keymap::{SequenceResolver, TimeoutResolution};
 use crate::metrics::{PerfStats, RedrawReason};
 use crate::pdf::PdfDocument;
 use crate::render::RenderEngine;
@@ -530,23 +530,32 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
         };
 
         // Check conditional timers upon wakeup
-        if let Some(cmd) = resolver.flush_timeout(&viewer.key_context()) {
-            let effects = viewer.apply(
-                Action::Command(cmd),
-                resolver.keymap(),
-                layout.viewer,
-                Some(&mut search_worker),
-            );
-            if apply_effects(
-                effects,
-                &mut dirty,
-                &mut reload,
-                &viewer.doc,
-                &tx,
-                &mut render.perf,
-                RedrawReason::Timer,
-            ) {
-                break driver.on_break()?;
+        match resolver.flush_timeout(&viewer.key_context()) {
+            TimeoutResolution::NotDue => {}
+            TimeoutResolution::Cleared => {
+                dirty = true;
+                render.perf.record_redraw(RedrawReason::Timer);
+            }
+            TimeoutResolution::Dispatch(cmd) => {
+                let mut effects = viewer.apply(
+                    Action::Command(cmd),
+                    resolver.keymap(),
+                    layout.viewer,
+                    Some(&mut search_worker),
+                );
+                resolver.reconcile(&viewer.key_context());
+                effects.redraw = true;
+                if apply_effects(
+                    effects,
+                    &mut dirty,
+                    &mut reload,
+                    &viewer.doc,
+                    &tx,
+                    &mut render.perf,
+                    RedrawReason::Timer,
+                ) {
+                    break driver.on_break()?;
+                }
             }
         }
         if reload.take_due_retry(Instant::now()) {

@@ -639,6 +639,13 @@ pub enum KeyResolution {
     Unbound(KeyEvent),
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum TimeoutResolution {
+    NotDue,
+    Cleared,
+    Dispatch(BoundCommand),
+}
+
 pub struct SequenceResolver {
     keymap: Keymap,
     timeout: Duration,
@@ -699,12 +706,17 @@ impl SequenceResolver {
         }
     }
 
-    pub fn flush_timeout(&mut self, ctx: &KeyContext) -> Option<BoundCommand> {
-        let deadline = self.deadline()?;
+    pub fn flush_timeout(&mut self, ctx: &KeyContext) -> TimeoutResolution {
+        let Some(deadline) = self.deadline() else {
+            return TimeoutResolution::NotDue;
+        };
         if Instant::now() < deadline {
-            return None;
+            return TimeoutResolution::NotDue;
         }
-        self.flush_pending(ctx)
+        match self.flush_pending(ctx) {
+            Some(cmd) => TimeoutResolution::Dispatch(cmd),
+            None => TimeoutResolution::Cleared,
+        }
     }
 
     pub fn handle_key(&mut self, event: KeyEvent, ctx: &KeyContext) -> KeyResolution {
@@ -1224,16 +1236,35 @@ mod tests {
             vec![ShortcutKey::char('g'), ShortcutKey::char('g')],
             BoundCommand::FirstPage,
         );
+        km.bind_exact(
+            super::KeyScope::Normal,
+            vec![ShortcutKey::char('z'), ShortcutKey::char('z')],
+            BoundCommand::ZoomReset,
+        );
 
         let mut resolver = SequenceResolver::new(km, Duration::ZERO);
         let normal = normal_ctx(false);
+        assert_eq!(
+            resolver.flush_timeout(&normal),
+            super::TimeoutResolution::NotDue
+        );
         assert_eq!(
             resolver.handle_key(key(KeyCode::Char('g'), KeyModifiers::NONE), &normal),
             KeyResolution::Pending
         );
         assert_eq!(
             resolver.flush_timeout(&normal),
-            Some(BoundCommand::NextPage)
+            super::TimeoutResolution::Dispatch(BoundCommand::NextPage)
+        );
+        assert!(!resolver.has_pending());
+
+        assert_eq!(
+            resolver.handle_key(key(KeyCode::Char('z'), KeyModifiers::NONE), &normal),
+            KeyResolution::Pending
+        );
+        assert_eq!(
+            resolver.flush_timeout(&normal),
+            super::TimeoutResolution::Cleared
         );
         assert!(!resolver.has_pending());
     }

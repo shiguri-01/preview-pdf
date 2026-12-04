@@ -273,9 +273,10 @@ impl Viewer {
         search_worker: Option<&mut SearchWorker>,
     ) -> ViewerEffects {
         let ctx = self.key_context();
+        let had_pending = resolver.has_pending();
         match resolver.handle_key(key, &ctx) {
             KeyResolution::Dispatch(cmd) => {
-                let effects = self.apply(
+                let mut effects = self.apply(
                     Action::Command(cmd),
                     resolver.keymap(),
                     viewer_area,
@@ -283,6 +284,7 @@ impl Viewer {
                 );
                 let next_ctx = self.key_context();
                 resolver.reconcile(&next_ctx);
+                effects.redraw |= had_pending;
                 effects
             }
             KeyResolution::Pending | KeyResolution::Cleared => ViewerEffects::REDRAW,
@@ -295,7 +297,7 @@ impl Viewer {
                 if changed {
                     self.clear_notice();
                 }
-                ViewerEffects::redraw_if(changed)
+                ViewerEffects::redraw_if(changed || had_pending)
             }
         }
     }

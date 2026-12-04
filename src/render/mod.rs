@@ -1,4 +1,675 @@
 pub mod cache;
-pub mod prefetch;
-pub mod scheduler;
-pub mod worker;
+pub mod pool;
+pub mod scene;
+
+use std::collections::{HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+use std::time::Instant;
+
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::widgets::Clear;
+
+use crate::metrics::PerfStats;
+use crate::pdf::DocEpoch;
+use crate::terminal::{DrawSlotParams, GraphicsBlitter, GraphicsContext};
+use crate::ui::{draw_error_overlay, draw_loading_overlay};
+use crate::viewer::{NoticeKind, NoticeLevel, Viewer};
+use crate::viewport::PageIndex;
+
+use cache::{L1RasterCache, L2EncodeCache, L2Entry, RasterEntry, RasterKey, SlotEncodeKey};
+use pool::{
+    EncodeComplete, EncodePool, EncodeTask, RasterComplete, RasterPool, RasterTask,
+    RenderWorkerSink, WorkClass,
+};
+use scene::{CropRect, PageSlotSpec, RenderQuality, RenderScene, SceneRequest, compute_scene};
+
+const PREFETCH_BASE_DEPTH: usize = 1;
+const PREFETCH_STREAK_DEPTH: usize = 3;
+const PREFETCH_GUARD_DEPTH: usize = 1;
+const PREFETCH_DISPATCH_BUDGET: usize = 6;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NavDirection {
+    Forward,
+    Backward,
+}
+
+#[derive(Debug)]
+struct NavState {
+    generation: u64,
+    last_view_revision: u64,
+    last_page: PageIndex,
+    direction: Option<NavDirection>,
+    streak: usize,
+}
+
+impl NavState {
+    fn new(initial_page: PageIndex, initial_revision: u64) -> Self {
+        Self {
+            generation: 1,
+            last_view_revision: initial_revision,
+            last_page: initial_page,
+            direction: None,
+            streak: 0,
+        }
+    }
+
+    fn sync(&mut self, viewer: &Viewer) -> bool {
+        if viewer.view_revision == self.last_view_revision {
+            return false;
+        }
+        self.last_view_revision = viewer.view_revision;
+        self.generation += 1;
+
+        let new_page = viewer.viewport.page;
+        if new_page != self.last_page {
+            let dir = if new_page > self.last_page {
+                NavDirection::Forward
+            } else {
+                NavDirection::Backward
+            };
+            if self.direction == Some(dir) {
+                self.streak = self.streak.saturating_add(1);
+            } else {
+                self.direction = Some(dir);
+                self.streak = 1;
+            }
+            self.last_page = new_page;
+        } else {
+            self.direction = None;
+            self.streak = 0;
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PrefetchStep {
+    page: PageIndex,
+    class: WorkClass,
+}
+
+pub struct PreparedScene {
+    pub scene: RenderScene,
+    pub all_ready: bool,
+    pub any_pending: bool,
+    pub any_failed: bool,
+}
+
+pub struct RenderEngine {
+    l1: L1RasterCache,
+    l2: L2EncodeCache,
+    raster_pool: RasterPool,
+    encode_pool: EncodePool,
+    raster_in_flight: HashSet<RasterKey>,
+    encode_in_flight: HashSet<SlotEncodeKey>,
+    blitter: GraphicsBlitter,
+    graphics: GraphicsContext,
+    nav: NavState,
+    prefetch_queue: VecDeque<PrefetchStep>,
+    prefetch_due: bool,
+    last_ready_slots: [Option<SlotEncodeKey>; 2],
+    pub has_ever_drawn_image: bool,
+    pub perf: PerfStats,
+}
+
+impl RenderEngine {
+    pub fn new(
+        worker_threads: usize,
+        graphics: GraphicsContext,
+        sink: Arc<dyn RenderWorkerSink>,
+        viewer: &Viewer,
+    ) -> Self {
+        Self {
+            l1: L1RasterCache::default(),
+            l2: L2EncodeCache::default(),
+            raster_pool: RasterPool::spawn(worker_threads, Arc::clone(&sink)),
+            encode_pool: EncodePool::spawn(sink),
+            raster_in_flight: HashSet::new(),
+            encode_in_flight: HashSet::new(),
+            blitter: GraphicsBlitter::default(),
+            graphics,
+            nav: NavState::new(viewer.viewport.page, viewer.view_revision),
+            prefetch_queue: VecDeque::new(),
+            prefetch_due: true,
+            last_ready_slots: [None, None],
+            has_ever_drawn_image: false,
+            perf: PerfStats::default(),
+        }
+    }
+
+    #[cfg(any(test, feature = "dev-tools"))]
+    pub fn is_busy(&self) -> bool {
+        !self.raster_in_flight.is_empty() || !self.encode_in_flight.is_empty()
+    }
+
+    pub fn has_prefetch_pending(&self) -> bool {
+        self.prefetch_due && !self.prefetch_queue.is_empty()
+    }
+
+    pub fn on_document_reloaded(&mut self, old_epoch: DocEpoch, viewer: &Viewer) {
+        self.l1.remove_epoch(old_epoch);
+        self.l2.remove_epoch(old_epoch);
+        let canceled_r = self
+            .raster_pool
+            .prune_stale_prefetch(viewer.doc.epoch(), self.nav.generation);
+        let canceled_e = self.encode_pool.prune_epoch(viewer.doc.epoch());
+        self.perf.add_render_canceled(canceled_r);
+        self.perf.add_encode_canceled(canceled_e);
+        self.raster_in_flight
+            .retain(|k| k.epoch == viewer.doc.epoch());
+        self.encode_in_flight
+            .retain(|k| k.epoch == viewer.doc.epoch());
+        self.last_ready_slots = [None, None];
+        self.blitter.reset();
+        self.nav.sync(viewer);
+        self.rebuild_prefetch_plan(viewer);
+    }
+
+    pub fn on_raster_complete(&mut self, event: RasterComplete, current_epoch: DocEpoch) -> bool {
+        self.raster_in_flight.remove(&event.key);
+        self.perf.record_render(event.elapsed);
+        self.perf.record_render_queue_wait(event.queue_wait);
+        self.perf.set_render_in_flight(self.raster_in_flight.len());
+        self.perf.set_queue_depth(self.raster_pool.queue_depth());
+
+        if event.key.epoch != current_epoch {
+            return false;
+        }
+        match event.result {
+            Ok(frame) => {
+                self.l1.insert_ready(event.key, frame);
+            }
+            Err(err) => {
+                self.l1.insert_failed(event.key, err.to_string());
+            }
+        }
+        self.perf.set_l1_hit_rate(self.l1.hit_rate());
+        true
+    }
+
+    pub fn on_encode_complete(&mut self, event: EncodeComplete, current_epoch: DocEpoch) -> bool {
+        self.encode_in_flight.remove(&event.key);
+        self.perf.record_convert(event.elapsed);
+        self.perf.record_encode_queue_wait(event.queue_wait);
+        self.perf.set_encode_in_flight(self.encode_in_flight.len());
+        self.perf
+            .set_encode_queue_depth(self.encode_pool.queue_depth());
+
+        if event.key.epoch != current_epoch {
+            return false;
+        }
+        let protected: Vec<SlotEncodeKey> = self.last_ready_slots.into_iter().flatten().collect();
+        match event.result {
+            Ok(slot) => {
+                self.l2.insert_ready(event.key, slot, &protected);
+            }
+            Err(_) => {
+                self.l2.insert_failed(event.key, &protected);
+            }
+        }
+        self.perf.set_l2_hit_rate(self.l2.hit_rate());
+        true
+    }
+
+    pub fn prepare_and_dispatch(
+        &mut self,
+        viewer: &mut Viewer,
+        viewer_area: Rect,
+        interactive: bool,
+    ) -> PreparedScene {
+        if self.nav.sync(viewer) {
+            let canceled = self
+                .raster_pool
+                .prune_stale_prefetch(viewer.doc.epoch(), self.nav.generation);
+            self.perf.add_render_canceled(canceled);
+            self.rebuild_prefetch_plan(viewer);
+        }
+
+        let cell_px = self.graphics.cell_px();
+        let max_scale = self.graphics.max_base_render_scale();
+        let scene = compute_scene(
+            &SceneRequest {
+                doc: &viewer.doc,
+                viewport_state: &viewer.viewport,
+                target_page: viewer.viewport.page,
+                viewer_area,
+                cell_px,
+                max_base_render_scale: max_scale,
+                search: &viewer.search,
+                quality: RenderQuality::Full,
+                pan: viewer.viewport.pan,
+            },
+            &mut |rkey| match self.l1.peek(&rkey) {
+                Some(RasterEntry::Ready(frame)) => Some((frame.width, frame.height)),
+                _ => None,
+            },
+        );
+        // Always persist clamped pan back into ViewportState so overshoot never accumulates.
+        viewer.viewport.pan = scene.effective_pan;
+
+        let mut all_ready = true;
+        let mut any_pending = false;
+        let mut any_failed = false;
+
+        for slot_opt in scene.slots.as_slice() {
+            let Some(slot) = slot_opt else {
+                continue;
+            };
+            let enc_key = slot.encode_key(&viewer.doc);
+            match self.l2.peek(&enc_key) {
+                Some(L2Entry::Ready(_)) => continue,
+                Some(L2Entry::Failed) => {
+                    all_ready = false;
+                    any_failed = true;
+                    continue;
+                }
+                None => {}
+            }
+
+            all_ready = false;
+            let rkey = slot.raster_key(&viewer.doc);
+            match self.l1.get(&rkey).cloned() {
+                Some(RasterEntry::Ready(frame)) => {
+                    any_pending = true;
+                    if self.encode_in_flight.insert(enc_key) {
+                        self.encode_pool.enqueue(EncodeTask {
+                            key: enc_key,
+                            frame,
+                            page_pt: slot.page_pt,
+                            highlights: slot.highlights.clone(),
+                            picker: self.graphics.picker_for_quality(false),
+                            cell_px,
+                            align: slot.align,
+                            allow_upscale: false,
+                            class: WorkClass::CriticalCurrent,
+                            generation: self.nav.generation,
+                            enqueued_at: Instant::now(),
+                        });
+                    }
+                }
+                Some(RasterEntry::Failed(msg)) => {
+                    any_failed = true;
+                    if viewer.notice.is_none() {
+                        viewer.set_notice(
+                            NoticeKind::RenderError {
+                                epoch: viewer.doc.epoch(),
+                                page: slot.page,
+                            },
+                            NoticeLevel::Error,
+                            format!("Could not render page {}: {msg}", slot.page.display()),
+                        );
+                    }
+                }
+                None => {
+                    any_pending = true;
+                    if self.raster_in_flight.insert(rkey) {
+                        self.raster_pool.enqueue(RasterTask {
+                            doc: Arc::clone(&viewer.doc),
+                            key: rkey,
+                            class: WorkClass::CriticalCurrent,
+                            generation: self.nav.generation,
+                            enqueued_at: Instant::now(),
+                        });
+                    }
+                    if !self.has_ever_drawn_image {
+                        self.ensure_preview_enqueued(viewer, viewer_area, slot);
+                    }
+                }
+            }
+        }
+
+        if all_ready && !any_failed {
+            viewer.clear_render_notices();
+        }
+
+        if all_ready && !interactive && self.prefetch_due {
+            self.dispatch_prefetch_batch(viewer, viewer_area);
+        }
+
+        self.perf.set_l1_hit_rate(self.l1.hit_rate());
+        self.perf.set_l2_hit_rate(self.l2.hit_rate());
+        self.perf.set_render_in_flight(self.raster_in_flight.len());
+        self.perf.set_encode_in_flight(self.encode_in_flight.len());
+
+        PreparedScene {
+            scene,
+            all_ready,
+            any_pending,
+            any_failed,
+        }
+    }
+
+    pub fn draw_scene(
+        &mut self,
+        frame: &mut Frame<'_>,
+        viewer_area: Rect,
+        doc_epoch: DocEpoch,
+        prepared: &PreparedScene,
+        occluded: bool,
+    ) {
+        for rect in &prepared.scene.clear_rects {
+            if rect.width > 0 && rect.height > 0 {
+                frame.render_widget(Clear, *rect);
+            }
+        }
+        self.blitter
+            .clear_vacated_slots(frame, prepared.scene.slots.len());
+
+        let force_redraw = self.blitter.image_occluded_last_frame && !occluded;
+        let preserve_stable = !occluded;
+        let mut any_drew = false;
+        let mut loading_target = None;
+
+        for (slot_idx, slot_opt) in prepared.scene.slots.as_slice().iter().enumerate() {
+            let Some(slot) = slot_opt else {
+                continue;
+            };
+            let full_key = SlotEncodeKey {
+                epoch: doc_epoch,
+                page: slot.page,
+                scale: slot.scale,
+                quality: slot.quality,
+                target_rect: slot.target_rect,
+                source_crop: slot.source_crop,
+                highlight_stamp: slot.highlight_stamp(),
+            };
+
+            let drawn = self.try_draw_l2(
+                frame,
+                slot_idx,
+                full_key,
+                slot.target_rect,
+                preserve_stable,
+                force_redraw,
+            );
+            if drawn {
+                self.last_ready_slots[slot_idx] = Some(full_key);
+                any_drew = true;
+                continue;
+            }
+
+            // Try preview key during cold start
+            if !self.has_ever_drawn_image
+                && let Some(preview_key) = self.find_preview_key(doc_epoch, slot)
+                && self.try_draw_l2(
+                    frame,
+                    slot_idx,
+                    preview_key,
+                    slot.target_rect,
+                    preserve_stable,
+                    force_redraw,
+                )
+            {
+                any_drew = true;
+                continue;
+            }
+
+            // Stale fallback while loading
+            if let Some(prev_key) = self.last_ready_slots[slot_idx]
+                && prev_key != full_key
+            {
+                let _ = self.try_draw_l2(
+                    frame,
+                    slot_idx,
+                    prev_key,
+                    slot.target_rect,
+                    preserve_stable,
+                    force_redraw,
+                );
+            }
+
+            if loading_target.is_none() {
+                loading_target = Some((slot.target_rect, slot.page));
+            }
+        }
+
+        if any_drew {
+            self.has_ever_drawn_image = true;
+        }
+        self.blitter.image_occluded_last_frame = occluded;
+
+        if !occluded {
+            if prepared.any_failed {
+                draw_error_overlay(
+                    frame,
+                    viewer_area,
+                    &prepared.scene.visible_pages.format_target(),
+                );
+            } else if prepared.any_pending && !any_drew {
+                let label = prepared.scene.visible_pages.format_target();
+                draw_loading_overlay(frame, viewer_area, &label);
+            }
+        }
+    }
+
+    fn try_draw_l2(
+        &mut self,
+        frame: &mut Frame<'_>,
+        slot_idx: usize,
+        key: SlotEncodeKey,
+        target_area: Rect,
+        preserve_stable: bool,
+        force_redraw: bool,
+    ) -> bool {
+        let Some(L2Entry::Ready(encoded)) = self.l2.get_mut(&key) else {
+            return false;
+        };
+        let key_hash = hash_encode_key(&key);
+        let blit_start = Instant::now();
+        let ok = self
+            .blitter
+            .draw_slot(
+                frame,
+                encoded,
+                DrawSlotParams {
+                    slot_index: slot_idx,
+                    key_hash,
+                    target_area,
+                    preserve_stable,
+                    force_redraw,
+                },
+            )
+            .is_ok();
+        if ok {
+            self.perf.record_blit(blit_start.elapsed());
+        }
+        ok
+    }
+
+    fn find_preview_key(&self, epoch: DocEpoch, slot: &PageSlotSpec) -> Option<SlotEncodeKey> {
+        let preview_scale = scene_preview_scale(slot.scale);
+        let key = SlotEncodeKey {
+            epoch,
+            page: slot.page,
+            scale: preview_scale,
+            quality: RenderQuality::Preview,
+            target_rect: slot.target_rect,
+            source_crop: CropRect::Full,
+            highlight_stamp: None,
+        };
+        matches!(self.l2.peek(&key), Some(L2Entry::Ready(_))).then_some(key)
+    }
+
+    fn ensure_preview_enqueued(
+        &mut self,
+        viewer: &Viewer,
+        viewer_area: Rect,
+        full_slot: &PageSlotSpec,
+    ) {
+        let preview_scale = scene_preview_scale(full_slot.scale);
+        let rkey = RasterKey {
+            epoch: viewer.doc.epoch(),
+            page: full_slot.page,
+            scale: preview_scale,
+        };
+        let enc_key = SlotEncodeKey {
+            epoch: viewer.doc.epoch(),
+            page: full_slot.page,
+            scale: preview_scale,
+            quality: RenderQuality::Preview,
+            target_rect: full_slot.target_rect,
+            source_crop: CropRect::Full,
+            highlight_stamp: None,
+        };
+        if self.l2.peek(&enc_key).is_some() {
+            return;
+        }
+        if let Some(RasterEntry::Ready(frame)) = self.l1.peek(&rkey).cloned() {
+            if self.encode_in_flight.insert(enc_key) {
+                self.encode_pool.enqueue(EncodeTask {
+                    key: enc_key,
+                    frame,
+                    page_pt: full_slot.page_pt,
+                    highlights: None,
+                    picker: self.graphics.picker_for_quality(true),
+                    cell_px: self.graphics.cell_px(),
+                    align: full_slot.align,
+                    allow_upscale: true,
+                    class: WorkClass::CriticalCurrent,
+                    generation: self.nav.generation,
+                    enqueued_at: Instant::now(),
+                });
+            }
+        } else if self.raster_in_flight.insert(rkey) {
+            self.raster_pool.enqueue(RasterTask {
+                doc: Arc::clone(&viewer.doc),
+                key: rkey,
+                class: WorkClass::CriticalCurrent,
+                generation: self.nav.generation,
+                enqueued_at: Instant::now(),
+            });
+        }
+        let _ = viewer_area;
+    }
+
+    fn rebuild_prefetch_plan(&mut self, viewer: &Viewer) {
+        self.prefetch_queue.clear();
+        self.prefetch_due = true;
+        let page_count = viewer.doc.page_count();
+        let lead_depth = if self.nav.streak >= 2 {
+            PREFETCH_STREAK_DEPTH
+        } else {
+            PREFETCH_BASE_DEPTH
+        };
+
+        let (lead_forward, guard_forward) = match self.nav.direction {
+            Some(NavDirection::Backward) => (false, true),
+            _ => (true, false),
+        };
+
+        let mut seen = HashSet::new();
+        seen.insert(viewer.viewport.page);
+
+        let mut cursor = viewer.viewport.page;
+        for _ in 0..lead_depth {
+            let next = if lead_forward {
+                viewer.viewport.next_page(cursor, page_count)
+            } else {
+                viewer.viewport.prev_page(cursor, page_count)
+            };
+            if !seen.insert(next) {
+                break;
+            }
+            self.prefetch_queue.push_back(PrefetchStep {
+                page: next,
+                class: WorkClass::DirectionalLead,
+            });
+            cursor = next;
+        }
+
+        let mut guard_cursor = viewer.viewport.page;
+        for _ in 0..PREFETCH_GUARD_DEPTH {
+            let next = if guard_forward {
+                viewer.viewport.next_page(guard_cursor, page_count)
+            } else {
+                viewer.viewport.prev_page(guard_cursor, page_count)
+            };
+            if !seen.insert(next) {
+                break;
+            }
+            self.prefetch_queue.push_back(PrefetchStep {
+                page: next,
+                class: WorkClass::GuardReverse,
+            });
+            guard_cursor = next;
+        }
+    }
+
+    fn dispatch_prefetch_batch(&mut self, viewer: &Viewer, viewer_area: Rect) {
+        let cell_px = self.graphics.cell_px();
+        let max_scale = self.graphics.max_base_render_scale();
+        let mut dispatched = 0usize;
+
+        while dispatched < PREFETCH_DISPATCH_BUDGET {
+            let Some(step) = self.prefetch_queue.pop_front() else {
+                self.prefetch_due = false;
+                break;
+            };
+            let scene = compute_scene(
+                &SceneRequest {
+                    doc: &viewer.doc,
+                    viewport_state: &viewer.viewport,
+                    target_page: step.page,
+                    viewer_area,
+                    cell_px,
+                    max_base_render_scale: max_scale,
+                    search: &viewer.search,
+                    quality: RenderQuality::Full,
+                    pan: viewer.viewport.pan,
+                },
+                &mut |rkey| match self.l1.peek(&rkey) {
+                    Some(RasterEntry::Ready(frame)) => Some((frame.width, frame.height)),
+                    _ => None,
+                },
+            );
+
+            for slot in scene.slots.as_slice().into_iter().flatten() {
+                let enc_key = slot.encode_key(&viewer.doc);
+                if self.l2.peek(&enc_key).is_some() {
+                    continue;
+                }
+                let rkey = slot.raster_key(&viewer.doc);
+                if let Some(RasterEntry::Ready(frame)) = self.l1.peek(&rkey).cloned() {
+                    if self.encode_in_flight.insert(enc_key) {
+                        self.encode_pool.enqueue(EncodeTask {
+                            key: enc_key,
+                            frame,
+                            page_pt: slot.page_pt,
+                            highlights: slot.highlights.clone(),
+                            picker: self.graphics.picker_for_quality(false),
+                            cell_px,
+                            align: slot.align,
+                            allow_upscale: false,
+                            class: step.class,
+                            generation: self.nav.generation,
+                            enqueued_at: Instant::now(),
+                        });
+                        dispatched += 1;
+                    }
+                } else if self.l1.peek(&rkey).is_none() && self.raster_in_flight.insert(rkey) {
+                    self.raster_pool.enqueue(RasterTask {
+                        doc: Arc::clone(&viewer.doc),
+                        key: rkey,
+                        class: step.class,
+                        generation: self.nav.generation,
+                        enqueued_at: Instant::now(),
+                    });
+                    dispatched += 1;
+                }
+            }
+        }
+    }
+}
+
+fn scene_preview_scale(full: crate::viewport::QuantizedScale) -> crate::viewport::QuantizedScale {
+    crate::viewport::QuantizedScale::from_f32(full.as_f32() * 0.25)
+}
+
+fn hash_encode_key(key: &SlotEncodeKey) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut h);
+    h.finish()
+}

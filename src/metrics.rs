@@ -6,6 +6,7 @@ use serde::Serialize;
 #[serde(rename_all = "snake_case")]
 pub enum RedrawReason {
     Input,
+    #[cfg(any(test, feature = "dev-tools"))]
     Command,
     AppEvent,
     RenderComplete,
@@ -31,6 +32,7 @@ impl RedrawReasonCounts {
     fn record(&mut self, reason: RedrawReason) {
         match reason {
             RedrawReason::Input => self.input += 1,
+            #[cfg(any(test, feature = "dev-tools"))]
             RedrawReason::Command => self.command += 1,
             RedrawReason::AppEvent => self.app_event += 1,
             RedrawReason::RenderComplete => self.render_complete += 1,
@@ -74,12 +76,6 @@ pub struct PerfStats {
 }
 
 impl PerfStats {
-    #[cfg(any(test, feature = "dev-tools"))]
-    pub fn reset(&mut self) {
-        *self = Self::default();
-    }
-
-    #[cfg(any(test, feature = "dev-tools"))]
     pub fn enable_sample_collection(&mut self) {
         self.collect_samples = true;
     }
@@ -158,12 +154,12 @@ impl PerfStats {
         }
     }
 
-    pub fn add_canceled_tasks(&mut self, canceled: usize) {
+    pub fn add_render_canceled(&mut self, canceled: usize) {
         self.canceled_tasks += canceled;
         self.render_canceled_tasks += canceled;
     }
 
-    pub fn add_encode_canceled_tasks(&mut self, canceled: usize) {
+    pub fn add_encode_canceled(&mut self, canceled: usize) {
         self.canceled_tasks += canceled;
         self.encode_canceled_tasks += canceled;
     }
@@ -171,23 +167,6 @@ impl PerfStats {
     pub fn record_redraw(&mut self, reason: RedrawReason) {
         self.redraw_requests_total += 1;
         self.redraw_by_reason.record(reason);
-    }
-
-    pub fn absorb_presenter_metrics(&mut self, presenter: &PerfStats) {
-        self.convert_ms = presenter.convert_ms;
-        self.blit_ms = presenter.blit_ms;
-        self.cache_hit_rate_l2 = presenter.cache_hit_rate_l2;
-        self.convert_samples = presenter.convert_samples;
-        self.blit_samples = presenter.blit_samples;
-        self.encode_queue_depth = presenter.encode_queue_depth;
-        self.encode_in_flight = presenter.encode_in_flight;
-        self.encode_canceled_tasks = presenter.encode_canceled_tasks;
-        self.canceled_tasks = self.render_canceled_tasks + self.encode_canceled_tasks;
-        self.encode_samples_ms = presenter.encode_samples_ms.clone();
-        self.blit_samples_ms = presenter.blit_samples_ms.clone();
-        self.encode_queue_wait_samples_ms = presenter.encode_queue_wait_samples_ms.clone();
-        self.encode_queue_depth_samples = presenter.encode_queue_depth_samples.clone();
-        self.encode_in_flight_samples = presenter.encode_in_flight_samples.clone();
     }
 }
 

@@ -1,450 +1,115 @@
 use std::sync::Arc;
 
-use crate::app::{AppState, NoticeAction, PaletteRequest};
-use crate::backend::SharedPdfBackend;
-use crate::command::{CommandOutcome, SearchMatcherKind};
-use crate::error::AppResult;
-use crate::highlight::{HighlightOverlaySnapshot, HighlightSpan, HighlightStyle};
-use crate::palette::{PaletteKind, PaletteOpenOptions};
+use crate::pdf::{DocEpoch, PdfDocument, PdfRect};
+use crate::viewport::PageIndex;
 
-use super::engine::{SearchEngine, SearchEpoch, SearchEvent, SearchPageHit};
-use super::matcher::matcher_for_kind;
+use super::SearchMatcherKind;
+use super::highlight::{HighlightSpan, HighlightStyle, PageHighlight};
+use super::worker::SearchWorker;
 
-#[derive(Default)]
-pub struct SearchRuntime {
-    state: SearchState,
-    engine: Option<SearchEngine>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SearchUiSnapshot {
-    pub active: bool,
-    pub results_entries: Arc<[SearchPaletteEntry]>,
-}
-
-impl SearchRuntime {
-    pub fn start_worker(
-        &mut self,
-        event_tx: tokio::sync::mpsc::UnboundedSender<crate::extension::ExtensionWorkerEvent>,
-    ) {
-        let epoch = SearchEpoch(self.state.epoch.0.saturating_add(1));
-        self.engine = Some(SearchEngine::new(epoch, event_tx));
-        self.state.epoch = epoch;
-    }
-
-    fn engine_mut(&mut self) -> &mut SearchEngine {
-        started_engine(&mut self.engine)
-    }
-
-    fn advance_epoch(&mut self) {
-        let epoch = SearchEpoch(self.state.epoch.0.saturating_add(1));
-        self.state.epoch = epoch;
-        self.state.generation = 0;
-        self.engine_mut().advance_epoch(epoch);
-    }
-
-    pub fn open_palette(&mut self) -> PaletteRequest {
-        self.state.open_palette()
-    }
-
-    #[cfg(any(test, feature = "dev-tools"))]
-    pub fn is_in_progress(&self) -> bool {
-        self.state.in_progress
-    }
-
-    pub fn submit(
-        &mut self,
-        app: &mut AppState,
-        backend: SharedPdfBackend,
-        query: String,
-        matcher: SearchMatcherKind,
-    ) -> AppResult<(CommandOutcome, NoticeAction)> {
-        let Self { state, engine, .. } = self;
-        state.submit(app, backend, started_engine(engine), query, matcher)
-    }
-
-    pub fn open_results_palette(&mut self) -> Option<PaletteRequest> {
-        self.state.open_results_palette()
-    }
-
-    pub fn goto_result(
-        &mut self,
-        app: &mut AppState,
-        page_count: usize,
-        page: usize,
-    ) -> AppResult<(CommandOutcome, NoticeAction)> {
-        self.state.goto_result(app, page_count, page)
-    }
-
-    pub fn cancel(&mut self, backend: SharedPdfBackend) -> AppResult<bool> {
-        let Self { state, engine, .. } = self;
-        state.cancel(backend, started_engine(engine))
-    }
-
-    pub fn next_hit(&mut self, app: &mut AppState) -> (CommandOutcome, NoticeAction) {
-        self.state.next_hit(app)
-    }
-
-    pub fn prev_hit(&mut self, app: &mut AppState) -> (CommandOutcome, NoticeAction) {
-        self.state.prev_hit(app)
-    }
-
-    pub fn handle_worker_event(&mut self, app: &mut AppState, event: SearchEvent) -> bool {
-        let Self { state, engine, .. } = self;
-        state.handle_worker_event(app, started_engine(engine), event)
-    }
-
-    pub fn prewarm(&mut self, backend: SharedPdfBackend) {
-        self.engine_mut().prewarm(backend);
-    }
-
-    pub fn resolve_priority_geometry(
-        &mut self,
-        backend: SharedPdfBackend,
-        visible_pages: [Option<usize>; 2],
-    ) {
-        if self.state.query.is_empty() {
-            return;
-        }
-        let pages = self.state.geometry_priority_pages(visible_pages, false);
-        let matcher = matcher_for_kind(self.state.matcher);
-        let generation = self.state.generation;
-        let query = self.state.query.clone();
-        self.engine_mut()
-            .resolve_geometry(backend, generation, query, matcher, pages, true);
-    }
-
-    pub fn matcher(&self) -> SearchMatcherKind {
-        self.state.matcher()
-    }
-
-    pub fn query(&self) -> &str {
-        self.state.query()
-    }
-
-    pub fn is_active(&self) -> bool {
-        self.state.is_active()
-    }
-
-    pub fn status_bar_segment(&self) -> Option<String> {
-        self.state.status_bar_segment()
-    }
-
-    pub fn palette_entries(&self) -> Arc<[SearchPaletteEntry]> {
-        self.state.palette_entries()
-    }
-
-    pub fn highlight_overlay_for_visible_pages(
-        &self,
-        visible_pages: [Option<usize>; 2],
-    ) -> HighlightOverlaySnapshot {
-        self.state
-            .highlight_overlay_for_visible_pages(visible_pages)
-    }
-
-    pub fn ui_snapshot(&self) -> SearchUiSnapshot {
-        SearchUiSnapshot {
-            active: self.is_active(),
-            results_entries: self.palette_entries(),
-        }
-    }
-
-    pub fn on_document_reloaded(&mut self, app: &mut AppState, backend: SharedPdfBackend) {
-        let active_search = self
-            .is_active()
-            .then(|| (self.query().to_string(), self.matcher()));
-        self.advance_epoch();
-        self.state = SearchState {
-            epoch: self.state.epoch,
-            ..SearchState::default()
-        };
-        self.prewarm(Arc::clone(&backend));
-        if let Some((query, matcher)) = active_search
-            && let Err(err) = self.submit(app, Arc::clone(&backend), query, matcher)
-        {
-            self.advance_epoch();
-            self.state = SearchState {
-                epoch: self.state.epoch,
-                ..SearchState::default()
-            };
-            self.prewarm(backend);
-            app.set_warning_notice(format!("Could not restore search after reload: {err}"));
-        }
-    }
-}
-
-fn started_engine(engine: &mut Option<SearchEngine>) -> &mut SearchEngine {
-    engine
-        .as_mut()
-        .expect("search worker should be started before search runtime use")
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SearchPaletteEntry {
-    pub index: usize,
-    pub page: usize,
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchOccurrence {
+    pub match_start: usize,
+    pub match_end: usize,
+    pub rects: Vec<PdfRect>,
     pub snippet: String,
     pub snippet_match_start: Option<usize>,
     pub snippet_match_end: Option<usize>,
 }
 
-#[derive(Clone)]
-pub struct SearchState {
-    epoch: SearchEpoch,
-    query: String,
-    matcher: SearchMatcherKind,
-    generation: u64,
-    in_progress: bool,
-    total_pages: usize,
-    /// Number of matched pages observed so far while scanning.
-    /// This is progress-oriented and may change before completion.
-    hit_pages_progress: usize,
-    /// Final matched page list. Occurrence rects may be filled after completion by geometry events.
-    hits: Vec<SearchPageHit>,
-    /// Final matched occurrences for the results palette, ordered by page/match order.
-    palette_entries: Arc<[SearchPaletteEntry]>,
-    current_hit: Option<usize>,
-    active_backend: Option<SharedPdfBackend>,
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchPageHit {
+    pub page: PageIndex,
+    pub occurrences: Vec<SearchOccurrence>,
 }
 
-impl Default for SearchState {
-    fn default() -> Self {
-        Self {
-            epoch: SearchEpoch(0),
-            query: String::new(),
-            matcher: SearchMatcherKind::ContainsInsensitive,
-            generation: 0,
-            in_progress: false,
-            total_pages: 0,
-            hit_pages_progress: 0,
-            hits: Vec::new(),
-            palette_entries: Arc::from([]),
-            current_hit: None,
-            active_backend: None,
-        }
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchPaletteEntry {
+    pub id: String,
+    pub page: PageIndex,
+    pub occurrence_index: usize,
+    pub snippet: String,
+    pub match_start: Option<usize>,
+    pub match_end: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SearchEvent {
+    Progress {
+        doc_epoch: DocEpoch,
+        job_id: u64,
+        scanned_pages: usize,
+        total_pages: usize,
+        hit_pages: usize,
+        new_hit: Option<SearchPageHit>,
+    },
+    Completed {
+        doc_epoch: DocEpoch,
+        job_id: u64,
+        hits: Vec<SearchPageHit>,
+        highlight_unavailable: bool,
+    },
+    PageSkipped {
+        doc_epoch: DocEpoch,
+        job_id: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SearchNotice {
+    None,
+    Searching,
+    HighlightUnavailable,
+    PageSkipped,
+}
+
+#[derive(Default)]
+pub struct SearchState {
+    query: String,
+    matcher: SearchMatcherKind,
+    active_doc_epoch: Option<DocEpoch>,
+    active_job_id: u64,
+    in_progress: bool,
+    total_pages: usize,
+    hit_pages_progress: usize,
+    hits: Vec<SearchPageHit>,
+    palette_entries: Arc<[SearchPaletteEntry]>,
+    current_hit: Option<usize>,
+    warned_highlight_unavailable: bool,
+    warned_page_skipped: bool,
 }
 
 impl SearchState {
-    const HIGHLIGHT_UNAVAILABLE_NOTICE: &str = "some search highlights are unavailable";
-    const PAGE_SKIPPED_NOTICE: &str = "some pages could not be searched";
-
-    pub fn open_palette(&mut self) -> PaletteRequest {
-        let options = if self.query.is_empty() {
-            PaletteOpenOptions::default()
-        } else {
-            PaletteOpenOptions::input_with_selection(self.query.clone(), self.matcher.id())
-        };
-        PaletteRequest::Open {
-            kind: PaletteKind::Search,
-            options,
-        }
+    pub fn is_active(&self) -> bool {
+        !self.query.is_empty()
     }
 
-    pub fn open_results_palette(&mut self) -> Option<PaletteRequest> {
-        if self.query.is_empty() {
-            return None;
-        }
-        Some(PaletteRequest::Open {
-            kind: PaletteKind::SearchResults,
-            options: PaletteOpenOptions::default(),
-        })
-    }
-
-    pub fn submit(
-        &mut self,
-        _app: &mut AppState,
-        backend: SharedPdfBackend,
-        search_engine: &mut SearchEngine,
-        query: String,
-        matcher: SearchMatcherKind,
-    ) -> AppResult<(CommandOutcome, NoticeAction)> {
-        let query = query.trim().to_string();
-        if query.is_empty() {
-            self.generation = search_engine.cancel(Arc::clone(&backend))?;
-            self.query.clear();
-            self.matcher = matcher;
-            self.clear_results();
-            return Ok((CommandOutcome::Noop, NoticeAction::Clear));
-        }
-
-        let search_matcher = matcher_for_kind(matcher);
-        let generation =
-            search_engine.submit(Arc::clone(&backend), query.clone(), search_matcher)?;
-
-        self.query = query;
-        self.matcher = matcher;
-        self.generation = generation;
-        self.in_progress = true;
-        self.total_pages = backend.page_count();
-        self.hit_pages_progress = 0;
-        self.hits.clear();
-        self.palette_entries = Arc::from([]);
-        self.current_hit = None;
-        self.active_backend = Some(Arc::clone(&backend));
-        Ok((CommandOutcome::Applied, NoticeAction::Clear))
-    }
-
-    pub fn next_hit(&mut self, app: &mut AppState) -> (CommandOutcome, NoticeAction) {
-        self.move_hit(app, true)
-    }
-
-    pub fn prev_hit(&mut self, app: &mut AppState) -> (CommandOutcome, NoticeAction) {
-        self.move_hit(app, false)
-    }
-
-    pub fn goto_result(
-        &mut self,
-        app: &mut AppState,
-        page_count: usize,
-        page: usize,
-    ) -> AppResult<(CommandOutcome, NoticeAction)> {
-        if page < 1 {
-            return Err(crate::error::AppError::invalid_argument(
-                "page number must be >= 1",
-            ));
-        }
-        if page > page_count {
-            return Err(crate::error::AppError::page_out_of_range(page, page_count));
-        }
-        let hit_page = page - 1;
-        let target = app.normalize_page_for_layout(hit_page, page_count);
-        if app.current_page == target {
-            self.current_hit = self.hits.iter().position(|hit| hit.page == hit_page);
-            return Ok((CommandOutcome::Noop, NoticeAction::Clear));
-        }
-        app.current_page = target;
-        self.current_hit = self.hits.iter().position(|hit| hit.page == hit_page);
-        Ok((CommandOutcome::Applied, NoticeAction::Clear))
-    }
-
-    pub fn cancel(
-        &mut self,
-        backend: SharedPdfBackend,
-        search_engine: &mut SearchEngine,
-    ) -> AppResult<bool> {
-        if self.query.is_empty() {
-            return Ok(false);
-        }
-
-        self.generation = search_engine.cancel(backend)?;
-        self.query.clear();
-        self.clear_results();
-        Ok(true)
-    }
-
-    pub fn handle_worker_event(
-        &mut self,
-        app: &mut AppState,
-        search_engine: &mut SearchEngine,
-        event: SearchEvent,
-    ) -> bool {
-        // If search is inactive (e.g. canceled), drain pending worker events without
-        // changing state/message. This avoids "search complete (0 hits)" flash after cancel.
-        if self.query.is_empty() {
-            return false;
-        }
-
-        match event {
-            SearchEvent::Snapshot(snapshot) => {
-                if !self.event_is_current(snapshot.epoch, snapshot.generation) {
-                    return false;
-                }
-                self.total_pages = snapshot.total_pages;
-                self.hit_pages_progress = snapshot.hit_pages;
-                self.in_progress = true;
-                true
-            }
-            SearchEvent::Completed {
-                epoch,
-                generation,
-                hits,
-                highlight_unavailable,
-            } => {
-                if !self.event_is_current(epoch, generation) {
-                    return false;
-                }
-                self.in_progress = false;
-                self.hit_pages_progress = hits.len();
-                self.current_hit = None;
-                self.palette_entries = build_palette_entries(&hits);
-                self.hits = hits;
-                let pages = self.geometry_priority_pages([Some(app.current_page), None], true);
-                if !pages.is_empty()
-                    && let Some(backend) = &self.active_backend
-                {
-                    let matcher = matcher_for_kind(self.matcher);
-                    search_engine.resolve_geometry(
-                        Arc::clone(backend),
-                        self.generation,
-                        self.query.clone(),
-                        matcher,
-                        pages,
-                        false,
-                    );
-                }
-                if highlight_unavailable {
-                    app.apply_notice_action(NoticeAction::warning(
-                        Self::HIGHLIGHT_UNAVAILABLE_NOTICE,
-                    ));
-                }
-                true
-            }
-            SearchEvent::GeometryResolved {
-                epoch,
-                generation,
-                page,
-                occurrences,
-                highlight_unavailable,
-            } => {
-                if !self.event_is_current(epoch, generation) {
-                    return false;
-                }
-                if let Some(hit) = self.hits.iter_mut().find(|hit| hit.page == page) {
-                    hit.occurrences = occurrences;
-                    self.palette_entries = build_palette_entries(&self.hits);
-                    if highlight_unavailable {
-                        app.apply_notice_action(NoticeAction::warning(
-                            Self::HIGHLIGHT_UNAVAILABLE_NOTICE,
-                        ));
-                    }
-                    true
-                } else {
-                    false
-                }
-            }
-            SearchEvent::PageSkipped {
-                epoch,
-                generation,
-                page: _,
-                message: _,
-            } => {
-                if !self.event_is_current(epoch, generation) {
-                    return false;
-                }
-                app.apply_notice_action(NoticeAction::warning(Self::PAGE_SKIPPED_NOTICE));
-                true
-            }
-        }
-    }
-
-    pub fn matcher(&self) -> SearchMatcherKind {
-        self.matcher
+    #[cfg(any(test, feature = "dev-tools"))]
+    pub fn is_in_progress(&self) -> bool {
+        self.in_progress
     }
 
     pub fn query(&self) -> &str {
         &self.query
     }
 
-    pub fn is_active(&self) -> bool {
-        !self.query.is_empty()
+    pub fn matcher(&self) -> SearchMatcherKind {
+        self.matcher
+    }
+
+    pub fn palette_entries(&self) -> &[SearchPaletteEntry] {
+        &self.palette_entries
+    }
+
+    #[cfg(test)]
+    pub fn total_hit_pages(&self) -> usize {
+        self.hits.len()
     }
 
     pub fn status_bar_segment(&self) -> Option<String> {
         if self.query.is_empty() {
             return None;
         }
-
         if let Some(current_hit) = self.current_hit {
             return Some(format!(
                 "SEARCH {}/{}",
@@ -452,68 +117,153 @@ impl SearchState {
                 self.hit_pages_progress
             ));
         }
-
+        if self.in_progress {
+            return Some(format!("SEARCH {} hits…", self.hit_pages_progress));
+        }
         Some(format!("SEARCH {} hits", self.hit_pages_progress))
     }
 
-    pub fn palette_entries(&self) -> Arc<[SearchPaletteEntry]> {
-        Arc::clone(&self.palette_entries)
+    pub fn submit(
+        &mut self,
+        worker: Option<&mut SearchWorker>,
+        doc: Arc<PdfDocument>,
+        query: String,
+        matcher: SearchMatcherKind,
+    ) {
+        let trimmed = query.trim().to_string();
+        if trimmed.is_empty() {
+            self.cancel(worker);
+            return;
+        }
+
+        self.query = trimmed.clone();
+        self.matcher = matcher;
+        self.active_doc_epoch = Some(doc.epoch());
+        self.total_pages = doc.page_count();
+        self.hit_pages_progress = 0;
+        self.hits.clear();
+        self.palette_entries = Arc::from([]);
+        self.current_hit = None;
+        self.in_progress = worker.is_some();
+        self.warned_highlight_unavailable = false;
+        self.warned_page_skipped = false;
+
+        if let Some(worker) = worker {
+            self.active_job_id = worker.submit(doc, trimmed, matcher);
+        }
     }
 
-    fn geometry_priority_pages(
-        &self,
-        visible_pages: [Option<usize>; 2],
-        include_all_hits: bool,
-    ) -> Vec<usize> {
-        let mut pages = Vec::new();
-        for page in visible_pages.into_iter().flatten() {
-            push_unique_page(&mut pages, page);
+    pub fn cancel(&mut self, worker: Option<&mut SearchWorker>) -> bool {
+        let was_active = self.is_active();
+        if let Some(worker) = worker {
+            self.active_job_id = worker.cancel();
         }
-
-        if let Some(current_hit) = self.current_hit {
-            if let Some(hit) = self.hits.get(current_hit) {
-                push_unique_page(&mut pages, hit.page);
-            }
-            if let Some(hit) = self.hits.get((current_hit + 1) % self.hits.len().max(1)) {
-                push_unique_page(&mut pages, hit.page);
-            }
-            if !self.hits.is_empty() {
-                let prev = if current_hit == 0 {
-                    self.hits.len() - 1
-                } else {
-                    current_hit - 1
-                };
-                if let Some(hit) = self.hits.get(prev) {
-                    push_unique_page(&mut pages, hit.page);
-                }
-            }
-        }
-        if include_all_hits {
-            for hit in &self.hits {
-                push_unique_page(&mut pages, hit.page);
-            }
-        }
-        pages
+        self.query.clear();
+        self.active_doc_epoch = None;
+        self.in_progress = false;
+        self.total_pages = 0;
+        self.hit_pages_progress = 0;
+        self.hits.clear();
+        self.palette_entries = Arc::from([]);
+        self.current_hit = None;
+        self.warned_highlight_unavailable = false;
+        self.warned_page_skipped = false;
+        was_active
     }
 
-    fn move_hit(&mut self, app: &mut AppState, forward: bool) -> (CommandOutcome, NoticeAction) {
-        if self.hits.is_empty() {
-            // Without an active search context, hit navigation does not need extra feedback.
-            // Once a search has started, reflect its current state instead of looking like a
-            // broken keybinding.
-            let notice = if self.in_progress {
-                if app.notice.is_some() {
-                    NoticeAction::Keep
-                } else {
-                    NoticeAction::warning("searching...")
-                }
+    pub fn on_document_reloaded(
+        &mut self,
+        worker: Option<&mut SearchWorker>,
+        old_epoch: DocEpoch,
+        new_doc: Arc<PdfDocument>,
+    ) {
+        let active_query = self.is_active().then(|| (self.query.clone(), self.matcher));
+        if let Some(worker) = worker {
+            worker.evict_doc(old_epoch);
+            worker.prewarm(Arc::clone(&new_doc));
+            if let Some((query, matcher)) = active_query {
+                self.submit(Some(worker), new_doc, query, matcher);
             } else {
-                NoticeAction::Clear
-            };
-            return (CommandOutcome::Noop, notice);
+                self.active_doc_epoch = Some(new_doc.epoch());
+            }
+        } else if let Some((query, matcher)) = active_query {
+            self.submit(None, new_doc, query, matcher);
+        }
+    }
+
+    pub fn handle_event(&mut self, event: SearchEvent) -> (bool, SearchNotice) {
+        if self.query.is_empty() {
+            return (false, SearchNotice::None);
         }
 
-        let next_index = if forward {
+        match event {
+            SearchEvent::Progress {
+                doc_epoch,
+                job_id,
+                total_pages,
+                hit_pages,
+                new_hit,
+                ..
+            } => {
+                if !self.is_current(doc_epoch, job_id) {
+                    return (false, SearchNotice::None);
+                }
+                self.total_pages = total_pages;
+                self.hit_pages_progress = hit_pages;
+                self.in_progress = true;
+                if let Some(hit) = new_hit {
+                    self.hits.push(hit);
+                    self.palette_entries = build_palette_entries(&self.hits);
+                }
+                (true, SearchNotice::None)
+            }
+            SearchEvent::Completed {
+                doc_epoch,
+                job_id,
+                hits,
+                highlight_unavailable,
+            } => {
+                if !self.is_current(doc_epoch, job_id) {
+                    return (false, SearchNotice::None);
+                }
+                self.in_progress = false;
+                self.hit_pages_progress = hits.len();
+                self.current_hit = None;
+                self.palette_entries = build_palette_entries(&hits);
+                self.hits = hits;
+                let notice = if highlight_unavailable && !self.warned_highlight_unavailable {
+                    self.warned_highlight_unavailable = true;
+                    SearchNotice::HighlightUnavailable
+                } else {
+                    SearchNotice::None
+                };
+                (true, notice)
+            }
+            SearchEvent::PageSkipped { doc_epoch, job_id } => {
+                if !self.is_current(doc_epoch, job_id) {
+                    return (false, SearchNotice::None);
+                }
+                let notice = if !self.warned_page_skipped {
+                    self.warned_page_skipped = true;
+                    SearchNotice::PageSkipped
+                } else {
+                    SearchNotice::None
+                };
+                (notice != SearchNotice::None, notice)
+            }
+        }
+    }
+
+    pub fn step_hit(&mut self, forward: bool) -> Result<PageIndex, SearchNotice> {
+        if self.hits.is_empty() {
+            return Err(if self.in_progress {
+                SearchNotice::Searching
+            } else {
+                SearchNotice::None
+            });
+        }
+
+        let next_idx = if forward {
             match self.current_hit {
                 Some(idx) => (idx + 1) % self.hits.len(),
                 None => 0,
@@ -525,506 +275,112 @@ impl SearchState {
             }
         };
 
-        self.current_hit = Some(next_index);
-        let hit_page = self.hits[next_index].page;
-        let page_count = self.total_pages.max(hit_page + 1);
-        app.current_page = app.normalize_page_for_layout(hit_page, page_count);
-        (CommandOutcome::Applied, NoticeAction::Clear)
+        self.current_hit = Some(next_idx);
+        Ok(self.hits[next_idx].page)
     }
 
-    pub fn highlight_overlay_for_visible_pages(
-        &self,
-        visible_pages: [Option<usize>; 2],
-    ) -> HighlightOverlaySnapshot {
-        if self.query.is_empty() {
-            return HighlightOverlaySnapshot::default();
-        }
+    pub fn select_page(&mut self, page: PageIndex) {
+        self.current_hit = self.hits.iter().position(|hit| hit.page == page);
+    }
 
-        let spans = self
-            .hits
+    pub fn highlight_for_page(&self, page: PageIndex) -> Option<PageHighlight> {
+        if self.query.is_empty() {
+            return None;
+        }
+        let hit = self.hits.iter().find(|hit| hit.page == page)?;
+        let spans: Vec<HighlightSpan> = hit
+            .occurrences
             .iter()
-            .filter(|hit| visible_pages.contains(&Some(hit.page)))
-            .flat_map(|hit| {
-                hit.occurrences.iter().filter_map(move |occurrence| {
-                    (!occurrence.rects.is_empty()).then_some(HighlightSpan {
-                        page: hit.page,
-                        rects: occurrence.rects.clone(),
-                        style: HighlightStyle::SEARCH_HIT,
-                    })
-                })
+            .filter(|occ| !occ.rects.is_empty())
+            .map(|occ| HighlightSpan {
+                rects: occ.rects.clone(),
+                style: HighlightStyle::SEARCH_HIT,
             })
             .collect();
-        HighlightOverlaySnapshot::new(spans)
+        PageHighlight::from_spans(page, spans)
     }
 
-    fn clear_results(&mut self) {
-        self.in_progress = false;
-        self.total_pages = 0;
-        self.hit_pages_progress = 0;
-        self.hits.clear();
-        self.palette_entries = Arc::from([]);
-        self.current_hit = None;
-        self.active_backend = None;
-    }
-
-    fn event_is_current(&self, epoch: SearchEpoch, generation: u64) -> bool {
-        self.epoch == epoch && self.generation == generation
-    }
-}
-
-fn push_unique_page(pages: &mut Vec<usize>, page: usize) {
-    if !pages.contains(&page) {
-        pages.push(page);
+    fn is_current(&self, doc_epoch: DocEpoch, job_id: u64) -> bool {
+        self.active_doc_epoch == Some(doc_epoch) && self.active_job_id == job_id
     }
 }
 
 fn build_palette_entries(hits: &[SearchPageHit]) -> Arc<[SearchPaletteEntry]> {
-    Arc::from(
-        hits.iter()
-            .flat_map(|hit| {
-                hit.occurrences
-                    .iter()
-                    .map(move |occurrence| SearchPaletteEntry {
-                        index: 0,
-                        page: hit.page,
-                        snippet: occurrence.snippet.clone(),
-                        snippet_match_start: occurrence.snippet_match_start,
-                        snippet_match_end: occurrence.snippet_match_end,
-                    })
-            })
-            .enumerate()
-            .map(|(idx, mut entry)| {
-                entry.index = idx + 1;
-                entry
-            })
-            .collect::<Vec<_>>(),
-    )
+    let mut entries = Vec::new();
+    let mut global_idx = 0usize;
+    for hit in hits {
+        for (occ_idx, occ) in hit.occurrences.iter().enumerate() {
+            entries.push(SearchPaletteEntry {
+                id: format!("result-{global_idx}"),
+                page: hit.page,
+                occurrence_index: occ_idx,
+                snippet: occ.snippet.clone(),
+                match_start: occ.snippet_match_start,
+                match_end: occ.snippet_match_end,
+            });
+            global_idx += 1;
+        }
+    }
+    Arc::from(entries)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::{Path, PathBuf};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
-    use crate::app::{AppState, NoticeAction, NoticeLevel, PageLayoutMode, PaletteRequest};
-    use crate::backend::{PdfBackend, RgbaFrame, SharedPdfBackend, TextPage};
-    use crate::command::{CommandOutcome, SearchMatcherKind};
-    use crate::extension::ExtensionWorkerEvent;
-    use crate::palette::{PaletteCandidateId, PaletteKind, PaletteOpenOptions};
-    use crate::search::engine::{SearchEngine, SearchEpoch, SearchEvent, SearchPageHit};
+    use crate::pdf::test_support::doc_from_text_pages;
+    use crate::search::SearchMatcherKind;
+    use crate::search::worker::{SearchEventSink, SearchWorker};
+    use crate::viewport::PageIndex;
 
-    use super::SearchState;
+    use super::{SearchEvent, SearchState};
 
-    const TEST_EPOCH: SearchEpoch = SearchEpoch(1);
+    struct VecSink(Arc<Mutex<Vec<SearchEvent>>>);
 
-    fn test_engine() -> SearchEngine {
-        let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel::<ExtensionWorkerEvent>();
-        SearchEngine::new(TEST_EPOCH, event_tx)
-    }
-
-    fn test_state() -> SearchState {
-        SearchState {
-            epoch: TEST_EPOCH,
-            ..SearchState::default()
-        }
-    }
-
-    struct StubBackend {
-        path: PathBuf,
-        page_count: usize,
-    }
-
-    impl StubBackend {
-        fn new(page_count: usize) -> Self {
-            Self {
-                path: PathBuf::from("stub.pdf"),
-                page_count,
-            }
-        }
-    }
-
-    impl PdfBackend for StubBackend {
-        fn path(&self) -> &Path {
-            &self.path
-        }
-
-        fn doc_id(&self) -> u64 {
-            9
-        }
-
-        fn page_count(&self) -> usize {
-            self.page_count
-        }
-
-        fn page_dimensions(&self, _page: usize) -> crate::error::AppResult<(f32, f32)> {
-            Ok((612.0, 792.0))
-        }
-
-        fn render_page(&self, _page: usize, _scale: f32) -> crate::error::AppResult<RgbaFrame> {
-            Ok(RgbaFrame {
-                width: 1,
-                height: 1,
-                pixels: vec![0, 0, 0, 0].into(),
-            })
-        }
-        fn extract_text_page(&self, _page: usize) -> crate::error::AppResult<TextPage> {
-            Ok(TextPage {
-                width_pt: 612.0,
-                height_pt: 792.0,
-                glyphs: Vec::new(),
-                dropped_glyphs: 0,
-            })
-        }
-
-        fn extract_outline(&self) -> crate::error::AppResult<Vec<crate::backend::OutlineNode>> {
-            Ok(Vec::new())
+    impl SearchEventSink for VecSink {
+        fn send(&self, event: SearchEvent) {
+            self.0.lock().expect("sink lock").push(event);
         }
     }
 
     #[test]
-    fn submit_search_marks_search_active() {
-        let mut state = test_state();
-        let mut app = AppState::default();
-        let backend = Arc::new(StubBackend::new(5)) as SharedPdfBackend;
-        let mut engine = test_engine();
-
-        let (outcome, _) = state
-            .submit(
-                &mut app,
-                Arc::clone(&backend),
-                &mut engine,
-                "needle".to_string(),
-                SearchMatcherKind::ContainsInsensitive,
-            )
-            .expect("submit should succeed");
-
-        assert_eq!(outcome, CommandOutcome::Applied);
-        assert!(state.is_active());
-        assert!(state.in_progress);
-        assert_eq!(state.total_pages, 5);
-        assert_eq!(
-            state.status_bar_segment(),
-            Some("SEARCH 0 hits".to_string())
-        );
-    }
-
-    #[test]
-    fn open_palette_includes_query_and_matcher_in_options() {
-        let mut state = SearchState {
-            query: "needle".to_string(),
-            matcher: SearchMatcherKind::ContainsSensitive,
-            ..SearchState::default()
-        };
-        assert_eq!(
-            state.open_palette(),
-            PaletteRequest::Open {
-                kind: PaletteKind::Search,
-                options: PaletteOpenOptions {
-                    initial_input: "needle".to_string(),
-                    initial_selection_id: Some(PaletteCandidateId::new("contains-sensitive")),
-                },
-            }
-        );
-    }
-
-    #[test]
-    fn open_results_palette_requires_active_search_and_allows_zero_hits() {
-        let mut inactive = test_state();
-        assert_eq!(inactive.open_results_palette(), None);
-
-        let mut active = SearchState {
-            query: "needle".to_string(),
-            ..SearchState::default()
-        };
-        assert_eq!(
-            active.open_results_palette(),
-            Some(PaletteRequest::Open {
-                kind: PaletteKind::SearchResults,
-                options: PaletteOpenOptions::default(),
-            })
-        );
-    }
-
-    #[test]
-    fn submit_empty_query_clears_search_active() {
+    fn one_pass_search_produces_hits_highlights_and_evicts_old_epoch_on_reload() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut worker = SearchWorker::spawn(Arc::new(VecSink(Arc::clone(&events))));
+        let doc1 = doc_from_text_pages(&["alpha target", "filler", "omega target"]);
         let mut state = SearchState::default();
-        let mut app = AppState::default();
-        let backend = Arc::new(StubBackend::new(2)) as SharedPdfBackend;
-        let mut engine = test_engine();
 
-        state
-            .submit(
-                &mut app,
-                Arc::clone(&backend),
-                &mut engine,
-                "needle".to_string(),
-                SearchMatcherKind::ContainsInsensitive,
-            )
-            .expect("submit should succeed");
-        assert!(state.is_active());
-
-        let (outcome, _) = state
-            .submit(
-                &mut app,
-                Arc::clone(&backend),
-                &mut engine,
-                "   ".to_string(),
-                SearchMatcherKind::ContainsInsensitive,
-            )
-            .expect("empty submit should succeed");
-
-        assert_eq!(outcome, CommandOutcome::Noop);
-        assert!(!state.is_active());
-        assert!(!state.in_progress);
-        assert_eq!(state.status_bar_segment(), None);
-    }
-
-    #[test]
-    fn cancel_clears_active_search_state() {
-        let mut state = test_state();
-        let mut app = AppState::default();
-        let backend = Arc::new(StubBackend::new(2)) as SharedPdfBackend;
-        let mut engine = test_engine();
-
-        state
-            .submit(
-                &mut app,
-                Arc::clone(&backend),
-                &mut engine,
-                "needle".to_string(),
-                SearchMatcherKind::ContainsInsensitive,
-            )
-            .expect("submit should succeed");
-        assert!(state.is_active());
-
-        let canceled = state
-            .cancel(Arc::clone(&backend), &mut engine)
-            .expect("cancel should succeed");
-        assert!(canceled);
-        assert!(!state.is_active());
-        assert_eq!(state.status_bar_segment(), None);
-    }
-
-    #[test]
-    fn goto_result_navigates_and_normalizes_spread_page_selection() {
-        let mut single_state = SearchState {
-            query: "needle".to_string(),
-            hits: vec![page_hit(1), page_hit(4)],
-            ..SearchState::default()
-        };
-        let mut single_app = AppState::default();
-
-        let (outcome, notice) = single_state
-            .goto_result(&mut single_app, 10, 5)
-            .expect("goto result should succeed");
-        assert_eq!(outcome, CommandOutcome::Applied);
-        assert_eq!(notice, NoticeAction::Clear);
-        assert_eq!(single_app.current_page, 4);
-
-        let mut spread_state = SearchState {
-            query: "needle".to_string(),
-            hits: vec![page_hit(5)],
-            hit_pages_progress: 1,
-            ..SearchState::default()
-        };
-        let mut spread_app = AppState {
-            page_layout_mode: PageLayoutMode::Spread,
-            ..AppState::default()
-        };
-
-        let (outcome, notice) = spread_state
-            .goto_result(&mut spread_app, 10, 6)
-            .expect("spread goto result should succeed");
-        assert_eq!(outcome, CommandOutcome::Applied);
-        assert_eq!(notice, NoticeAction::Clear);
-        assert_eq!(spread_app.current_page, 4);
-        assert_eq!(spread_state.current_hit, Some(0));
-        assert_eq!(
-            spread_state.status_bar_segment(),
-            Some("SEARCH 1/1".to_string())
-        );
-    }
-
-    #[test]
-    fn status_bar_segment_formats_hit_count_and_selected_position() {
-        let state = SearchState {
-            query: "needle".to_string(),
-            hit_pages_progress: 3,
-            current_hit: None,
-            ..SearchState::default()
-        };
-        assert_eq!(
-            state.status_bar_segment(),
-            Some("SEARCH 3 hits".to_string())
+        state.submit(
+            Some(&mut worker),
+            Arc::clone(&doc1),
+            "target".to_string(),
+            SearchMatcherKind::ContainsInsensitive,
         );
 
-        let state = SearchState {
-            query: "needle".to_string(),
-            hit_pages_progress: 3,
-            current_hit: Some(1),
-            ..SearchState::default()
-        };
-        assert_eq!(state.status_bar_segment(), Some("SEARCH 2/3".to_string()));
-    }
-
-    #[test]
-    fn worker_event_after_cancel_does_not_change_state_or_notice() {
-        let mut state = test_state();
-        let mut app = AppState::default();
-        let backend = Arc::new(StubBackend::new(2)) as SharedPdfBackend;
-        let mut engine = test_engine();
-
-        state
-            .submit(
-                &mut app,
-                Arc::clone(&backend),
-                &mut engine,
-                "needle".to_string(),
-                SearchMatcherKind::ContainsInsensitive,
-            )
-            .expect("submit should succeed");
-        app.notice = None;
-        state
-            .cancel(Arc::clone(&backend), &mut engine)
-            .expect("cancel should succeed");
-
-        let changed = state.handle_worker_event(
-            &mut app,
-            &mut engine,
-            SearchEvent::Completed {
-                epoch: TEST_EPOCH,
-                generation: 2,
-                hits: Vec::new(),
-                highlight_unavailable: false,
-            },
-        );
-
-        assert!(!changed);
-        assert_eq!(app.notice, None);
-    }
-
-    #[test]
-    fn worker_completion_warns_when_highlight_is_unavailable() {
-        let mut state = test_state();
-        let mut app = AppState::default();
-        let backend = Arc::new(StubBackend::new(1)) as SharedPdfBackend;
-        let mut engine = test_engine();
-
-        state
-            .submit(
-                &mut app,
-                Arc::clone(&backend),
-                &mut engine,
-                "alpha".to_string(),
-                SearchMatcherKind::ContainsInsensitive,
-            )
-            .expect("submit should succeed");
-
-        let changed = state.handle_worker_event(
-            &mut app,
-            &mut engine,
-            SearchEvent::Completed {
-                epoch: TEST_EPOCH,
-                generation: 1,
-                hits: vec![page_hit(0)],
-                highlight_unavailable: true,
-            },
-        );
-
-        assert!(changed);
-        assert_eq!(
-            state.status_bar_segment(),
-            Some("SEARCH 1 hits".to_string())
-        );
-        let notice = app.notice.expect("warning notice should be set");
-        assert_eq!(notice.level, NoticeLevel::Warning);
-        assert_eq!(notice.message, SearchState::HIGHLIGHT_UNAVAILABLE_NOTICE);
-    }
-
-    #[test]
-    fn worker_event_with_stale_epoch_is_ignored() {
-        let mut state = test_state();
-        let mut app = AppState::default();
-        let backend = Arc::new(StubBackend::new(2)) as SharedPdfBackend;
-        let mut engine = test_engine();
-        state
-            .submit(
-                &mut app,
-                Arc::clone(&backend),
-                &mut engine,
-                "needle".to_string(),
-                SearchMatcherKind::ContainsInsensitive,
-            )
-            .expect("submit should succeed");
-
-        let changed = state.handle_worker_event(
-            &mut app,
-            &mut engine,
-            SearchEvent::Completed {
-                epoch: SearchEpoch(TEST_EPOCH.0 + 1),
-                generation: 1,
-                hits: vec![page_hit(0)],
-                highlight_unavailable: true,
-            },
-        );
-
-        assert!(!changed);
-        assert!(state.in_progress);
-        assert_eq!(state.hit_pages_progress, 0);
-        assert!(app.notice.is_none());
-    }
-
-    fn page_hit(page: usize) -> SearchPageHit {
-        SearchPageHit {
-            page,
-            occurrences: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn next_hit_without_hits_reports_search_progress_or_stays_silent() {
-        for (name, query, in_progress, existing_notice, expected_notice) in [
-            (
-                "inactive search stays silent",
-                "",
-                false,
-                None,
-                NoticeAction::Clear,
-            ),
-            (
-                "running search shows progress notice when absent",
-                "needle",
-                true,
-                None,
-                NoticeAction::warning("searching..."),
-            ),
-            (
-                "running search keeps existing progress notice",
-                "needle",
-                true,
-                Some("searching..."),
-                NoticeAction::Keep,
-            ),
-        ] {
-            let mut state = SearchState {
-                query: query.to_string(),
-                in_progress,
-                ..SearchState::default()
-            };
-            let mut app = AppState::default();
-            if let Some(message) = existing_notice {
-                app.set_warning_notice(message);
+        let completed = loop {
+            let drained: Vec<SearchEvent> = events.lock().expect("lock").drain(..).collect();
+            let mut finished = false;
+            for ev in drained {
+                let (_, _) = state.handle_event(ev);
+                if !state.is_in_progress() {
+                    finished = true;
+                    break;
+                }
             }
+            if finished {
+                break true;
+            }
+            std::thread::yield_now();
+        };
+        assert!(completed);
+        assert_eq!(state.total_hit_pages(), 2);
+        assert_eq!(state.palette_entries().len(), 2);
+        assert!(state.highlight_for_page(PageIndex(0)).is_some());
+        assert!(state.highlight_for_page(PageIndex(1)).is_none());
+        assert!(state.highlight_for_page(PageIndex(2)).is_some());
 
-            let (outcome, notice) = state.next_hit(&mut app);
-
-            assert_eq!(outcome, CommandOutcome::Noop, "{name}");
-            assert_eq!(notice, expected_notice, "{name}");
-            assert_eq!(
-                app.notice.as_ref().map(|notice| notice.message.as_str()),
-                existing_notice,
-                "{name}"
-            );
-        }
+        let doc2 = doc_from_text_pages(&["only one target"]);
+        state.on_document_reloaded(Some(&mut worker), doc1.epoch(), doc2);
+        assert!(state.is_active());
     }
 }

@@ -5,9 +5,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::app::{App, HeadlessConfig, HeadlessRunReport, HeadlessStep, Mode};
-use crate::backend::{HayroPdfBackend, SharedPdfBackend};
-use crate::config::AppOptions;
+use crate::config::{AppConfig, PartialConfig};
+use crate::keymap::parse_keymap_patch;
+use crate::pdf::PdfDocument;
+use crate::runtime::{HeadlessConfig, HeadlessRunReport, HeadlessStep, run_headless};
+use crate::viewer::Mode;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -45,8 +47,8 @@ impl TempPdf {
         &self.path
     }
 
-    fn open_backend(&self) -> SharedPdfBackend {
-        Arc::new(HayroPdfBackend::open(&self.path).expect("hayro backend should open temp pdf"))
+    fn open_backend(&self) -> Arc<PdfDocument> {
+        Arc::new(PdfDocument::open(&self.path).expect("pdf document should open temp pdf"))
     }
 }
 
@@ -159,12 +161,11 @@ fn escape_pdf_string(text: &str) -> String {
 }
 
 async fn run_scenario(
-    backend: SharedPdfBackend,
+    doc: Arc<PdfDocument>,
     config: HeadlessConfig,
     steps: Vec<HeadlessStep>,
 ) -> HeadlessRunReport {
-    let mut app = App::new_with_options(AppOptions::default()).expect("default app should build");
-    app.run_headless(backend, config, steps)
+    run_headless(doc, AppConfig::default(), config, steps)
         .await
         .expect("headless scenario should succeed")
 }
@@ -503,4 +504,125 @@ async fn quit_key_exits_headless_runtime_cleanly() {
     assert!(report.exited, "expected headless runtime to report exited");
     assert!(report.final_frame.exited);
     assert!(report.frame("before-quit").is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn document_reload_updates_open_outline_palette_and_prevents_stale_jump() {
+    let pdf = TempPdf::with_outline(
+        "reload_outline",
+        &["Old 1", "Old 2", "Old 3"],
+        &[("Introduction", 0), ("Methods", 1), ("Conclusion", 2)],
+    );
+    let backend = pdf.open_backend();
+    fs::write(
+        pdf.path(),
+        build_pdf(&["New 1", "New 2"], &[("Alpha", 0), ("Beta", 1)]),
+    )
+    .expect("replacement pdf should be written");
+
+    let steps = vec![
+        HeadlessStep::keys(":outline<enter>").expect("open outline"),
+        HeadlessStep::snapshot("before-reload"),
+        HeadlessStep::reload_file(),
+        HeadlessStep::snapshot("after-reload"),
+        HeadlessStep::keys("<down><enter>").expect("select second outline item"),
+        HeadlessStep::snapshot("after-jump"),
+    ];
+
+    let report = run_scenario(backend, HeadlessConfig::default(), steps).await;
+
+    let before = report.frame("before-reload").expect("before-reload");
+    assert!(before.screen.contains("Conclusion"));
+
+    let after_reload = report.frame("after-reload").expect("after-reload");
+    assert_eq!(after_reload.page_count, 2);
+    assert_eq!(after_reload.mode, Mode::Palette);
+    assert!(
+        !after_reload.screen.contains("Conclusion"),
+        "stale outline item remained after reload:\n{}",
+        after_reload.screen
+    );
+    assert!(
+        after_reload.screen.contains("Alpha") && after_reload.screen.contains("Beta"),
+        "expected refreshed outline items after reload:\n{}",
+        after_reload.screen
+    );
+
+    let after_jump = report.frame("after-jump").expect("after-jump");
+    assert_eq!(after_jump.mode, Mode::Normal);
+    assert!(!after_jump.palette_open);
+    assert_eq!(after_jump.current_page, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn help_scroll_clamps_to_bottom_and_scrolls_up_immediately() {
+    let pdf = TempPdf::text("help_clamp", &["Page One"]);
+    let mut steps = vec![HeadlessStep::keys("?").expect("open help")];
+    for _ in 0..80 {
+        steps.push(HeadlessStep::keys("j").expect("scroll down"));
+    }
+    steps.push(HeadlessStep::snapshot("at-bottom"));
+    steps.push(HeadlessStep::keys("k").expect("scroll up once"));
+    steps.push(HeadlessStep::snapshot("after-one-k"));
+
+    let config = HeadlessConfig {
+        height: 16,
+        ..HeadlessConfig::default()
+    };
+    let report = run_scenario(pdf.open_backend(), config, steps).await;
+    let at_bottom = report.frame("at-bottom").expect("at-bottom");
+    let after_k = report.frame("after-one-k").expect("after-one-k");
+    assert_ne!(
+        at_bottom.screen, after_k.screen,
+        "pressing k once after scrolling past bottom should immediately scroll up"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pan_clamps_to_edge_and_reverses_immediately() {
+    let pdf = TempPdf::text("pan_clamp", &["LEFT_TEXT_MARKER"]);
+    let mut steps = vec![HeadlessStep::keys(":zoom 4<enter>").expect("zoom 4x")];
+    for _ in 0..80 {
+        steps.push(HeadlessStep::keys("L").expect("pan right"));
+    }
+    steps.push(HeadlessStep::snapshot("at-edge"));
+    steps.push(HeadlessStep::keys("H").expect("pan left once"));
+    steps.push(HeadlessStep::snapshot("after-one-H"));
+
+    let report = run_scenario(pdf.open_backend(), HeadlessConfig::default(), steps).await;
+    let at_edge = report.frame("at-edge").expect("at-edge");
+    let after_h = report.frame("after-one-H").expect("after-one-H");
+    assert_ne!(
+        at_edge.screen, after_h.screen,
+        "pressing H once after panning past right edge should move image immediately"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opening_help_from_palette_closes_palette_cleanly() {
+    let pdf = TempPdf::text("exclusive_overlay", &["Page One"]);
+    let binding =
+        parse_keymap_patch("palette", "<f1>", Some("help")).expect("keymap binding should parse");
+    let mut partial = PartialConfig::default();
+    partial.keymap_patches.push(binding);
+    let config = partial.resolve().expect("config should resolve");
+
+    let steps = vec![
+        HeadlessStep::keys(":").expect("open palette"),
+        HeadlessStep::keys("<f1>").expect("open help from palette"),
+        HeadlessStep::snapshot("help-active"),
+    ];
+
+    let report = run_headless(pdf.open_backend(), config, HeadlessConfig::default(), steps)
+        .await
+        .expect("headless run should succeed");
+
+    let frame = report.frame("help-active").expect("help-active");
+    assert_eq!(frame.mode, Mode::Help);
+    assert!(!frame.palette_open, "palette should close when help opens");
+    assert!(
+        !frame.screen.contains("╭ Command") && !frame.screen.contains("Command ──"),
+        "palette overlay should not stay rendered behind help:\n{}",
+        frame.screen
+    );
 }

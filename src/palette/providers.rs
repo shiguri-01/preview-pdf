@@ -1,0 +1,800 @@
+use crossterm::event::KeyCode;
+
+use crate::command::{
+    Action, ArgHint, ArgKind, ArgSpec, COMMAND_SPECS, CommandId, CommandInvocation, CommandSpec,
+    CommandTarget, PaletteKind, PaletteOpenOptions, find_command_spec, first_token,
+    parse_user_command_text,
+};
+use crate::error::AppResult;
+use crate::history::{HistoryLabel, HistoryViewEntry};
+use crate::keymap::{Keymap, ShortcutKey, format_shortcut_alternatives_tight, format_shortcut_key};
+use crate::outline::OutlineEntry;
+use crate::search::SearchMatcherKind;
+use crate::search::state::SearchPaletteEntry;
+
+use super::{
+    InputHistoryRecord, PaletteCandidate, PaletteReadView, PaletteSubmitEffect, PaletteTextPart,
+};
+
+pub fn title(kind: PaletteKind) -> String {
+    match kind {
+        PaletteKind::Command => "Command".to_string(),
+        PaletteKind::Search => "Search".to_string(),
+        PaletteKind::SearchResults => "Search Results".to_string(),
+        PaletteKind::History => "Navigation History".to_string(),
+        PaletteKind::Outline => "Outline".to_string(),
+    }
+}
+
+pub fn reset_selection_on_input_change(kind: PaletteKind) -> bool {
+    !matches!(kind, PaletteKind::Search)
+}
+
+pub fn list(
+    kind: PaletteKind,
+    input: &str,
+    view: &PaletteReadView<'_>,
+) -> AppResult<Vec<PaletteCandidate>> {
+    match kind {
+        PaletteKind::Command => Ok(list_commands(input, view)),
+        PaletteKind::Search => Ok(list_search_matchers()),
+        PaletteKind::SearchResults => Ok(list_search_results(input, view)),
+        PaletteKind::History => Ok(list_history(input, view)),
+        PaletteKind::Outline => Ok(list_outline(input, view)),
+    }
+}
+
+pub fn initial_selected_idx(
+    kind: PaletteKind,
+    view: &PaletteReadView<'_>,
+    candidates: &[PaletteCandidate],
+) -> Option<usize> {
+    match kind {
+        PaletteKind::SearchResults => {
+            let visible = view.viewport.visible_pages(view.page_count);
+            candidates.iter().position(|candidate| {
+                search_result_entry(view, candidate)
+                    .is_some_and(|entry| visible.contains(entry.page))
+            })
+        }
+        PaletteKind::History => candidates.iter().position(|c| c.id == "history-current"),
+        _ => None,
+    }
+}
+
+pub fn on_tab(
+    kind: PaletteKind,
+    input: &str,
+    _view: &PaletteReadView<'_>,
+    selected: Option<&PaletteCandidate>,
+) -> Option<String> {
+    if kind != PaletteKind::Command {
+        return None;
+    }
+    let candidate = selected?;
+    let analysis = analyze_command_input(input);
+    if let Some(arg) = analysis.active_argument
+        && arg.is_enum()
+    {
+        return Some(apply_enum_completion(&analysis, &candidate.id));
+    }
+    Some(format!("{} ", candidate.id))
+}
+
+pub fn on_submit(
+    kind: PaletteKind,
+    input: &str,
+    view: &PaletteReadView<'_>,
+    selected: Option<&PaletteCandidate>,
+) -> AppResult<PaletteSubmitEffect> {
+    match kind {
+        PaletteKind::Command => submit_command(input, view, selected),
+        PaletteKind::Search => submit_search(input, selected),
+        PaletteKind::SearchResults => Ok(submit_search_result(view, selected)),
+        PaletteKind::History => Ok(submit_history(view, selected)),
+        PaletteKind::Outline => Ok(submit_outline(view, selected)),
+    }
+}
+
+pub fn assistive_text(
+    kind: PaletteKind,
+    input: &str,
+    view: &PaletteReadView<'_>,
+    _selected: Option<&PaletteCandidate>,
+) -> Option<String> {
+    let enter = key_hint(
+        view.keymap,
+        CommandId::PaletteSubmit,
+        ShortcutKey::key(KeyCode::Enter),
+    );
+    let select = pair_hint(
+        view.keymap,
+        CommandId::PaletteSelectPrev,
+        CommandId::PaletteSelectNext,
+        ShortcutKey::ctrl('p'),
+        ShortcutKey::ctrl('n'),
+    );
+    let history = pair_hint(
+        view.keymap,
+        CommandId::PaletteInputHistoryOlder,
+        CommandId::PaletteInputHistoryNewer,
+        ShortcutKey::key(KeyCode::Up),
+        ShortcutKey::key(KeyCode::Down),
+    );
+
+    match kind {
+        PaletteKind::Command => {
+            let default_hint = format!("{enter} run   {select} select   {history} history");
+            if input.trim().is_empty() {
+                return Some(default_hint);
+            }
+            let analysis = analyze_command_input(input);
+            if let Some(arg) = analysis.active_argument {
+                let usage = usage_text(arg.spec.args);
+                let tail = if arg.is_enum() {
+                    arg.enum_values().join(" / ")
+                } else {
+                    match arg.arg.kind {
+                        ArgKind::I32 => "integer".to_string(),
+                        ArgKind::F32 => "number".to_string(),
+                        ArgKind::String => "text".to_string(),
+                    }
+                };
+                return Some(format!(
+                    "{} {} | {}: {}",
+                    arg.spec.name, usage, arg.arg.name, tail
+                ));
+            }
+            if let Some(spec) = analysis.command_spec {
+                let usage = usage_text(spec.args);
+                return Some(if usage.is_empty() {
+                    format!("{} | {}", spec.name, spec.title)
+                } else {
+                    format!("{} {} | {}", spec.name, usage, spec.title)
+                });
+            }
+            Some(default_hint)
+        }
+        PaletteKind::Search => Some(format!(
+            "{enter} search   {history} history   {select} matcher"
+        )),
+        PaletteKind::SearchResults => {
+            if view.search.palette_entries().is_empty() {
+                Some("0 hits".to_string())
+            } else {
+                Some(format!("{enter} jump to page"))
+            }
+        }
+        PaletteKind::History => Some(format!("{enter} jump to page")),
+        PaletteKind::Outline => {
+            if view.outline.entries().is_empty() {
+                Some("No outline entries in this document".to_string())
+            } else {
+                Some(format!("{enter} jump to page"))
+            }
+        }
+    }
+}
+
+fn key_hint(keymap: &Keymap, cmd: CommandId, fallback: ShortcutKey) -> String {
+    let seqs = keymap.keys_for_command(cmd);
+    if seqs.is_empty() {
+        format_shortcut_key(fallback)
+    } else {
+        format_shortcut_alternatives_tight(&seqs)
+    }
+}
+
+fn pair_hint(
+    keymap: &Keymap,
+    first: CommandId,
+    second: CommandId,
+    fallback_a: ShortcutKey,
+    fallback_b: ShortcutKey,
+) -> String {
+    let mut seqs = keymap.keys_for_command(first);
+    seqs.extend(keymap.keys_for_command(second));
+    if seqs.is_empty() {
+        format_shortcut_alternatives_tight(&[vec![fallback_a], vec![fallback_b]])
+    } else {
+        let deduped: Vec<Vec<ShortcutKey>> = seqs.into_iter().take(2).collect();
+        format_shortcut_alternatives_tight(&deduped)
+    }
+}
+
+// --- Command provider ---
+
+fn list_commands(input: &str, view: &PaletteReadView<'_>) -> Vec<PaletteCandidate> {
+    let analysis = analyze_command_input(input);
+    if let Some(arg) = analysis.active_argument {
+        if !arg.is_enum() {
+            return Vec::new();
+        }
+        let mut candidates: Vec<PaletteCandidate> = arg
+            .enum_values()
+            .iter()
+            .map(|value| PaletteCandidate {
+                id: (*value).to_string(),
+                label: vec![PaletteTextPart::primary(*value)],
+                detail: Vec::new(),
+                match_text: (*value).to_string(),
+            })
+            .collect();
+        let q = arg.token.trim().to_ascii_lowercase();
+        if !q.is_empty() {
+            let filtered: Vec<_> = candidates
+                .iter()
+                .filter(|c| score_command_candidate(&q, c).is_some())
+                .cloned()
+                .collect();
+            if !filtered.is_empty() {
+                candidates = filtered;
+            }
+        }
+        return candidates;
+    }
+
+    let search_active = view.search.is_active();
+    let mut candidates: Vec<PaletteCandidate> = COMMAND_SPECS
+        .iter()
+        .filter(|spec| {
+            spec.invocation == CommandInvocation::User
+                && spec.target == CommandTarget::Any
+                && (!spec.requires_search || search_active)
+        })
+        .map(command_candidate)
+        .collect();
+
+    let query = input.trim().to_ascii_lowercase();
+    if !query.is_empty() {
+        let mut scored: Vec<_> = candidates
+            .into_iter()
+            .filter_map(|c| score_command_candidate(&query, &c).map(|s| (c, s)))
+            .collect();
+        scored.sort_by(|(lc, ls), (rc, rs)| {
+            rs.score
+                .cmp(&ls.score)
+                .then_with(|| ls.tie_len.cmp(&rs.tie_len))
+                .then_with(|| lc.id.cmp(&rc.id))
+        });
+        candidates = scored.into_iter().map(|(c, _)| c).collect();
+    }
+    candidates
+}
+
+fn submit_command(
+    input: &str,
+    view: &PaletteReadView<'_>,
+    selected: Option<&PaletteCandidate>,
+) -> AppResult<PaletteSubmitEffect> {
+    let trimmed = input.trim();
+    let search_active = view.search.is_active();
+    let analysis = analyze_command_input(input);
+    if let Some(candidate) = selected
+        && let Some(arg) = analysis.active_argument
+        && arg.is_enum()
+    {
+        let synthesized = apply_enum_completion(&analysis, &candidate.id);
+        let synth_trimmed = synthesized.trim();
+        return Ok(
+            match parse_user_command_text(synth_trimmed, search_active) {
+                Ok(cmd) => PaletteSubmitEffect::Dispatch {
+                    action: Action::Command(cmd),
+                    history_record: Some(InputHistoryRecord::Command(synth_trimmed.to_string())),
+                },
+                Err(_) => PaletteSubmitEffect::Reopen {
+                    kind: PaletteKind::Command,
+                    options: PaletteOpenOptions::input(synthesized),
+                },
+            },
+        );
+    }
+
+    let mut deferred_error = None;
+    if !trimmed.is_empty() {
+        match parse_user_command_text(trimmed, search_active) {
+            Ok(cmd) => {
+                return Ok(PaletteSubmitEffect::Dispatch {
+                    action: Action::Command(cmd),
+                    history_record: Some(InputHistoryRecord::Command(trimmed.to_string())),
+                });
+            }
+            Err(err) if find_command_spec(first_token(trimmed)).is_some() => {
+                deferred_error = Some(err);
+            }
+            Err(_) => {}
+        }
+    }
+
+    if let Some(candidate) = selected
+        && let Some(spec) = find_command_spec(&candidate.id)
+    {
+        if !spec.args.iter().any(|arg| arg.required) {
+            if let Ok(cmd) = parse_user_command_text(spec.name, search_active) {
+                return Ok(PaletteSubmitEffect::Dispatch {
+                    action: Action::Command(cmd),
+                    history_record: Some(InputHistoryRecord::Command(spec.name.to_string())),
+                });
+            }
+        } else {
+            return Ok(PaletteSubmitEffect::Reopen {
+                kind: PaletteKind::Command,
+                options: PaletteOpenOptions::input(format!("{} ", spec.name)),
+            });
+        }
+    }
+
+    if let Some(err) = deferred_error {
+        return Err(err);
+    }
+
+    Ok(PaletteSubmitEffect::Reopen {
+        kind: PaletteKind::Command,
+        options: PaletteOpenOptions::input(input.to_string()),
+    })
+}
+
+fn command_candidate(spec: &'static CommandSpec) -> PaletteCandidate {
+    let usage = usage_text(spec.args);
+    let mut label = vec![PaletteTextPart::primary(spec.name)];
+    if !usage.is_empty() {
+        label.push(PaletteTextPart::primary(" "));
+        label.push(PaletteTextPart::secondary(usage));
+    }
+    PaletteCandidate {
+        id: spec.name.to_string(),
+        label,
+        detail: vec![PaletteTextPart::secondary(spec.title)],
+        match_text: format!("{} {}", spec.name, spec.title),
+    }
+}
+
+fn usage_text(args: &[ArgSpec]) -> String {
+    args.iter()
+        .map(|arg| {
+            if arg.required {
+                format!("<{}>", arg.name)
+            } else {
+                format!("[{}]", arg.name)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[derive(Clone, Copy)]
+struct ActiveArgument<'a> {
+    spec: &'static CommandSpec,
+    arg: ArgSpec,
+    index: usize,
+    token: &'a str,
+}
+
+impl ActiveArgument<'_> {
+    fn is_enum(self) -> bool {
+        matches!(self.arg.hint, ArgHint::Enum(_))
+    }
+
+    fn enum_values(self) -> &'static [&'static str] {
+        match self.arg.hint {
+            ArgHint::Enum(values) => values(),
+            ArgHint::None => &[],
+        }
+    }
+}
+
+struct CommandInputAnalysis<'a> {
+    trimmed_input: &'a str,
+    command_spec: Option<&'static CommandSpec>,
+    active_argument: Option<ActiveArgument<'a>>,
+}
+
+fn analyze_command_input(input: &str) -> CommandInputAnalysis<'_> {
+    let trimmed = input.trim_start();
+    if trimmed.is_empty() {
+        return CommandInputAnalysis {
+            trimmed_input: trimmed,
+            command_spec: None,
+            active_argument: None,
+        };
+    }
+    let Some(spec) = find_command_spec(first_token(trimmed)) else {
+        return CommandInputAnalysis {
+            trimmed_input: trimmed,
+            command_spec: None,
+            active_argument: None,
+        };
+    };
+    let active_argument = trimmed.find(char::is_whitespace).and_then(|idx| {
+        let args_text = trimmed[idx..].trim_start();
+        let trailing_ws = trimmed.chars().last().is_some_and(char::is_whitespace);
+        let tokens: Vec<&str> = args_text.split_whitespace().collect();
+        let active_idx = if trailing_ws {
+            tokens.len()
+        } else {
+            tokens.len().checked_sub(1)?
+        };
+        let arg = *spec.args.get(active_idx)?;
+        let token = if trailing_ws {
+            ""
+        } else {
+            tokens.get(active_idx).copied().unwrap_or("")
+        };
+        Some(ActiveArgument {
+            spec,
+            arg,
+            index: active_idx,
+            token,
+        })
+    });
+    CommandInputAnalysis {
+        trimmed_input: trimmed,
+        command_spec: Some(spec),
+        active_argument,
+    }
+}
+
+fn apply_enum_completion(analysis: &CommandInputAnalysis<'_>, value: &str) -> String {
+    let (Some(spec), Some(arg)) = (analysis.command_spec, analysis.active_argument) else {
+        return format!("{value} ");
+    };
+    let mut parts = vec![spec.name];
+    parts.extend(
+        analysis
+            .trimmed_input
+            .split_whitespace()
+            .skip(1)
+            .take(arg.index),
+    );
+    parts.push(value);
+    format!("{} ", parts.join(" "))
+}
+
+struct CandidateScore {
+    score: i32,
+    tie_len: usize,
+}
+
+fn score_command_candidate(query: &str, candidate: &PaletteCandidate) -> Option<CandidateScore> {
+    let id = candidate.id.to_ascii_lowercase();
+    let match_text = candidate.match_text.to_ascii_lowercase();
+    let id_score = if id == query {
+        10_000
+    } else if id.starts_with(query) {
+        9_000
+    } else if id.split('-').any(|token| token.starts_with(query)) {
+        8_000
+    } else if acronym(&id).starts_with(query) {
+        7_000
+    } else if id.contains(query) {
+        6_000
+    } else if is_subsequence(query, &id) {
+        5_000
+    } else {
+        0
+    };
+    let text_score = if match_text.starts_with(query) {
+        800
+    } else if match_text.contains(query) {
+        700
+    } else {
+        0
+    };
+    let score = id_score.max(text_score);
+    (score > 0).then_some(CandidateScore {
+        score,
+        tie_len: id.len(),
+    })
+}
+
+fn acronym(id: &str) -> String {
+    id.split('-')
+        .filter(|t| !t.is_empty())
+        .filter_map(|t| t.chars().next())
+        .collect()
+}
+
+fn is_subsequence(query: &str, text: &str) -> bool {
+    let mut q = query.chars();
+    let Some(mut target) = q.next() else {
+        return true;
+    };
+    for ch in text.chars() {
+        if ch == target {
+            if let Some(next) = q.next() {
+                target = next;
+            } else {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// --- Search providers ---
+
+fn list_search_matchers() -> Vec<PaletteCandidate> {
+    vec![
+        PaletteCandidate {
+            id: SearchMatcherKind::ContainsInsensitive.as_str().to_string(),
+            label: vec![PaletteTextPart::primary("Contains (case insensitive)")],
+            detail: Vec::new(),
+            match_text: "Contains (case insensitive)".to_string(),
+        },
+        PaletteCandidate {
+            id: SearchMatcherKind::ContainsSensitive.as_str().to_string(),
+            label: vec![PaletteTextPart::primary("Contains (case sensitive)")],
+            detail: Vec::new(),
+            match_text: "Contains (case sensitive)".to_string(),
+        },
+    ]
+}
+
+fn submit_search(
+    input: &str,
+    selected: Option<&PaletteCandidate>,
+) -> AppResult<PaletteSubmitEffect> {
+    let query = input.trim();
+    if query.is_empty() {
+        return Ok(PaletteSubmitEffect::Reopen {
+            kind: PaletteKind::Search,
+            options: PaletteOpenOptions::default(),
+        });
+    }
+    let matcher = selected
+        .and_then(|c| SearchMatcherKind::parse(&c.id))
+        .unwrap_or(SearchMatcherKind::ContainsInsensitive);
+    Ok(PaletteSubmitEffect::Dispatch {
+        action: Action::SubmitSearch {
+            query: query.to_string(),
+            matcher,
+        },
+        history_record: Some(InputHistoryRecord::SearchQuery(query.to_string())),
+    })
+}
+
+fn list_search_results(input: &str, view: &PaletteReadView<'_>) -> Vec<PaletteCandidate> {
+    let entries = view.search.palette_entries();
+    let query = input.trim().to_ascii_lowercase();
+    if query.is_empty() {
+        return entries
+            .iter()
+            .enumerate()
+            .map(|(idx, e)| search_result_candidate(idx + 1, e))
+            .collect();
+    }
+
+    let mut index_matches = Vec::new();
+    let mut snippet_matches = Vec::new();
+    let mut page_matches = Vec::new();
+
+    for (idx, entry) in entries.iter().enumerate() {
+        let one_idx = idx + 1;
+        let candidate = search_result_candidate(one_idx, entry);
+        if one_idx.to_string().contains(&query) {
+            index_matches.push(candidate);
+        } else if entry.snippet.to_ascii_lowercase().contains(&query) {
+            snippet_matches.push(candidate);
+        } else if PaletteReadView::format_page_detail(entry.page).contains(&query)
+            || entry.page.display().to_string().contains(&query)
+        {
+            page_matches.push(candidate);
+        }
+    }
+
+    index_matches
+        .into_iter()
+        .chain(snippet_matches)
+        .chain(page_matches)
+        .collect()
+}
+
+fn search_result_candidate(display_idx: usize, entry: &SearchPaletteEntry) -> PaletteCandidate {
+    let mut label = vec![PaletteTextPart::primary(format!("{display_idx}. "))];
+    label.extend(snippet_parts(entry));
+    PaletteCandidate {
+        id: entry.id.clone(),
+        label,
+        detail: vec![PaletteTextPart::secondary(
+            PaletteReadView::format_page_detail(entry.page),
+        )],
+        match_text: entry.snippet.clone(),
+    }
+}
+
+fn snippet_parts(entry: &SearchPaletteEntry) -> Vec<PaletteTextPart> {
+    let snippet = entry.snippet.as_str();
+    let (Some(start), Some(end)) = (entry.match_start, entry.match_end) else {
+        return vec![PaletteTextPart::primary(snippet)];
+    };
+    if start >= end
+        || end > snippet.len()
+        || !snippet.is_char_boundary(start)
+        || !snippet.is_char_boundary(end)
+    {
+        return vec![PaletteTextPart::primary(snippet)];
+    }
+    let mut parts = Vec::new();
+    if start > 0 {
+        parts.push(PaletteTextPart::secondary(&snippet[..start]));
+    }
+    parts.push(PaletteTextPart::highlight(&snippet[start..end]));
+    if end < snippet.len() {
+        parts.push(PaletteTextPart::secondary(&snippet[end..]));
+    }
+    parts
+}
+
+fn search_result_entry<'a>(
+    view: &'a PaletteReadView<'_>,
+    candidate: &PaletteCandidate,
+) -> Option<&'a SearchPaletteEntry> {
+    view.search
+        .palette_entries()
+        .iter()
+        .find(|entry| entry.id == candidate.id)
+}
+
+fn submit_search_result(
+    view: &PaletteReadView<'_>,
+    selected: Option<&PaletteCandidate>,
+) -> PaletteSubmitEffect {
+    let Some(entry) = selected.and_then(|c| search_result_entry(view, c)) else {
+        return PaletteSubmitEffect::Close;
+    };
+    PaletteSubmitEffect::Dispatch {
+        action: Action::JumpSearchResult { page: entry.page },
+        history_record: None,
+    }
+}
+
+// --- History provider ---
+
+fn list_history(input: &str, view: &PaletteReadView<'_>) -> Vec<PaletteCandidate> {
+    let entries = view.history.entries(view.viewport.page);
+    let query = input.trim().to_ascii_lowercase();
+    if query.is_empty() {
+        return entries.iter().map(history_candidate).collect();
+    }
+
+    let mut idx_matches = Vec::new();
+    let mut reason_matches = Vec::new();
+    let mut page_matches = Vec::new();
+
+    for entry in &entries {
+        let candidate = history_candidate(entry);
+        let reason_text = history_reason_text(entry);
+        let page_text = PaletteReadView::format_page_detail(entry.page);
+        if entry.display_index.to_string().contains(&query) {
+            idx_matches.push(candidate);
+        } else if reason_text.to_ascii_lowercase().contains(&query) {
+            reason_matches.push(candidate);
+        } else if page_text.to_ascii_lowercase().contains(&query) {
+            page_matches.push(candidate);
+        }
+    }
+
+    idx_matches
+        .into_iter()
+        .chain(reason_matches)
+        .chain(page_matches)
+        .collect()
+}
+
+fn history_candidate(entry: &HistoryViewEntry) -> PaletteCandidate {
+    let id = if entry.is_current {
+        "history-current".to_string()
+    } else {
+        format!("history-{}", entry.entry_id)
+    };
+    let reason = history_reason_text(entry);
+    PaletteCandidate {
+        id,
+        label: vec![PaletteTextPart::primary(format!(
+            "{}  {reason}",
+            entry.display_index
+        ))],
+        detail: vec![PaletteTextPart::secondary(
+            PaletteReadView::format_page_detail(entry.page),
+        )],
+        match_text: reason,
+    }
+}
+
+fn history_reason_text(entry: &HistoryViewEntry) -> String {
+    match &entry.label {
+        HistoryLabel::Search(query) => format!("/{query}"),
+        HistoryLabel::Outline(title) => format!("#{title}"),
+        HistoryLabel::Goto(label) => (*label).to_string(),
+        HistoryLabel::PageOnly => PaletteReadView::format_page_detail(entry.page),
+    }
+}
+
+fn submit_history(
+    _view: &PaletteReadView<'_>,
+    selected: Option<&PaletteCandidate>,
+) -> PaletteSubmitEffect {
+    let Some(candidate) = selected else {
+        return PaletteSubmitEffect::Close;
+    };
+    if candidate.id == "history-current" {
+        return PaletteSubmitEffect::Close;
+    }
+    let Some(entry_id) = candidate
+        .id
+        .strip_prefix("history-")
+        .and_then(|s| s.parse::<u64>().ok())
+    else {
+        return PaletteSubmitEffect::Close;
+    };
+    PaletteSubmitEffect::Dispatch {
+        action: Action::JumpHistory { entry_id },
+        history_record: None,
+    }
+}
+
+// --- Outline provider ---
+
+fn list_outline(input: &str, view: &PaletteReadView<'_>) -> Vec<PaletteCandidate> {
+    let entries = view.outline.entries();
+    let query = input.trim().to_lowercase();
+    if query.is_empty() {
+        return entries
+            .iter()
+            .enumerate()
+            .map(|(idx, e)| outline_candidate(idx, e))
+            .collect();
+    }
+
+    let mut text_matches = Vec::new();
+    let mut page_matches = Vec::new();
+    for (idx, entry) in entries.iter().enumerate() {
+        let candidate = outline_candidate(idx, entry);
+        if entry.title.to_lowercase().contains(&query) {
+            text_matches.push((entry.page, idx, candidate));
+        } else if PaletteReadView::format_page_detail(entry.page)
+            .to_lowercase()
+            .contains(&query)
+        {
+            page_matches.push((entry.page, idx, candidate));
+        }
+    }
+    text_matches.sort_by_key(|(page, idx, _)| (*page, *idx));
+    page_matches.sort_by_key(|(page, idx, _)| (*page, *idx));
+    text_matches
+        .into_iter()
+        .chain(page_matches)
+        .map(|(_, _, c)| c)
+        .collect()
+}
+
+fn outline_candidate(index: usize, entry: &OutlineEntry) -> PaletteCandidate {
+    let indent = "  ".repeat(entry.depth);
+    PaletteCandidate {
+        id: format!("outline-{index}"),
+        label: vec![PaletteTextPart::primary(format!("{indent}{}", entry.title))],
+        detail: vec![PaletteTextPart::secondary(
+            PaletteReadView::format_page_detail(entry.page),
+        )],
+        match_text: entry.title.clone(),
+    }
+}
+
+fn submit_outline(
+    view: &PaletteReadView<'_>,
+    selected: Option<&PaletteCandidate>,
+) -> PaletteSubmitEffect {
+    let Some(entry) = selected.and_then(|c| {
+        let idx = c.id.strip_prefix("outline-")?.parse::<usize>().ok()?;
+        view.outline.entries().get(idx)
+    }) else {
+        return PaletteSubmitEffect::Close;
+    };
+    PaletteSubmitEffect::Dispatch {
+        action: Action::JumpOutline {
+            page: entry.page,
+            title: entry.title.clone(),
+        },
+        history_record: None,
+    }
+}

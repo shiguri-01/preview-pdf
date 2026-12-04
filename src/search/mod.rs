@@ -1,10 +1,31 @@
-pub mod engine;
+pub mod highlight;
 pub mod matcher;
-pub mod palette;
 pub mod state;
-pub(crate) mod worker;
+pub mod worker;
 
-pub use engine::SearchEvent;
-pub use palette::SearchPaletteProvider;
-pub use palette::SearchResultsPaletteProvider;
-pub use state::{SearchRuntime, SearchUiSnapshot};
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchMatcherKind {
+    #[default]
+    ContainsInsensitive,
+    ContainsSensitive,
+}
+
+impl SearchMatcherKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ContainsInsensitive => "contains-insensitive",
+            Self::ContainsSensitive => "contains-sensitive",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "contains-insensitive" => Some(Self::ContainsInsensitive),
+            "contains-sensitive" => Some(Self::ContainsSensitive),
+            _ => None,
+        }
+    }
+}
+
+pub use highlight::PageHighlight;
+pub use state::{SearchEvent, SearchNotice, SearchState};

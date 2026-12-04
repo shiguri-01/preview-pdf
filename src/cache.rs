@@ -73,10 +73,6 @@ where
         self.entries.peek(key).map(|entry| &entry.value)
     }
 
-    pub(crate) fn peek_mut(&mut self, key: &K) -> Option<&mut V> {
-        self.entries.peek_mut(key).map(|entry| &mut entry.value)
-    }
-
     pub(crate) fn insert(
         &mut self,
         key: K,
@@ -151,31 +147,12 @@ where
         }
     }
 
-    pub(crate) fn clear(&mut self) {
-        self.entries.clear();
-        self.memory_bytes = 0;
-    }
-
-    pub(crate) fn any(&self, predicate: impl FnMut(&V) -> bool) -> bool {
-        self.entries
-            .iter()
-            .map(|(_, entry)| &entry.value)
-            .any(predicate)
-    }
-
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
 
-    pub(crate) fn max_entries(&self) -> usize {
-        self.limits.max_entries
-    }
-
-    pub(crate) fn memory_budget_bytes(&self) -> usize {
-        self.limits.memory_budget_bytes
-    }
-
+    #[cfg(test)]
     pub(crate) fn memory_bytes(&self) -> usize {
         self.memory_bytes
     }

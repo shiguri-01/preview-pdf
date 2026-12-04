@@ -1,80 +1,113 @@
 use std::collections::HashSet;
 use std::mem::size_of;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::thread::{self, JoinHandle};
 
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, error::TryRecvError};
-
-use crate::backend::{SharedPdfBackend, TextGlyph, TextPage};
 use crate::cache::{BudgetedLruCache, CacheLimits};
-use crate::extension::ExtensionWorkerEvent;
+use crate::pdf::{DocEpoch, PdfDocument, TextGlyph, TextPage};
+use crate::viewport::PageIndex;
 
-use super::engine::{SearchEpoch, SearchEvent, SearchPageHit, SearchSnapshot};
-use super::matcher::{SearchMatcher, apply_hit_snippet, occurrence_highlight_unavailable};
-
-#[derive(Clone)]
-pub(crate) struct SearchJob {
-    pub(crate) epoch: SearchEpoch,
-    pub(crate) generation: u64,
-    pub(crate) backend: SharedPdfBackend,
-    pub(crate) query: String,
-    pub(crate) matcher: Arc<dyn SearchMatcher>,
-}
+use super::SearchMatcherKind;
+use super::matcher::{locate_page_matches, prepare_query};
+use super::state::{SearchEvent, SearchPageHit};
 
 #[derive(Clone)]
-pub(crate) struct PrewarmJob {
-    pub(crate) backend: SharedPdfBackend,
+pub struct SearchQueryJob {
+    pub job_id: u64,
+    pub doc: Arc<PdfDocument>,
+    pub query: String,
+    pub matcher: SearchMatcherKind,
 }
 
-#[derive(Clone)]
-pub(crate) struct GeometryJob {
-    pub(crate) epoch: SearchEpoch,
-    pub(crate) generation: u64,
-    pub(crate) backend: SharedPdfBackend,
-    pub(crate) query: String,
-    pub(crate) matcher: Arc<dyn SearchMatcher>,
-    pub(crate) pages: Vec<usize>,
-    pub(crate) priority: GeometryPriority,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum GeometryPriority {
-    High,
-    Background,
-}
-
-pub(crate) enum WorkerRequest {
-    Query(SearchJob),
-    Prewarm(PrewarmJob),
-    ResolveGeometry(GeometryJob),
+enum WorkerRequest {
+    Query(SearchQueryJob),
+    Prewarm(Arc<PdfDocument>),
+    EvictDoc(DocEpoch),
     Shutdown,
 }
 
-enum WorkerControl {
-    Continue,
-    Shutdown,
+pub trait SearchEventSink: Send + Sync + 'static {
+    fn send(&self, event: SearchEvent);
 }
 
-enum PrewarmControl {
-    Finished,
-    Interrupted(PrewarmJob),
-    Shutdown,
+impl SearchEventSink for tokio::sync::mpsc::UnboundedSender<SearchEvent> {
+    fn send(&self, event: SearchEvent) {
+        let _ = tokio::sync::mpsc::UnboundedSender::send(self, event);
+    }
 }
 
-#[derive(Default)]
-struct PendingWorkerWork {
-    query: Option<SearchJob>,
-    geometry: Option<GeometryJob>,
-    prewarm: Option<PrewarmJob>,
+pub struct SearchWorker {
+    request_tx: Sender<WorkerRequest>,
+    active_job_id: Arc<AtomicU64>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl SearchWorker {
+    pub fn spawn(sink: Arc<dyn SearchEventSink>) -> Self {
+        let (request_tx, request_rx) = mpsc::channel();
+        let active_job_id = Arc::new(AtomicU64::new(0));
+        let job_counter = Arc::clone(&active_job_id);
+        let thread = thread::Builder::new()
+            .name("pvf-search".to_string())
+            .spawn(move || worker_main(request_rx, sink, job_counter))
+            .expect("search worker thread should spawn");
+
+        Self {
+            request_tx,
+            active_job_id,
+            thread: Some(thread),
+        }
+    }
+
+    pub fn submit(
+        &mut self,
+        doc: Arc<PdfDocument>,
+        query: impl Into<String>,
+        matcher: SearchMatcherKind,
+    ) -> u64 {
+        let job_id = self.active_job_id.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = self.request_tx.send(WorkerRequest::Query(SearchQueryJob {
+            job_id,
+            doc,
+            query: query.into(),
+            matcher,
+        }));
+        job_id
+    }
+
+    pub fn cancel(&mut self) -> u64 {
+        self.active_job_id.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn prewarm(&mut self, doc: Arc<PdfDocument>) {
+        let _ = self.request_tx.send(WorkerRequest::Prewarm(doc));
+    }
+
+    pub fn evict_doc(&mut self, epoch: DocEpoch) {
+        let _ = self.request_tx.send(WorkerRequest::EvictDoc(epoch));
+    }
+}
+
+impl Drop for SearchWorker {
+    fn drop(&mut self) {
+        self.active_job_id.fetch_add(1, Ordering::AcqRel);
+        let _ = self.request_tx.send(WorkerRequest::Shutdown);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct SearchPageCacheKey {
-    doc_id: u64,
+struct CacheKey {
+    epoch: DocEpoch,
     page: usize,
 }
 
 struct SearchPageCache {
-    pages: BudgetedLruCache<SearchPageCacheKey, Arc<TextPage>>,
+    pages: BudgetedLruCache<CacheKey, Arc<TextPage>>,
 }
 
 impl SearchPageCache {
@@ -82,719 +115,251 @@ impl SearchPageCache {
     const DEFAULT_MEMORY_BUDGET_BYTES: usize = 16 * 1024 * 1024;
 
     fn new() -> Self {
-        Self::with_limits(Self::DEFAULT_MAX_ENTRIES, Self::DEFAULT_MEMORY_BUDGET_BYTES)
-    }
-
-    fn with_limits(max_entries: usize, memory_budget_bytes: usize) -> Self {
         Self {
-            pages: BudgetedLruCache::new(CacheLimits::new(max_entries, memory_budget_bytes)),
+            pages: BudgetedLruCache::new(CacheLimits::new(
+                Self::DEFAULT_MAX_ENTRIES,
+                Self::DEFAULT_MEMORY_BUDGET_BYTES,
+            )),
         }
     }
 
-    fn get(&mut self, doc_id: u64, page: usize) -> Option<Arc<TextPage>> {
-        self.pages
-            .get(&SearchPageCacheKey { doc_id, page })
-            .map(Arc::clone)
-    }
-
-    fn insert(&mut self, doc_id: u64, page: usize, text_page: Arc<TextPage>) {
-        let estimated_bytes = estimate_text_page_bytes(&text_page);
-        let _ = self.pages.insert(
-            SearchPageCacheKey { doc_id, page },
-            text_page,
-            estimated_bytes,
-            false,
-        );
+    fn get(&mut self, epoch: DocEpoch, page: usize) -> Option<Arc<TextPage>> {
+        self.pages.get(&CacheKey { epoch, page }).map(Arc::clone)
     }
 
     fn try_insert_without_eviction(
         &mut self,
-        doc_id: u64,
+        epoch: DocEpoch,
         page: usize,
         text_page: Arc<TextPage>,
     ) -> bool {
-        let estimated_bytes = estimate_text_page_bytes(&text_page);
-        self.pages.try_insert_without_eviction(
-            SearchPageCacheKey { doc_id, page },
-            text_page,
-            estimated_bytes,
-        )
+        let bytes = size_of::<TextPage>() + text_page.glyphs.capacity() * size_of::<TextGlyph>();
+        self.pages
+            .try_insert_without_eviction(CacheKey { epoch, page }, text_page, bytes)
+    }
+
+    fn evict_epoch(&mut self, epoch: DocEpoch) {
+        self.pages.remove_where(|key, _| key.epoch == epoch);
     }
 }
 
-fn estimate_text_page_bytes(text_page: &TextPage) -> usize {
-    size_of::<TextPage>() + text_page.glyphs.capacity() * size_of::<TextGlyph>()
+#[derive(Default)]
+struct PendingRequests {
+    query: Option<SearchQueryJob>,
+    prewarm: Option<Arc<PdfDocument>>,
 }
 
-pub(crate) fn worker_main(
-    mut request_rx: UnboundedReceiver<WorkerRequest>,
-    event_tx: UnboundedSender<ExtensionWorkerEvent>,
+enum Control {
+    Continue,
+    Shutdown,
+}
+
+fn worker_main(
+    request_rx: Receiver<WorkerRequest>,
+    sink: Arc<dyn SearchEventSink>,
+    active_job_id: Arc<AtomicU64>,
 ) {
-    let mut pending = PendingWorkerWork::default();
+    let mut pending = PendingRequests::default();
     let mut page_cache = SearchPageCache::new();
-    let mut prewarm_finished_doc_ids = HashSet::new();
+    let mut prewarm_finished = HashSet::<DocEpoch>::new();
 
     loop {
-        let job = match pending.query.take() {
-            Some(job) => job,
-            None if pending.geometry.is_some() => {
-                let job = pending
-                    .geometry
-                    .take()
-                    .expect("pending geometry checked above");
-                match run_geometry_job(
-                    job,
-                    &mut request_rx,
-                    &event_tx,
-                    &mut pending,
-                    &mut page_cache,
-                ) {
-                    WorkerControl::Continue => {}
-                    WorkerControl::Shutdown => break,
-                }
-                continue;
+        if let Some(job) = pending.query.take() {
+            match run_query(
+                job,
+                &request_rx,
+                &sink,
+                &active_job_id,
+                &mut pending,
+                &mut page_cache,
+                &mut prewarm_finished,
+            ) {
+                Control::Continue => continue,
+                Control::Shutdown => break,
             }
-            None if pending.prewarm.is_some() => {
-                let job = pending
-                    .prewarm
-                    .take()
-                    .expect("pending prewarm checked above");
-                match run_prewarm_job(
-                    job,
-                    &mut request_rx,
-                    &mut pending,
-                    &mut page_cache,
-                    &mut prewarm_finished_doc_ids,
-                ) {
-                    PrewarmControl::Finished => {}
-                    PrewarmControl::Interrupted(job) => pending.prewarm = Some(job),
-                    PrewarmControl::Shutdown => break,
-                }
-                continue;
-            }
-            None => match wait_for_job(&mut request_rx) {
-                Some(WorkerWork::Query(job)) => job,
-                Some(WorkerWork::Geometry(job)) => {
-                    match run_geometry_job(
-                        job,
-                        &mut request_rx,
-                        &event_tx,
-                        &mut pending,
-                        &mut page_cache,
-                    ) {
-                        WorkerControl::Continue => {}
-                        WorkerControl::Shutdown => break,
-                    }
-                    continue;
-                }
-                Some(WorkerWork::Prewarm(job)) => {
-                    match run_prewarm_job(
-                        job,
-                        &mut request_rx,
-                        &mut pending,
-                        &mut page_cache,
-                        &mut prewarm_finished_doc_ids,
-                    ) {
-                        PrewarmControl::Finished => {}
-                        PrewarmControl::Interrupted(job) => pending.prewarm = Some(job),
-                        PrewarmControl::Shutdown => break,
-                    }
-                    continue;
-                }
-                None => break,
-            },
-        };
+        }
 
-        match run_job(
-            job,
-            &mut request_rx,
-            &event_tx,
-            &mut pending,
-            &mut page_cache,
-        ) {
-            WorkerControl::Continue => {}
-            WorkerControl::Shutdown => break,
+        if let Some(doc) = pending.prewarm.take() {
+            match run_prewarm(
+                doc,
+                &request_rx,
+                &mut pending,
+                &mut page_cache,
+                &mut prewarm_finished,
+            ) {
+                Control::Continue => continue,
+                Control::Shutdown => break,
+            }
+        }
+
+        match request_rx.recv() {
+            Ok(WorkerRequest::Query(job)) => pending.query = Some(job),
+            Ok(WorkerRequest::Prewarm(doc)) => pending.prewarm = Some(doc),
+            Ok(WorkerRequest::EvictDoc(epoch)) => {
+                page_cache.evict_epoch(epoch);
+                prewarm_finished.remove(&epoch);
+            }
+            Ok(WorkerRequest::Shutdown) | Err(_) => break,
         }
     }
 }
 
-enum WorkerWork {
-    Query(SearchJob),
-    Prewarm(PrewarmJob),
-    Geometry(GeometryJob),
-}
-
-fn wait_for_job(request_rx: &mut UnboundedReceiver<WorkerRequest>) -> Option<WorkerWork> {
-    match request_rx.blocking_recv() {
-        Some(WorkerRequest::Query(job)) => Some(WorkerWork::Query(job)),
-        Some(WorkerRequest::Prewarm(job)) => Some(WorkerWork::Prewarm(job)),
-        Some(WorkerRequest::ResolveGeometry(job)) => Some(WorkerWork::Geometry(job)),
-        Some(WorkerRequest::Shutdown) | None => None,
-    }
-}
-
-fn run_prewarm_job(
-    job: PrewarmJob,
-    request_rx: &mut UnboundedReceiver<WorkerRequest>,
-    pending: &mut PendingWorkerWork,
+fn drain_requests(
+    request_rx: &Receiver<WorkerRequest>,
+    pending: &mut PendingRequests,
     page_cache: &mut SearchPageCache,
-    prewarm_finished_doc_ids: &mut HashSet<u64>,
-) -> PrewarmControl {
-    let backend = job.backend.clone();
-    let total_pages = backend.page_count();
-    if total_pages == 0 {
-        return PrewarmControl::Finished;
-    }
-
-    let doc_id = backend.doc_id();
-    if prewarm_finished_doc_ids.contains(&doc_id) {
-        return PrewarmControl::Finished;
-    }
-
-    for page in 0..total_pages {
-        match flush_requests(request_rx, pending) {
-            WorkerControl::Continue => {
-                if pending.query.is_some()
-                    || pending
-                        .geometry
-                        .as_ref()
-                        .is_some_and(|job| job.priority == GeometryPriority::High)
-                {
-                    return PrewarmControl::Interrupted(job);
-                }
-            }
-            WorkerControl::Shutdown => return PrewarmControl::Shutdown,
-        }
-        if page_cache.get(doc_id, page).is_some() {
-            continue;
-        }
-        if let Ok(text_page) = backend.extract_text_page(page) {
-            let text_page = Arc::new(text_page);
-            if !page_cache.try_insert_without_eviction(doc_id, page, text_page) {
-                prewarm_finished_doc_ids.insert(doc_id);
-                break;
-            }
-        }
-    }
-
-    prewarm_finished_doc_ids.insert(doc_id);
-    PrewarmControl::Finished
-}
-
-fn run_job(
-    job: SearchJob,
-    request_rx: &mut UnboundedReceiver<WorkerRequest>,
-    event_tx: &UnboundedSender<ExtensionWorkerEvent>,
-    pending: &mut PendingWorkerWork,
-    page_cache: &mut SearchPageCache,
-) -> WorkerControl {
-    let query = job.matcher.prepare_query(job.query.trim());
-    if query.is_empty() {
-        let snapshot = SearchSnapshot {
-            epoch: job.epoch,
-            generation: job.generation,
-            scanned_pages: 0,
-            total_pages: 0,
-            hit_pages: 0,
-            done: true,
-        };
-        send_search_event(event_tx, SearchEvent::Snapshot(snapshot));
-        send_search_event(
-            event_tx,
-            SearchEvent::Completed {
-                epoch: job.epoch,
-                generation: job.generation,
-                hits: Vec::new(),
-                highlight_unavailable: false,
-            },
-        );
-        return WorkerControl::Continue;
-    }
-
-    let backend = job.backend;
-    let doc_id = backend.doc_id();
-    let total_pages = backend.page_count();
-
-    let mut hits = Vec::new();
-    let mut highlight_unavailable = false;
-    for page in 0..total_pages {
-        match flush_requests(request_rx, pending) {
-            WorkerControl::Continue => {
-                if pending.query.is_some() {
-                    return WorkerControl::Continue;
-                }
-            }
-            WorkerControl::Shutdown => return WorkerControl::Shutdown,
-        }
-
-        let text_page = match page_cache.get(doc_id, page) {
-            Some(text_page) => Ok(text_page),
-            None => backend.extract_text_page(page).map(|text_page| {
-                let text_page = Arc::new(text_page);
-                page_cache.try_insert_without_eviction(doc_id, page, Arc::clone(&text_page));
-                text_page
-            }),
-        };
-
-        let text_page = match text_page {
-            Ok(text_page) => Some(text_page),
-            Err(err) => {
-                send_search_event(
-                    event_tx,
-                    SearchEvent::PageSkipped {
-                        epoch: job.epoch,
-                        generation: job.generation,
-                        page,
-                        message: err.to_string(),
-                    },
-                );
-                None
-            }
-        };
-
-        if let Some(text_page) = text_page {
-            let mut occurrences = job.matcher.locate_matches(text_page.as_ref(), &query);
-            for occurrence in &mut occurrences {
-                if occurrence_highlight_unavailable(occurrence, &text_page.glyphs) {
-                    highlight_unavailable = true;
-                }
-                apply_hit_snippet(occurrence, &text_page.glyphs);
-            }
-            if !occurrences.is_empty() {
-                hits.push(SearchPageHit { page, occurrences });
-            }
-        }
-
-        let scanned_pages = page + 1;
-        let snapshot = SearchSnapshot {
-            epoch: job.epoch,
-            generation: job.generation,
-            scanned_pages,
-            total_pages,
-            hit_pages: hits.len(),
-            done: scanned_pages == total_pages,
-        };
-        send_search_event(event_tx, SearchEvent::Snapshot(snapshot));
-    }
-
-    send_search_event(
-        event_tx,
-        SearchEvent::Completed {
-            epoch: job.epoch,
-            generation: job.generation,
-            hits,
-            highlight_unavailable,
-        },
-    );
-    WorkerControl::Continue
-}
-
-fn run_geometry_job(
-    job: GeometryJob,
-    request_rx: &mut UnboundedReceiver<WorkerRequest>,
-    event_tx: &UnboundedSender<ExtensionWorkerEvent>,
-    pending: &mut PendingWorkerWork,
-    page_cache: &mut SearchPageCache,
-) -> WorkerControl {
-    let query = job.matcher.prepare_query(job.query.trim());
-    if query.is_empty() {
-        return WorkerControl::Continue;
-    }
-
-    let backend = job.backend;
-    let doc_id = backend.doc_id();
-    let total_pages = backend.page_count();
-    let mut seen = HashSet::new();
-
-    for page in job.pages.into_iter().filter(|page| *page < total_pages) {
-        if !seen.insert(page) {
-            continue;
-        }
-        match flush_requests(request_rx, pending) {
-            WorkerControl::Continue => {
-                if pending.query.is_some()
-                    || pending
-                        .geometry
-                        .as_ref()
-                        .is_some_and(|queued| queued.priority == GeometryPriority::High)
-                {
-                    return WorkerControl::Continue;
-                }
-            }
-            WorkerControl::Shutdown => return WorkerControl::Shutdown,
-        }
-
-        let text_page = match page_cache.get(doc_id, page) {
-            Some(text_page) => Ok(text_page),
-            None => backend.extract_text_page(page).map(|text_page| {
-                let text_page = Arc::new(text_page);
-                page_cache.insert(doc_id, page, Arc::clone(&text_page));
-                text_page
-            }),
-        };
-
-        let Ok(text_page) = text_page else {
-            continue;
-        };
-
-        let mut occurrences = job.matcher.locate_matches(text_page.as_ref(), &query);
-        let mut highlight_unavailable = false;
-        for occurrence in &mut occurrences {
-            if occurrence_highlight_unavailable(occurrence, &text_page.glyphs) {
-                highlight_unavailable = true;
-            }
-            apply_hit_snippet(occurrence, &text_page.glyphs);
-        }
-        send_search_event(
-            event_tx,
-            SearchEvent::GeometryResolved {
-                epoch: job.epoch,
-                generation: job.generation,
-                page,
-                occurrences,
-                highlight_unavailable,
-            },
-        );
-    }
-
-    WorkerControl::Continue
-}
-
-fn send_search_event(event_tx: &UnboundedSender<ExtensionWorkerEvent>, event: SearchEvent) {
-    let _ = event_tx.send(ExtensionWorkerEvent::Search(event));
-}
-
-fn flush_requests(
-    request_rx: &mut UnboundedReceiver<WorkerRequest>,
-    pending: &mut PendingWorkerWork,
-) -> WorkerControl {
+    prewarm_finished: &mut HashSet<DocEpoch>,
+) -> Control {
     loop {
         match request_rx.try_recv() {
-            Ok(WorkerRequest::Query(job)) => pending.query = Some(job),
-            Ok(WorkerRequest::Prewarm(job)) => pending.prewarm = Some(job),
-            Ok(WorkerRequest::ResolveGeometry(job)) => {
-                if job.priority == GeometryPriority::High
-                    || pending
-                        .geometry
-                        .as_ref()
-                        .is_none_or(|queued| queued.priority == GeometryPriority::Background)
-                {
-                    pending.geometry = Some(job);
-                }
+            Ok(WorkerRequest::Query(job)) => {
+                pending.query = Some(job);
             }
-            Ok(WorkerRequest::Shutdown) => return WorkerControl::Shutdown,
-            Err(TryRecvError::Empty) => break,
-            Err(TryRecvError::Disconnected) => return WorkerControl::Shutdown,
+            Ok(WorkerRequest::Prewarm(doc)) => {
+                pending.prewarm = Some(doc);
+            }
+            Ok(WorkerRequest::EvictDoc(epoch)) => {
+                page_cache.evict_epoch(epoch);
+                prewarm_finished.remove(&epoch);
+            }
+            Ok(WorkerRequest::Shutdown) | Err(TryRecvError::Disconnected) => {
+                return Control::Shutdown;
+            }
+            Err(TryRecvError::Empty) => return Control::Continue,
         }
     }
-
-    WorkerControl::Continue
 }
 
-#[cfg(test)]
-mod tests {
-    use std::collections::HashSet;
-    use std::path::{Path, PathBuf};
-    use std::sync::{Arc, Mutex};
-
-    use tokio::sync::mpsc::unbounded_channel;
-
-    use super::{
-        PendingWorkerWork, PrewarmControl, PrewarmJob, SearchJob, SearchPageCache, WorkerRequest,
-        estimate_text_page_bytes, run_job, run_prewarm_job,
-    };
-    use crate::backend::{
-        OutlineNode, PdfBackend, PdfRect, RgbaFrame, SharedPdfBackend, TextGlyph, TextPage,
-    };
-    use crate::command::SearchMatcherKind;
-    use crate::error::{AppError, AppResult};
-    use crate::extension::ExtensionWorkerEvent;
-    use crate::search::engine::{SearchEpoch, SearchEvent};
-    use crate::search::matcher::matcher_for_kind;
-
-    struct CountingTextPageBackend {
-        path: PathBuf,
-        doc_id: u64,
-        pages: Vec<TextPage>,
-        text_page_calls: Mutex<Vec<usize>>,
+fn run_prewarm(
+    doc: Arc<PdfDocument>,
+    request_rx: &Receiver<WorkerRequest>,
+    pending: &mut PendingRequests,
+    page_cache: &mut SearchPageCache,
+    prewarm_finished: &mut HashSet<DocEpoch>,
+) -> Control {
+    let epoch = doc.epoch();
+    if prewarm_finished.contains(&epoch) {
+        return Control::Continue;
     }
 
-    impl CountingTextPageBackend {
-        fn new(doc_id: u64, pages: Vec<TextPage>) -> Self {
-            let page_count = pages.len();
-            Self {
-                path: PathBuf::from(format!("counting-text-page-{doc_id}.pdf")),
-                doc_id,
-                pages,
-                text_page_calls: Mutex::new(vec![0; page_count]),
+    let total_pages = doc.page_count();
+    for page in 0..total_pages {
+        match drain_requests(request_rx, pending, page_cache, prewarm_finished) {
+            Control::Shutdown => return Control::Shutdown,
+            Control::Continue => {
+                if pending.query.is_some() {
+                    pending.prewarm = Some(doc);
+                    return Control::Continue;
+                }
             }
         }
 
-        fn text_page_calls(&self) -> Vec<usize> {
-            self.text_page_calls
-                .lock()
-                .expect("text page calls lock should not be poisoned")
-                .clone()
-        }
-    }
-
-    impl PdfBackend for CountingTextPageBackend {
-        fn path(&self) -> &Path {
-            &self.path
+        if page_cache.get(epoch, page).is_some() {
+            continue;
         }
 
-        fn doc_id(&self) -> u64 {
-            self.doc_id
-        }
-
-        fn page_count(&self) -> usize {
-            self.pages.len()
-        }
-
-        fn page_dimensions(&self, _page: usize) -> AppResult<(f32, f32)> {
-            Ok((100.0, 100.0))
-        }
-
-        fn render_page(&self, _page: usize, _scale: f32) -> AppResult<RgbaFrame> {
-            Err(AppError::unsupported("not needed in search test"))
-        }
-
-        fn extract_text_page(&self, page: usize) -> AppResult<TextPage> {
-            let mut calls = self
-                .text_page_calls
-                .lock()
-                .expect("text page calls lock should not be poisoned");
-            calls[page] += 1;
-            Ok(self.pages[page].clone())
-        }
-
-        fn extract_outline(&self) -> AppResult<Vec<OutlineNode>> {
-            Err(AppError::unsupported("not needed in search test"))
-        }
-    }
-
-    struct FailingPageBackend {
-        path: PathBuf,
-        pages: Vec<TextPage>,
-        failing_page: usize,
-    }
-
-    impl FailingPageBackend {
-        fn new(pages: Vec<TextPage>, failing_page: usize) -> Self {
-            Self {
-                path: PathBuf::from("failing-page.pdf"),
-                pages,
-                failing_page,
+        if let Ok(text_page) = doc.extract_text_page(page) {
+            let text_page = Arc::new(text_page);
+            if !page_cache.try_insert_without_eviction(epoch, page, text_page) {
+                prewarm_finished.insert(epoch);
+                return Control::Continue;
             }
         }
     }
 
-    impl PdfBackend for FailingPageBackend {
-        fn path(&self) -> &Path {
-            &self.path
-        }
+    prewarm_finished.insert(epoch);
+    Control::Continue
+}
 
-        fn doc_id(&self) -> u64 {
-            404
-        }
-
-        fn page_count(&self) -> usize {
-            self.pages.len()
-        }
-
-        fn page_dimensions(&self, _page: usize) -> AppResult<(f32, f32)> {
-            Ok((100.0, 100.0))
-        }
-
-        fn render_page(&self, _page: usize, _scale: f32) -> AppResult<RgbaFrame> {
-            Err(AppError::unsupported("not needed in search test"))
-        }
-
-        fn extract_text_page(&self, page: usize) -> AppResult<TextPage> {
-            if page == self.failing_page {
-                return Err(AppError::unsupported("page text unavailable"));
-            }
-            Ok(self.pages[page].clone())
-        }
-
-        fn extract_outline(&self) -> AppResult<Vec<OutlineNode>> {
-            Err(AppError::unsupported("not needed in search test"))
-        }
+fn run_query(
+    job: SearchQueryJob,
+    request_rx: &Receiver<WorkerRequest>,
+    sink: &Arc<dyn SearchEventSink>,
+    active_job_id: &AtomicU64,
+    pending: &mut PendingRequests,
+    page_cache: &mut SearchPageCache,
+    prewarm_finished: &mut HashSet<DocEpoch>,
+) -> Control {
+    let doc_epoch = job.doc.epoch();
+    let prepared = prepare_query(&job.query, job.matcher);
+    if prepared.is_empty() {
+        sink.send(SearchEvent::Completed {
+            doc_epoch,
+            job_id: job.job_id,
+            hits: Vec::new(),
+            highlight_unavailable: false,
+        });
+        return Control::Continue;
     }
 
-    #[test]
-    fn prewarm_does_not_retry_after_memory_budget_is_reached() {
-        let first_page = text_page("alpha");
-        let second_page = text_page("beta gamma");
-        let budget = estimate_text_page_bytes(&first_page);
-        let backend = Arc::new(CountingTextPageBackend::new(
-            302,
-            vec![first_page, second_page],
-        ));
-        let (_request_tx, request_rx) = unbounded_channel();
-        let mut request_rx = request_rx;
-        let mut pending = PendingWorkerWork::default();
-        let mut page_cache = SearchPageCache::with_limits(4, budget);
-        let mut prewarm_finished_doc_ids = HashSet::new();
+    let total_pages = job.doc.page_count();
+    let mut hits = Vec::new();
+    let mut highlight_unavailable = false;
 
-        assert!(matches!(
-            run_prewarm_job(
-                PrewarmJob {
-                    backend: backend.clone()
-                },
-                &mut request_rx,
-                &mut pending,
-                &mut page_cache,
-                &mut prewarm_finished_doc_ids,
-            ),
-            PrewarmControl::Finished
-        ));
-        assert_eq!(backend.text_page_calls(), vec![1, 1]);
-
-        assert!(matches!(
-            run_prewarm_job(
-                PrewarmJob {
-                    backend: backend.clone()
-                },
-                &mut request_rx,
-                &mut pending,
-                &mut page_cache,
-                &mut prewarm_finished_doc_ids,
-            ),
-            PrewarmControl::Finished
-        ));
-        assert_eq!(backend.text_page_calls(), vec![1, 1]);
-    }
-
-    #[test]
-    fn interrupted_prewarm_can_resume_after_priority_work() {
-        let backend = Arc::new(CountingTextPageBackend::new(
-            303,
-            vec![text_page("alpha"), text_page("beta")],
-        ));
-        let (request_tx, request_rx) = unbounded_channel();
-        let mut request_rx = request_rx;
-        let mut pending = PendingWorkerWork::default();
-        let mut page_cache = SearchPageCache::with_limits(4, usize::MAX);
-        let mut prewarm_finished_doc_ids = HashSet::new();
-
-        request_tx
-            .send(WorkerRequest::Query(SearchJob {
-                epoch: SearchEpoch(1),
-                generation: 1,
-                backend: backend.clone(),
-                query: "alpha".to_string(),
-                matcher: matcher_for_kind(SearchMatcherKind::ContainsInsensitive),
-            }))
-            .expect("query request should be queued");
-
-        let interrupted = match run_prewarm_job(
-            PrewarmJob {
-                backend: backend.clone(),
-            },
-            &mut request_rx,
-            &mut pending,
-            &mut page_cache,
-            &mut prewarm_finished_doc_ids,
+    for page in 0..total_pages {
+        if active_job_id.load(Ordering::Acquire) != job.job_id {
+            return Control::Continue;
+        }
+        if matches!(
+            drain_requests(request_rx, pending, page_cache, prewarm_finished),
+            Control::Shutdown
         ) {
-            PrewarmControl::Interrupted(job) => job,
-            PrewarmControl::Finished => panic!("prewarm should be interrupted"),
-            PrewarmControl::Shutdown => panic!("worker should not shut down"),
+            return Control::Shutdown;
+        }
+        if active_job_id.load(Ordering::Acquire) != job.job_id || pending.query.is_some() {
+            return Control::Continue;
+        }
+
+        let text_page = match page_cache.get(doc_epoch, page) {
+            Some(page_data) => Ok(page_data),
+            None => job.doc.extract_text_page(page).map(|extracted| {
+                let page_data = Arc::new(extracted);
+                page_cache.try_insert_without_eviction(doc_epoch, page, Arc::clone(&page_data));
+                page_data
+            }),
         };
 
-        assert!(pending.query.is_some());
-        assert_eq!(backend.text_page_calls(), vec![0, 0]);
-
-        pending.query = None;
-        assert!(matches!(
-            run_prewarm_job(
-                interrupted,
-                &mut request_rx,
-                &mut pending,
-                &mut page_cache,
-                &mut prewarm_finished_doc_ids,
-            ),
-            PrewarmControl::Finished
-        ));
-        assert_eq!(backend.text_page_calls(), vec![1, 1]);
-    }
-
-    #[test]
-    fn search_continues_after_page_text_extraction_failure() {
-        let backend = Arc::new(FailingPageBackend::new(
-            vec![text_page("alpha"), text_page("broken"), text_page("beta")],
-            1,
-        )) as SharedPdfBackend;
-        let (_request_tx, request_rx) = unbounded_channel();
-        let mut request_rx = request_rx;
-        let (event_tx, mut event_rx) = unbounded_channel();
-        let mut pending = PendingWorkerWork::default();
-        let mut page_cache = SearchPageCache::with_limits(4, usize::MAX);
-
-        let control = run_job(
-            SearchJob {
-                epoch: SearchEpoch(1),
-                generation: 1,
-                backend,
-                query: "beta".to_string(),
-                matcher: matcher_for_kind(SearchMatcherKind::ContainsInsensitive),
-            },
-            &mut request_rx,
-            &event_tx,
-            &mut pending,
-            &mut page_cache,
-        );
-
-        assert!(matches!(control, super::WorkerControl::Continue));
-        let mut events = Vec::new();
-        while let Ok(event) = event_rx.try_recv() {
-            events.push(search_event(event));
+        let mut newly_found = None;
+        match text_page {
+            Ok(page_data) => {
+                let (occurrences, page_highlight_unavailable) =
+                    locate_page_matches(page_data.as_ref(), &prepared, job.matcher);
+                highlight_unavailable |= page_highlight_unavailable;
+                if !occurrences.is_empty() {
+                    let hit = SearchPageHit {
+                        page: PageIndex::new(page),
+                        occurrences,
+                    };
+                    newly_found = Some(hit.clone());
+                    hits.push(hit);
+                }
+            }
+            Err(_) => {
+                sink.send(SearchEvent::PageSkipped {
+                    doc_epoch,
+                    job_id: job.job_id,
+                });
+            }
         }
-        assert!(events.iter().any(|event| matches!(
-            event,
-            SearchEvent::PageSkipped {
-                page: 1,
-                message,
-                ..
-            } if message.contains("page text unavailable")
-        )));
-        let completed = events
-            .iter()
-            .find_map(|event| match event {
-                SearchEvent::Completed { hits, .. } => Some(hits),
-                _ => None,
-            })
-            .expect("search should complete after skipping failed page");
-        assert_eq!(completed.len(), 1);
-        assert_eq!(completed[0].page, 2);
+
+        sink.send(SearchEvent::Progress {
+            doc_epoch,
+            job_id: job.job_id,
+            scanned_pages: page + 1,
+            total_pages,
+            hit_pages: hits.len(),
+            new_hit: newly_found,
+        });
     }
 
-    fn search_event(event: ExtensionWorkerEvent) -> SearchEvent {
-        match event {
-            ExtensionWorkerEvent::Search(event) => event,
-        }
+    if active_job_id.load(Ordering::Acquire) == job.job_id {
+        sink.send(SearchEvent::Completed {
+            doc_epoch,
+            job_id: job.job_id,
+            hits,
+            highlight_unavailable,
+        });
     }
 
-    fn text_page(text: &str) -> TextPage {
-        TextPage {
-            width_pt: 100.0,
-            height_pt: 100.0,
-            glyphs: text
-                .chars()
-                .enumerate()
-                .map(|(index, ch)| {
-                    let x0 = index as f32 * 10.0;
-                    glyph(ch, x0, 0.0, x0 + 10.0, 10.0)
-                })
-                .collect(),
-            dropped_glyphs: 0,
-        }
-    }
-
-    fn glyph(ch: char, x0: f32, y0: f32, x1: f32, y1: f32) -> TextGlyph {
-        TextGlyph {
-            ch,
-            bbox: Some(PdfRect { x0, y0, x1, y1 }),
-        }
-    }
+    Control::Continue
 }

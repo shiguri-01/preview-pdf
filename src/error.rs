@@ -8,12 +8,8 @@ pub enum AppError {
         source: std::io::Error,
         context: String,
     },
-    #[error("PDF render failed for page {page}")]
-    PdfRender {
-        page: usize,
-        #[source]
-        source: Box<dyn std::error::Error + Send + Sync>,
-    },
+    #[error("{0}")]
+    Config(String),
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
     #[error("unsupported: {0}")]
@@ -37,6 +33,10 @@ impl AppError {
         }
     }
 
+    pub fn config(message: impl Into<String>) -> Self {
+        Self::Config(message.into())
+    }
+
     pub fn invalid_argument(message: impl Into<String>) -> Self {
         Self::InvalidArgument(message.into())
     }
@@ -47,13 +47,6 @@ impl AppError {
         Self::invalid_argument(message)
     }
 
-    pub fn pdf_render(page: usize, source: impl std::error::Error + Send + Sync + 'static) -> Self {
-        Self::PdfRender {
-            page,
-            source: Box::new(source),
-        }
-    }
-
     pub fn unsupported(message: impl Into<String>) -> Self {
         Self::Unsupported(message.into())
     }
@@ -62,13 +55,6 @@ impl AppError {
 #[cfg(test)]
 mod tests {
     use super::AppError;
-
-    #[test]
-    fn pdf_render_error_wraps_page_and_source() {
-        let err = AppError::pdf_render(7, AppError::invalid_argument("bad page"));
-        assert!(matches!(err, AppError::PdfRender { page: 7, .. }));
-        assert_eq!(err.to_string(), "PDF render failed for page 7");
-    }
 
     #[test]
     fn page_out_of_range_uses_human_friendly_range() {

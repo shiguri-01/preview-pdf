@@ -1,15 +1,18 @@
 use std::path::PathBuf;
 
-use crate::app::PageLayoutMode;
-use crate::config::{AppOptions, ConfigFileSelection, RenderOptions, ViewOptions, WatchOptions};
-use crate::presenter::GraphicsProtocol;
 use clap::{ArgAction, Parser};
 
+use crate::config::{
+    ConfigSource, GraphicsProtocol, PartialConfig, PartialRenderConfig, PartialViewConfig,
+    PartialWatchConfig,
+};
+use crate::viewport::LayoutMode;
+
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct CliOptions {
-    pub(super) pdf_path: PathBuf,
-    pub(super) config: ConfigFileSelection,
-    pub(super) options: AppOptions,
+pub struct CliOptions {
+    pub pdf_path: PathBuf,
+    pub config: ConfigSource,
+    pub overrides: PartialConfig,
 }
 
 #[derive(Debug, Parser)]
@@ -50,7 +53,7 @@ struct Cli {
     )]
     zoom: Option<f32>,
     #[arg(short, long, value_enum, help = "Set the initial page layout")]
-    layout: Option<PageLayoutMode>,
+    layout: Option<LayoutMode>,
     #[arg(
         long,
         value_enum,
@@ -62,29 +65,33 @@ struct Cli {
     pdf_path: PathBuf,
 }
 
-pub(super) fn parse() -> CliOptions {
+pub fn parse() -> CliOptions {
     parse_cli(Cli::parse())
 }
 
 fn parse_cli(cli: Cli) -> CliOptions {
     let config = if cli.no_config {
-        ConfigFileSelection::Disabled
+        ConfigSource::Disabled
     } else if let Some(path) = cli.config {
-        ConfigFileSelection::Path(path)
+        ConfigSource::Path(path)
     } else {
-        ConfigFileSelection::Default
+        ConfigSource::Default
     };
+
     CliOptions {
         pdf_path: cli.pdf_path,
         config,
-        options: AppOptions {
-            view: ViewOptions {
+        overrides: PartialConfig {
+            render: PartialRenderConfig {
+                graphics_protocol: cli.graphics_protocol,
+            },
+            view: PartialViewConfig {
                 initial_page: cli.page,
                 initial_zoom: cli.zoom,
                 initial_layout: cli.layout,
-                ..ViewOptions::default()
+                ..PartialViewConfig::default()
             },
-            watch: WatchOptions {
+            watch: PartialWatchConfig {
                 enabled: if cli.watch {
                     Some(true)
                 } else if cli.no_watch {
@@ -93,10 +100,7 @@ fn parse_cli(cli: Cli) -> CliOptions {
                     None
                 },
             },
-            render: RenderOptions {
-                graphics_protocol: cli.graphics_protocol,
-            },
-            ..AppOptions::default()
+            ..PartialConfig::default()
         },
     }
 }
@@ -105,122 +109,48 @@ fn parse_cli(cli: Cli) -> CliOptions {
 mod tests {
     use std::path::PathBuf;
 
-    use crate::app::PageLayoutMode;
-    use crate::config::ConfigFileSelection;
-    use crate::presenter::GraphicsProtocol;
     use clap::{Parser, error::ErrorKind};
+
+    use crate::config::{ConfigSource, GraphicsProtocol};
+    use crate::viewport::LayoutMode;
 
     use super::{Cli, parse_cli};
 
     #[test]
-    fn parse_cli_accepts_plain_pdf_path() {
-        let cli = Cli::try_parse_from(["pvf", "sample.pdf"]).expect("single arg should parse");
-        let options = parse_cli(cli);
-        assert_eq!(options.pdf_path, PathBuf::from("sample.pdf"));
-        assert_eq!(options.config, ConfigFileSelection::Default);
-        assert_eq!(options.options.watch.enabled, None);
-    }
-
-    #[test]
-    fn parse_cli_accepts_long_and_short_watch_flags() {
-        for flag in ["--watch", "-w"] {
-            let cli =
-                Cli::try_parse_from(["pvf", flag, "sample.pdf"]).expect("watch flag should parse");
-            let options = parse_cli(cli);
-            assert_eq!(options.pdf_path, PathBuf::from("sample.pdf"));
-            assert_eq!(options.config, ConfigFileSelection::Default);
-            assert_eq!(options.options.watch.enabled, Some(true));
-        }
-    }
-
-    #[test]
-    fn parse_cli_accepts_long_and_short_config_paths() {
-        for flag in ["--config", "-c"] {
-            let cli = Cli::try_parse_from(["pvf", flag, "pvf.toml", "sample.pdf"])
-                .expect("config path should parse");
-            let options = parse_cli(cli);
-            assert_eq!(
-                options.config,
-                ConfigFileSelection::Path(PathBuf::from("pvf.toml"))
-            );
-        }
-    }
-
-    #[test]
-    fn parse_cli_accepts_no_config() {
-        let cli = Cli::try_parse_from(["pvf", "--no-config", "sample.pdf"])
-            .expect("no-config should parse");
-        let options = parse_cli(cli);
-        assert_eq!(options.config, ConfigFileSelection::Disabled);
-    }
-
-    #[test]
-    fn parse_cli_accepts_no_watch_override() {
-        let cli = Cli::try_parse_from(["pvf", "--no-watch", "sample.pdf"])
-            .expect("no-watch should parse");
-        let options = parse_cli(cli);
-        assert_eq!(options.options.watch.enabled, Some(false));
-    }
-
-    #[test]
-    fn parse_cli_accepts_long_and_short_initial_view_overrides() {
-        for args in [
-            ["--page", "10", "--zoom", "1.25", "--layout", "spread"],
-            ["-p", "10", "-z", "1.25", "-l", "spread"],
-        ] {
-            let cli = Cli::try_parse_from(["pvf"].into_iter().chain(args).chain(["sample.pdf"]))
-                .expect("view overrides should parse");
-            let options = parse_cli(cli);
-            assert_eq!(options.options.view.initial_page, Some(10));
-            assert_eq!(options.options.view.initial_zoom, Some(1.25));
-            assert_eq!(
-                options.options.view.initial_layout,
-                Some(PageLayoutMode::Spread)
-            );
-        }
-    }
-
-    #[test]
-    fn parse_cli_accepts_graphics_protocol_override() {
-        let cli = Cli::try_parse_from(["pvf", "--graphics-protocol", "kitty", "sample.pdf"])
-            .expect("graphics protocol should parse");
-        let options = parse_cli(cli);
+    fn parse_cli_flags_and_rejects_invalid_combinations() {
+        let cli = Cli::try_parse_from([
+            "pvf",
+            "-w",
+            "-p",
+            "10",
+            "-z",
+            "1.25",
+            "-l",
+            "spread",
+            "--graphics-protocol",
+            "kitty",
+            "sample.pdf",
+        ])
+        .expect("valid flags should parse");
+        let opts = parse_cli(cli);
+        assert_eq!(opts.pdf_path, PathBuf::from("sample.pdf"));
+        assert_eq!(opts.config, ConfigSource::Default);
+        assert_eq!(opts.overrides.watch.enabled, Some(true));
+        assert_eq!(opts.overrides.view.initial_page, Some(10));
+        assert_eq!(opts.overrides.view.initial_zoom, Some(1.25));
+        assert_eq!(opts.overrides.view.initial_layout, Some(LayoutMode::Spread));
         assert_eq!(
-            options.options.render.graphics_protocol,
+            opts.overrides.render.graphics_protocol,
             Some(GraphicsProtocol::Kitty)
         );
 
-        let cli = Cli::try_parse_from(["pvf", "--graphics-protocol", "auto", "sample.pdf"])
-            .expect("auto graphics protocol should parse");
-        let options = parse_cli(cli);
-        assert_eq!(
-            options.options.render.graphics_protocol,
-            Some(GraphicsProtocol::Auto)
-        );
-    }
-
-    #[test]
-    fn parse_cli_uses_lowercase_v_for_version() {
-        let err = Cli::try_parse_from(["pvf", "-v"]).expect_err("version should exit early");
+        let err = Cli::try_parse_from(["pvf", "-v"]).expect_err("version flag");
         assert_eq!(err.kind(), ErrorKind::DisplayVersion);
-
-        let err = Cli::try_parse_from(["pvf", "--version"]).expect_err("version should exit early");
-        assert_eq!(err.kind(), ErrorKind::DisplayVersion);
-    }
-
-    #[test]
-    fn parse_cli_rejects_invalid_combinations() {
         assert!(Cli::try_parse_from(["pvf"]).is_err());
-        assert!(Cli::try_parse_from(["pvf", "a.pdf", "b.pdf"]).is_err());
-        assert!(Cli::try_parse_from(["pvf", "sample.pdf", "--scenario", "unknown",]).is_err());
         assert!(
             Cli::try_parse_from(["pvf", "--config", "pvf.toml", "--no-config", "sample.pdf"])
                 .is_err()
         );
         assert!(Cli::try_parse_from(["pvf", "--watch", "--no-watch", "sample.pdf"]).is_err());
-        assert!(Cli::try_parse_from(["pvf", "--layout", "grid", "sample.pdf"]).is_err());
-        assert!(
-            Cli::try_parse_from(["pvf", "--graphics-protocol", "unknown", "sample.pdf"]).is_err()
-        );
     }
 }

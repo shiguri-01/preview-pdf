@@ -8,7 +8,7 @@ repository = "https://github.com/shiguri-01/preview-pdf"
 readme = "README.md"
 keywords = ["pdf", "terminal", "tui", "viewer", "cli"]
 categories = ["command-line-utilities"]
-exclude = ["/.agents", "/.github", "/.envrc", "/clippy.toml", "/mise.toml"]
+exclude = ["/.agents", "/.github", "/clippy.toml", "/mise.toml"]
 default-run = "pvf"
 
 [lib]

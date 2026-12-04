@@ -84,6 +84,3 @@ development tools and run commands through mise.
 mise install
 mise exec -- cargo test
 ```
-
-If you use direnv for shell activation, run `direnv allow` to load the tools
-when you enter the project.

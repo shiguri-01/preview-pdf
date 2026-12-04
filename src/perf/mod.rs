@@ -126,11 +126,6 @@ impl PerfScenarioId {
         &Self::ALL
     }
 
-    #[cfg(test)]
-    pub fn id(self) -> &'static str {
-        self.as_str()
-    }
-
     pub fn parameters(self, run: &PerfSuiteConfig) -> PerfScenarioParameters {
         PerfScenarioParameters {
             page_steps: match self {
@@ -484,7 +479,10 @@ mod tests {
     #[test]
     fn parses_perf_scenarios() {
         for scenario in PerfScenarioId::all() {
-            assert_eq!(PerfScenarioId::from_str(scenario.id()).unwrap(), *scenario);
+            assert_eq!(
+                PerfScenarioId::from_str(&scenario.to_string()).unwrap(),
+                *scenario
+            );
         }
         assert!(PerfScenarioId::from_str("all").is_err());
         assert!(PerfScenarioId::from_str("unknown").is_err());

@@ -1,16 +1,10 @@
 use std::time::Duration;
-#[cfg(test)]
-use std::time::Instant;
 
 use crate::backend::{PdfBackend, RgbaFrame};
-#[cfg(test)]
-use crate::error::{AppError, AppResult};
 use crate::metrics::PerfStats;
 use crate::presenter::ImagePresenter;
 use crate::render::cache::{RenderedPageCache, RenderedPageKey};
 use crate::render::scheduler::{NavIntent, RenderScheduler, RenderTask, build_prefetch_plan};
-#[cfg(test)]
-use crate::work::WorkClass;
 
 mod prepare;
 mod spread_canvas;
@@ -67,18 +61,6 @@ impl RenderRuntime {
         self.enqueue_prefetch_tasks(tasks);
     }
 
-    #[cfg(test)]
-    pub fn run_next_prefetch(&mut self, backend: &dyn PdfBackend) -> AppResult<Option<RenderTask>> {
-        let Some(task) = self.scheduler.next_task() else {
-            self.sync_queue_depth();
-            return Ok(None);
-        };
-
-        let _ = self.resolve_task_frame(backend, &task)?;
-        self.sync_queue_depth();
-        Ok(Some(task))
-    }
-
     pub fn pop_next_prefetch_task(&mut self) -> Option<RenderTask> {
         let task = self.scheduler.next_task();
         self.sync_queue_depth();
@@ -117,35 +99,6 @@ impl RenderRuntime {
         self.sync_queue_depth();
     }
 
-    #[cfg(test)]
-    fn resolve_task_frame(
-        &mut self,
-        backend: &dyn PdfBackend,
-        task: &RenderTask,
-    ) -> AppResult<RgbaFrame> {
-        if task.doc_id != backend.doc_id() {
-            return Err(AppError::invalid_argument(
-                "render task does not match active document",
-            ));
-        }
-
-        let key = RenderedPageKey::new(task.doc_id, task.page, task.scale);
-        if let Some(cached) = self.l1_cache.get_cloned(&key) {
-            self.perf_stats.set_l1_hit_rate(self.l1_cache.hit_rate());
-            return Ok(cached);
-        }
-
-        let render_start = Instant::now();
-        let frame = backend.render_page(task.page, task.scale)?;
-        self.perf_stats.record_render(render_start.elapsed());
-        let allow_single_oversize = task.class == WorkClass::CriticalCurrent;
-        let _ = self
-            .l1_cache
-            .insert(key, frame.clone(), allow_single_oversize);
-        self.perf_stats.set_l1_hit_rate(self.l1_cache.hit_rate());
-        Ok(frame)
-    }
-
     fn sync_queue_depth(&mut self) {
         self.perf_stats.set_queue_depth(self.scheduler.len());
     }
@@ -166,7 +119,7 @@ mod tests {
     use super::*;
     use crate::backend::test_support::{build_pdf, unique_temp_path};
     use crate::backend::{HayroPdfBackend, OutlineNode, PdfRect};
-    use crate::error::AppResult;
+    use crate::error::{AppError, AppResult};
     use crate::highlight::{HighlightOverlaySnapshot, HighlightSpan, HighlightStyle};
     use crate::presenter::{
         ImagePresenter, PanOffset, PresenterCaps, PresenterFeedback, PresenterHorizontalAlign,
@@ -174,6 +127,7 @@ mod tests {
     };
     use crate::render::cache::RenderedPageKey;
     use crate::render::scheduler::NavDirection;
+    use crate::work::WorkClass;
 
     use super::super::state::VisiblePageSlots;
 
@@ -678,36 +632,6 @@ mod tests {
                 .to_string()
                 .contains("page dimensions unavailable")
         );
-    }
-
-    #[test]
-    fn run_next_prefetch_reduces_queue_depth() {
-        let file = unique_temp_path("runtime_prefetch.pdf");
-        fs::write(&file, build_pdf(&["a", "b", "c"])).expect("test pdf should be created");
-        let backend = HayroPdfBackend::open(&file).expect("backend should open");
-
-        let mut runtime = RenderRuntime::default();
-        runtime.reset_prefetch(
-            &backend,
-            0,
-            NavIntent {
-                dir: NavDirection::Forward,
-                streak: 3,
-                generation: 1,
-            },
-            1.0,
-        );
-        let queued = runtime.scheduler.len();
-        assert!(queued > 0);
-
-        let task = runtime
-            .run_next_prefetch(&backend)
-            .expect("prefetch should run")
-            .expect("task should exist");
-        assert_eq!(task.doc_id, backend.doc_id());
-        assert_eq!(runtime.perf_stats.queue_depth, queued - 1);
-
-        fs::remove_file(&file).expect("test pdf should be removed");
     }
 
     #[test]

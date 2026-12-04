@@ -50,7 +50,8 @@ Install the development tools with `mise install`. For Rust changes, run the
 following checks through `mise exec -- <command>` before handoff.
 
 - `cargo fmt --check`
-- `cargo test`
+- `cargo test --all-features`
+- `cargo clippy --all-targets -- -D warnings`
 - `cargo clippy --all-targets --all-features -- -D warnings`
 
 Preferred commit format: `<type>(<scope>): <summary>`. Use `pr-workflow` for

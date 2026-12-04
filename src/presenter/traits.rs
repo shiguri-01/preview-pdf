@@ -363,9 +363,6 @@ pub trait ImagePresenter {
 
     #[cfg(any(test, feature = "dev-tools"))]
     fn enable_perf_sample_collection(&mut self) {}
-
-    #[cfg(test)]
-    fn clear_perf_blit_metrics(&mut self) {}
 }
 
 pub fn combine_feedback(left: PresenterFeedback, right: PresenterFeedback) -> PresenterFeedback {

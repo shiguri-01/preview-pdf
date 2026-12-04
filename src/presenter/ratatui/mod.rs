@@ -147,11 +147,6 @@ impl RatatuiImagePresenter {
     }
 
     #[cfg(test)]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    #[cfg(test)]
     pub fn perf_stats(&self) -> &PerfStats {
         &self.state.perf_stats
     }
@@ -585,11 +580,6 @@ impl ImagePresenter for RatatuiImagePresenter {
         self.state.perf_stats.enable_sample_collection();
     }
 
-    #[cfg(test)]
-    fn clear_perf_blit_metrics(&mut self) {
-        self.state.perf_stats.clear_blit_metrics();
-    }
-
     fn drain_background_events(&mut self) -> bool {
         self.drain_encode_results()
     }
@@ -807,7 +797,7 @@ mod tests {
 
     #[tokio::test]
     async fn presenter_preserves_stable_ready_image_without_reblitting() {
-        let mut presenter = super::RatatuiImagePresenter::new();
+        let mut presenter = super::RatatuiImagePresenter::default();
         let viewport = Viewport {
             x: 0,
             y: 0,
@@ -829,7 +819,8 @@ mod tests {
         render_until_ready(&mut presenter, area).await;
         let first_drawn_key = presenter.state.last_drawn_keys[0];
         let first_drawn_area = presenter.state.last_drawn_areas[0];
-        presenter.clear_perf_blit_metrics();
+        presenter.state.perf_stats.blit_ms = 0.0;
+        presenter.state.perf_stats.blit_samples = 0;
 
         let options = PresenterRenderOptions {
             preserve_stable_image: true,
@@ -859,7 +850,7 @@ mod tests {
 
     #[tokio::test]
     async fn inactive_spread_slot_clears_buffer_and_drawn_state() {
-        let mut presenter = super::RatatuiImagePresenter::new();
+        let mut presenter = super::RatatuiImagePresenter::default();
         let viewport = Viewport {
             x: 0,
             y: 0,
@@ -947,7 +938,7 @@ mod tests {
 
     #[test]
     fn prepare_slots_tracks_populated_and_empty_slot_positions() {
-        let mut presenter = super::RatatuiImagePresenter::new();
+        let mut presenter = super::RatatuiImagePresenter::default();
         let left_viewport = Viewport {
             x: 0,
             y: 0,
@@ -1031,7 +1022,7 @@ mod tests {
 
     #[test]
     fn render_slots_ignores_inactive_slots_for_feedback() {
-        let mut presenter = super::RatatuiImagePresenter::new();
+        let mut presenter = super::RatatuiImagePresenter::default();
         let backend = TestBackend::new(30, 10);
         let mut terminal = Terminal::new(backend).expect("test terminal should initialize");
         let mut result = None;
@@ -1062,7 +1053,7 @@ mod tests {
 
     #[test]
     fn render_slots_aggregates_failed_and_pending_feedback() {
-        let mut presenter = super::RatatuiImagePresenter::new();
+        let mut presenter = super::RatatuiImagePresenter::default();
         let viewport = Viewport {
             x: 0,
             y: 0,
@@ -1137,7 +1128,7 @@ mod tests {
 
     #[tokio::test]
     async fn render_slots_reports_stale_fallback_per_slot() {
-        let mut presenter = super::RatatuiImagePresenter::new();
+        let mut presenter = super::RatatuiImagePresenter::default();
         let viewport = Viewport {
             x: 0,
             y: 0,

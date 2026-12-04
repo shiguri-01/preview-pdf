@@ -883,7 +883,7 @@ mod tests {
                 SearchMatcherKind::ContainsInsensitive,
             )
             .expect("submit should succeed");
-        app.clear_notice();
+        app.notice = None;
         state
             .cancel(Arc::clone(&backend), &mut engine)
             .expect("cancel should succeed");

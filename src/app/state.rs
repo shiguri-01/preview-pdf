@@ -161,11 +161,6 @@ impl AppState {
         self.set_notice(NoticeLevel::Error, message);
     }
 
-    #[cfg(test)]
-    pub fn clear_notice(&mut self) {
-        self.notice = None;
-    }
-
     pub fn reset_help_scroll(&mut self) {
         self.help_scroll = 0;
     }

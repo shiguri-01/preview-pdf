@@ -44,11 +44,6 @@ impl RenderedPageCache {
         self.entries.get(key)
     }
 
-    #[cfg(test)]
-    pub fn get_cloned(&mut self, key: &RenderedPageKey) -> Option<RgbaFrame> {
-        self.get(key).cloned()
-    }
-
     pub fn insert(
         &mut self,
         key: RenderedPageKey,

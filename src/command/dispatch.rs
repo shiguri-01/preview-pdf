@@ -629,7 +629,7 @@ mod tests {
 
         assert_eq!(command_result.outcome, CommandOutcome::Applied);
         assert_eq!(app.mode, Mode::Normal);
-        assert!(!session.is_open());
+        assert!(session.active_kind().is_none());
         assert!(matches!(
             command_result.follow_up_commands.as_slice(),
             [request]
@@ -669,7 +669,7 @@ mod tests {
 
         assert_eq!(search_result.outcome, CommandOutcome::Applied);
         assert_eq!(app.mode, Mode::Normal);
-        assert!(!session.is_open());
+        assert!(session.active_kind().is_none());
         assert!(matches!(
             search_result.follow_up_commands.as_slice(),
             [request]

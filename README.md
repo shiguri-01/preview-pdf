@@ -78,9 +78,14 @@ Image quality and compatibility depend on terminal image protocol support such a
 ## Development
 
 With [mise](https://mise.jdx.dev/getting-started.html) installed, install the
-development tools and run commands through mise.
+development tools:
 
 ```bash
 mise install
-mise exec -- cargo test
+```
+
+With mise activated in your shell, run commands as usual in the project directory.
+
+```bash
+cargo test
 ```

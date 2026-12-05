@@ -258,7 +258,7 @@ impl RenderEngine {
                 viewer_area,
                 cell_px,
                 max_base_render_scale: max_scale,
-                search: &viewer.search,
+                search: viewer.search_state(),
                 pan: viewer.viewport.pan,
             },
             &mut |rkey| match self.l1.peek(&rkey) {
@@ -625,7 +625,7 @@ impl RenderEngine {
                     viewer_area,
                     cell_px,
                     max_base_render_scale: max_scale,
-                    search: &viewer.search,
+                    search: viewer.search_state(),
                     pan: effective_pan,
                 },
                 &mut |rkey| match self.l1.peek(&rkey) {
@@ -694,13 +694,26 @@ mod tests {
     use ratatui_image::picker::ProtocolType;
 
     use crate::config::AppConfig;
+    use crate::pdf::PdfDocument;
     use crate::pdf::test_support::doc_from_text_pages;
+    use crate::search::{Search, SearchEvent, SearchEventSink};
     use crate::terminal::GraphicsContext;
     use crate::viewer::Viewer;
     use crate::viewport::{LayoutMode, PageIndex};
 
     use super::pool::{EncodeComplete, RasterComplete, RenderWorkerSink};
     use super::{PreparedScene, RenderEngine};
+
+    struct IgnoreSearchEvents;
+
+    impl SearchEventSink for IgnoreSearchEvents {
+        fn send(&self, _: SearchEvent) {}
+    }
+
+    fn viewer_for_render(doc: &Arc<PdfDocument>, config: &AppConfig) -> Viewer {
+        let search = Search::new(Arc::clone(doc), Arc::new(IgnoreSearchEvents));
+        Viewer::new(Arc::clone(doc), config, search)
+    }
 
     struct RecordingBackend {
         inner: TestBackend,
@@ -823,7 +836,7 @@ mod tests {
         ] {
             let doc = doc_from_text_pages(&["Hello PDF"]);
             let doc_epoch = doc.epoch();
-            let viewer = Viewer::new(Arc::clone(&doc), &AppConfig::default());
+            let viewer = viewer_for_render(&doc, &AppConfig::default());
             let (tx, rx) = mpsc::channel();
             let graphics = GraphicsContext::headless_for_protocol(protocol);
             let mut engine = RenderEngine::new(1, graphics, Arc::new(ChannelSink(tx)), &viewer);
@@ -903,7 +916,7 @@ mod tests {
                 initial_layout: LayoutMode::Spread,
                 ..AppConfig::default()
             };
-            let mut viewer = Viewer::new(Arc::clone(&doc), &config);
+            let mut viewer = viewer_for_render(&doc, &config);
             let (tx, rx) = mpsc::channel();
             let graphics = GraphicsContext::headless_for_protocol(protocol);
             let mut engine = RenderEngine::new(1, graphics, Arc::new(ChannelSink(tx)), &viewer);
@@ -1040,7 +1053,7 @@ mod tests {
 
         let doc = doc_from_text_pages(&["P1", "P2", "P3", "P4", "P5", "P6"]);
         let doc_epoch = doc.epoch();
-        let mut viewer = Viewer::new(Arc::clone(&doc), &AppConfig::default());
+        let mut viewer = viewer_for_render(&doc, &AppConfig::default());
         let (tx, rx) = mpsc::channel();
         let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
         let sink = Arc::new(PausingSink {
@@ -1112,7 +1125,7 @@ mod tests {
 
         let doc = doc_from_text_pages(&["LeftPage", "RightPage", "Empty"]);
         let doc_epoch = doc.epoch();
-        let mut viewer = Viewer::new(Arc::clone(&doc), &AppConfig::default());
+        let mut viewer = viewer_for_render(&doc, &AppConfig::default());
         viewer.viewport.layout = LayoutMode::Spread;
         viewer.viewport.zoom = 2.5;
         viewer.viewport.pan.cells_x = 12;

@@ -21,8 +21,7 @@ use crate::metrics::{PerfStats, RedrawReason};
 use crate::pdf::PdfDocument;
 use crate::render::RenderEngine;
 use crate::render::pool::{EncodeComplete, RasterComplete, RenderWorkerSink};
-use crate::search::SearchEvent;
-use crate::search::worker::{SearchEventSink, SearchWorker};
+use crate::search::{Search, SearchEvent, SearchEventSink};
 use crate::terminal::{GraphicsContext, InteractiveTerminal, TerminalSurface};
 #[cfg(any(test, feature = "dev-tools"))]
 use crate::terminal::{HeadlessTerminal, HeadlessTerminalHandle};
@@ -383,14 +382,13 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
     let (tx, mut rx) = unbounded_channel::<RuntimeEvent>();
     let sink = Arc::new(RuntimeSink { tx: tx.clone() });
 
-    let mut viewer = Viewer::new(Arc::clone(&doc), &config);
+    let search = Search::new(Arc::clone(&doc), sink.clone());
+    let mut viewer = Viewer::new(Arc::clone(&doc), &config, search);
     let mut resolver = SequenceResolver::new(config.keymap.clone(), config.sequence_timeout);
-    let mut render = RenderEngine::new(config.worker_threads, graphics, sink.clone(), &viewer);
+    let mut render = RenderEngine::new(config.worker_threads, graphics, sink, &viewer);
     if collect_metrics {
         render.perf.enable_sample_collection();
     }
-    let mut search_worker = SearchWorker::spawn(sink);
-    search_worker.prewarm(Arc::clone(&doc));
 
     let _input_task = interactive_io.then(|| spawn_input_task(tx.clone()));
     let _watcher = if interactive_io && config.watch_enabled {
@@ -492,7 +490,7 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
                 && !dirty
                 && rx.is_empty()
                 && !reload.is_busy()
-                && !viewer.search.is_in_progress(),
+                && !viewer.search_state().is_in_progress(),
         };
         #[cfg(not(any(test, feature = "dev-tools")))]
         let obs = RuntimeObservation;
@@ -548,12 +546,7 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
                         if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
                     {
                         last_input_at = Some(Instant::now());
-                        let effects = viewer.handle_key_event(
-                            key,
-                            &mut resolver,
-                            layout.viewer,
-                            Some(&mut search_worker),
-                        );
+                        let effects = viewer.handle_key_event(key, &mut resolver, layout.viewer);
                         if apply_effects(
                             effects,
                             &mut dirty,
@@ -581,12 +574,7 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
                 }
                 #[cfg(any(test, feature = "dev-tools"))]
                 RuntimeEvent::Action(action) => {
-                    let effects = viewer.apply(
-                        action,
-                        resolver.keymap(),
-                        layout.viewer,
-                        Some(&mut search_worker),
-                    );
+                    let effects = viewer.apply(action, resolver.keymap(), layout.viewer);
                     resolver.reconcile(&viewer.key_context());
                     if apply_effects(
                         effects,
@@ -627,11 +615,7 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
                             reload.on_success();
                             let old_epoch = viewer.doc.epoch();
                             viewer.clear_reload_notices();
-                            viewer.on_document_reloaded(
-                                new_doc,
-                                resolver.keymap(),
-                                Some(&mut search_worker),
-                            );
+                            viewer.on_document_reloaded(new_doc, resolver.keymap());
                             render.on_document_reloaded(old_epoch, &viewer);
                             dirty = true;
                             render.perf.record_redraw(RedrawReason::StateChanged);
@@ -682,12 +666,8 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
                 render.perf.record_redraw(RedrawReason::Timer);
             }
             TimeoutResolution::Dispatch(cmd) => {
-                let mut effects = viewer.apply(
-                    Action::Command(cmd),
-                    resolver.keymap(),
-                    layout.viewer,
-                    Some(&mut search_worker),
-                );
+                let mut effects =
+                    viewer.apply(Action::Command(cmd), resolver.keymap(), layout.viewer);
                 resolver.reconcile(&viewer.key_context());
                 effects.redraw = true;
                 if apply_effects(

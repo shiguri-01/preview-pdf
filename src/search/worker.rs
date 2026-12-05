@@ -71,8 +71,8 @@ impl SearchWorker {
         job_id
     }
 
-    pub fn cancel(&mut self) -> u64 {
-        self.active_job_id.fetch_add(1, Ordering::AcqRel) + 1
+    pub fn cancel(&mut self) {
+        self.active_job_id.fetch_add(1, Ordering::AcqRel);
     }
 
     pub fn prewarm(&mut self, doc: Arc<PdfDocument>) {

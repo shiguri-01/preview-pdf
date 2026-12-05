@@ -15,8 +15,7 @@ use crate::palette::{
     InputHistory, PaletteReadView, PaletteSession, PaletteSubmitEffect, PaletteView,
 };
 use crate::pdf::{DocEpoch, PdfDocument};
-use crate::search::worker::SearchWorker;
-use crate::search::{SearchEvent, SearchNotice, SearchState};
+use crate::search::{Search, SearchEvent, SearchNotice, SearchState};
 use crate::viewport::{
     LayoutMode, PageIndex, PanOffset, ViewportState, next_zoom_step, prev_zoom_step,
 };
@@ -101,7 +100,7 @@ pub struct Viewer {
     pub doc: Arc<PdfDocument>,
     pub viewport: ViewportState,
     pub overlay: Overlay,
-    pub search: SearchState,
+    search: Search,
     pub history: JumpHistory,
     pub outline: OutlineCache,
     pub notice: Option<Notice>,
@@ -111,7 +110,7 @@ pub struct Viewer {
 }
 
 impl Viewer {
-    pub fn new(doc: Arc<PdfDocument>, config: &AppConfig) -> Self {
+    pub fn new(doc: Arc<PdfDocument>, config: &AppConfig, search: Search) -> Self {
         let mut viewport = ViewportState {
             page: config.initial_page,
             layout: config.initial_layout,
@@ -126,7 +125,7 @@ impl Viewer {
             doc,
             viewport,
             overlay: Overlay::None,
-            search: SearchState::default(),
+            search,
             history: JumpHistory::default(),
             outline: OutlineCache::default(),
             notice: None,
@@ -134,6 +133,10 @@ impl Viewer {
             view_revision: 1,
             palette_data_revision: 1,
         }
+    }
+
+    pub fn search_state(&self) -> &SearchState {
+        self.search.state()
     }
 
     #[cfg(any(test, feature = "dev-tools"))]
@@ -160,7 +163,7 @@ impl Viewer {
         };
         KeyContext {
             surface,
-            search_active: self.search.is_active(),
+            search_active: self.search_state().is_active(),
             palette_input_empty,
         }
     }
@@ -188,7 +191,7 @@ impl Viewer {
     pub fn status_right_segment(&self, resolver: &SequenceResolver) -> Option<String> {
         resolver
             .pending_status()
-            .or_else(|| self.search.status_bar_segment())
+            .or_else(|| self.search_state().status_bar_segment())
     }
 
     pub fn set_notice(&mut self, kind: NoticeKind, level: NoticeLevel, message: impl Into<String>) {
@@ -266,7 +269,7 @@ impl Viewer {
         PaletteReadView {
             page_count: self.doc.page_count(),
             viewport: &self.viewport,
-            search: &self.search,
+            search: self.search_state(),
             history: &self.history,
             outline: &self.outline,
             keymap,
@@ -284,7 +287,7 @@ impl Viewer {
         let read_view = PaletteReadView {
             page_count: self.doc.page_count(),
             viewport: &self.viewport,
-            search: &self.search,
+            search: self.search.state(),
             history: &self.history,
             outline: &self.outline,
             keymap,
@@ -310,18 +313,12 @@ impl Viewer {
         key: KeyEvent,
         resolver: &mut SequenceResolver,
         viewer_area: Rect,
-        search_worker: Option<&mut SearchWorker>,
     ) -> ViewerEffects {
         let ctx = self.key_context();
         let had_pending = resolver.has_pending();
         match resolver.handle_key(key, &ctx) {
             KeyResolution::Dispatch(cmd) => {
-                let mut effects = self.apply(
-                    Action::Command(cmd),
-                    resolver.keymap(),
-                    viewer_area,
-                    search_worker,
-                );
+                let mut effects = self.apply(Action::Command(cmd), resolver.keymap(), viewer_area);
                 let next_ctx = self.key_context();
                 resolver.reconcile(&next_ctx);
                 effects.redraw |= had_pending;
@@ -344,12 +341,13 @@ impl Viewer {
 
     pub fn handle_search_event(&mut self, event: SearchEvent, keymap: &Keymap) -> bool {
         let (changed, notice) = self.search.handle_event(event);
-        let cleared_progress =
-            if !self.search.is_in_progress() || !self.search.palette_entries().is_empty() {
-                self.clear_search_progress_notice()
-            } else {
-                false
-            };
+        let cleared_progress = if !self.search_state().is_in_progress()
+            || !self.search_state().palette_entries().is_empty()
+        {
+            self.clear_search_progress_notice()
+        } else {
+            false
+        };
         match notice {
             SearchNotice::None => {}
             SearchNotice::Searching => {
@@ -381,12 +379,7 @@ impl Viewer {
         changed || cleared_progress
     }
 
-    pub fn on_document_reloaded(
-        &mut self,
-        new_doc: Arc<PdfDocument>,
-        keymap: &Keymap,
-        search_worker: Option<&mut SearchWorker>,
-    ) {
+    pub fn on_document_reloaded(&mut self, new_doc: Arc<PdfDocument>, keymap: &Keymap) {
         let old_epoch = self.doc.epoch();
         self.doc = Arc::clone(&new_doc);
         self.viewport.normalize_current_page(self.doc.page_count());
@@ -394,25 +387,18 @@ impl Viewer {
         self.history.clear();
         self.outline.clear();
         self.clear_notice();
-        self.search
-            .on_document_reloaded(search_worker, old_epoch, new_doc);
+        self.search.on_document_reloaded(old_epoch, new_doc);
         self.view_revision += 1;
         self.palette_data_revision += 1;
         self.sync_overlay(keymap);
     }
 
-    pub fn apply(
-        &mut self,
-        action: Action,
-        keymap: &Keymap,
-        viewer_area: Rect,
-        mut search_worker: Option<&mut SearchWorker>,
-    ) -> ViewerEffects {
+    pub fn apply(&mut self, action: Action, keymap: &Keymap, viewer_area: Rect) -> ViewerEffects {
         let mut effects = ViewerEffects::NONE;
         let mut next = Some(action);
 
         while let Some(current) = next.take() {
-            match self.apply_single(current, keymap, viewer_area, search_worker.as_deref_mut()) {
+            match self.apply_single(current, keymap, viewer_area) {
                 Ok((step_effects, follow_up)) => {
                     effects.merge(step_effects);
                     next = follow_up;
@@ -442,20 +428,18 @@ impl Viewer {
         action: Action,
         keymap: &Keymap,
         viewer_area: Rect,
-        search_worker: Option<&mut SearchWorker>,
     ) -> AppResult<(ViewerEffects, Option<Action>)> {
         match action {
             Action::SubmitSearch { query, matcher } => {
                 self.clear_notice();
-                self.search
-                    .submit(search_worker, Arc::clone(&self.doc), query, matcher);
+                self.search.submit(Arc::clone(&self.doc), query, matcher);
                 self.palette_data_revision += 1;
                 Ok((ViewerEffects::REDRAW, None))
             }
             Action::JumpSearchResult { page } => {
                 let cleared = self.clear_notice();
                 let selected_changed = self.search.select_page(page);
-                let query = self.search.query().to_string();
+                let query = self.search_state().query().to_string();
                 let changed = self.navigate_to(page, NavCause::Search { query });
                 Ok((
                     ViewerEffects::redraw_if(changed || selected_changed || cleared),
@@ -475,7 +459,7 @@ impl Viewer {
                 let changed = self.navigate_to(page, NavCause::Outline { title });
                 Ok((ViewerEffects::redraw_if(changed || cleared), None))
             }
-            Action::Command(cmd) => self.apply_command(cmd, keymap, viewer_area, search_worker),
+            Action::Command(cmd) => self.apply_command(cmd, keymap, viewer_area),
         }
     }
 
@@ -493,9 +477,8 @@ impl Viewer {
         cmd: BoundCommand,
         keymap: &Keymap,
         viewer_area: Rect,
-        search_worker: Option<&mut SearchWorker>,
     ) -> AppResult<(ViewerEffects, Option<Action>)> {
-        if cmd.spec().requires_search && !self.search.is_active() {
+        if cmd.spec().requires_search && !self.search_state().is_active() {
             return Err(AppError::invalid_argument(format!(
                 "{} requires an active search",
                 cmd.spec().name
@@ -713,8 +696,8 @@ impl Viewer {
                 Ok((ViewerEffects::NONE, None))
             }
             BoundCommand::OpenSearch => {
-                let initial_input = self.search.query().to_string();
-                let initial_matcher = Some(self.search.matcher());
+                let initial_input = self.search_state().query().to_string();
+                let initial_matcher = Some(self.search_state().matcher());
                 self.open_palette(
                     PaletteKind::Search,
                     PaletteOpenOptions {
@@ -738,7 +721,7 @@ impl Viewer {
                 let visible = self.viewport.visible_pages(self.doc.page_count());
                 match self.search.step_hit(forward, visible) {
                     Ok(page) => {
-                        let query = self.search.query().to_string();
+                        let query = self.search_state().query().to_string();
                         self.navigate_to(page, NavCause::Search { query });
                         self.clear_notice();
                         Ok((ViewerEffects::REDRAW, None))
@@ -758,7 +741,7 @@ impl Viewer {
                 }
             }
             BoundCommand::CancelSearch => {
-                let canceled = self.search.cancel(search_worker);
+                let canceled = self.search.cancel();
                 let cleared = self.clear_notice();
                 self.palette_data_revision += 1;
                 Ok((ViewerEffects::redraw_if(canceled || cleared), None))
@@ -798,7 +781,7 @@ impl Viewer {
         options: PaletteOpenOptions,
         keymap: &Keymap,
     ) -> AppResult<()> {
-        if kind == PaletteKind::SearchResults && !self.search.is_active() {
+        if kind == PaletteKind::SearchResults && !self.search_state().is_active() {
             return Err(AppError::invalid_argument(format!(
                 "{} requires an active search",
                 CommandId::OpenSearchResults.spec().name

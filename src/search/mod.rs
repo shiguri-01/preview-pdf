@@ -1,7 +1,7 @@
 pub mod highlight;
 pub mod matcher;
 pub mod state;
-pub mod worker;
+mod worker;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SearchMatcherKind {
@@ -11,4 +11,5 @@ pub enum SearchMatcherKind {
 }
 
 pub use highlight::PageHighlight;
-pub use state::{SearchEvent, SearchNotice, SearchState};
+pub use state::{Search, SearchEvent, SearchNotice, SearchState};
+pub use worker::SearchEventSink;

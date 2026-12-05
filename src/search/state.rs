@@ -5,7 +5,7 @@ use crate::viewport::{PageIndex, VisiblePages};
 
 use super::SearchMatcherKind;
 use super::highlight::{HighlightSpan, HighlightStyle, PageHighlight};
-use super::worker::SearchWorker;
+use super::worker::{SearchEventSink, SearchWorker};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchOccurrence {
@@ -63,8 +63,7 @@ pub enum SearchNotice {
 pub struct SearchState {
     query: String,
     matcher: SearchMatcherKind,
-    active_doc_epoch: Option<DocEpoch>,
-    active_job_id: u64,
+    active_job: Option<(DocEpoch, u64)>,
     in_progress: bool,
     hit_pages_progress: usize,
     hits: Vec<SearchPageHit>,
@@ -72,6 +71,87 @@ pub struct SearchState {
     current_hit: Option<usize>,
     warned_highlight_unavailable: bool,
     warned_page_skipped: bool,
+}
+
+pub struct Search {
+    state: SearchState,
+    worker: SearchWorker,
+}
+
+impl Search {
+    pub fn new(doc: Arc<PdfDocument>, sink: Arc<dyn SearchEventSink>) -> Self {
+        let mut worker = SearchWorker::spawn(sink);
+        worker.prewarm(doc);
+        Self {
+            state: SearchState::default(),
+            worker,
+        }
+    }
+
+    pub fn state(&self) -> &SearchState {
+        &self.state
+    }
+
+    pub fn submit(&mut self, doc: Arc<PdfDocument>, query: String, matcher: SearchMatcherKind) {
+        let query = query.trim();
+        if query.is_empty() {
+            self.cancel();
+            return;
+        }
+        let epoch = doc.epoch();
+        let job_id = self.worker.submit(doc, query, matcher);
+        self.state = SearchState {
+            query: query.to_string(),
+            matcher,
+            active_job: Some((epoch, job_id)),
+            in_progress: true,
+            ..SearchState::default()
+        };
+    }
+
+    pub fn cancel(&mut self) -> bool {
+        let was_active = self.state.is_active();
+        self.worker.cancel();
+        self.state = SearchState {
+            matcher: self.state.matcher,
+            ..SearchState::default()
+        };
+        was_active
+    }
+
+    pub fn on_document_reloaded(&mut self, old_epoch: DocEpoch, new_doc: Arc<PdfDocument>) {
+        if self.state.is_active() {
+            self.submit(
+                Arc::clone(&new_doc),
+                self.state.query.clone(),
+                self.state.matcher,
+            );
+        } else {
+            self.cancel();
+        }
+        self.worker.evict_doc(old_epoch);
+        self.worker.prewarm(new_doc);
+    }
+
+    pub fn handle_event(&mut self, event: SearchEvent) -> (bool, SearchNotice) {
+        self.state.handle_event(event)
+    }
+
+    pub fn clear_current_hit(&mut self) {
+        self.state.clear_current_hit();
+    }
+
+    pub fn select_page(&mut self, page: PageIndex) -> bool {
+        self.state.select_page(page)
+    }
+
+    pub fn step_hit(
+        &mut self,
+        forward: bool,
+        visible: VisiblePages,
+    ) -> Result<PageIndex, SearchNotice> {
+        self.state.step_hit(forward, visible)
+    }
 }
 
 impl SearchState {
@@ -83,7 +163,7 @@ impl SearchState {
         self.in_progress
     }
 
-    pub fn clear_current_hit(&mut self) {
+    fn clear_current_hit(&mut self) {
         self.current_hit = None;
     }
 
@@ -118,78 +198,7 @@ impl SearchState {
         Some(format!("SEARCH {} hits", self.hit_pages_progress))
     }
 
-    pub fn submit(
-        &mut self,
-        worker: Option<&mut SearchWorker>,
-        doc: Arc<PdfDocument>,
-        query: String,
-        matcher: SearchMatcherKind,
-    ) {
-        let trimmed = query.trim().to_string();
-        if trimmed.is_empty() {
-            self.cancel(worker);
-            return;
-        }
-
-        self.query = trimmed.clone();
-        self.matcher = matcher;
-        self.active_doc_epoch = Some(doc.epoch());
-        self.hit_pages_progress = 0;
-        self.hits.clear();
-        self.palette_entries.clear();
-        self.current_hit = None;
-        self.in_progress = worker.is_some();
-        self.warned_highlight_unavailable = false;
-        self.warned_page_skipped = false;
-
-        if let Some(worker) = worker {
-            self.active_job_id = worker.submit(doc, trimmed, matcher);
-        }
-    }
-
-    pub fn cancel(&mut self, worker: Option<&mut SearchWorker>) -> bool {
-        let was_active = self.is_active();
-        if let Some(worker) = worker {
-            self.active_job_id = worker.cancel();
-        }
-        self.query.clear();
-        self.active_doc_epoch = None;
-        self.in_progress = false;
-        self.hit_pages_progress = 0;
-        self.hits.clear();
-        self.palette_entries.clear();
-        self.current_hit = None;
-        self.warned_highlight_unavailable = false;
-        self.warned_page_skipped = false;
-        was_active
-    }
-
-    pub fn on_document_reloaded(
-        &mut self,
-        worker: Option<&mut SearchWorker>,
-        old_epoch: DocEpoch,
-        new_doc: Arc<PdfDocument>,
-    ) {
-        let active_query = self.is_active().then(|| (self.query.clone(), self.matcher));
-        if let Some(worker) = worker {
-            if let Some((query, matcher)) = active_query {
-                self.submit(Some(worker), Arc::clone(&new_doc), query, matcher);
-            } else {
-                self.active_job_id = worker.cancel();
-                self.active_doc_epoch = Some(new_doc.epoch());
-            }
-            worker.evict_doc(old_epoch);
-            worker.prewarm(new_doc);
-        } else if let Some((query, matcher)) = active_query {
-            self.submit(None, new_doc, query, matcher);
-        }
-    }
-
-    pub fn handle_event(&mut self, event: SearchEvent) -> (bool, SearchNotice) {
-        if self.query.is_empty() {
-            return (false, SearchNotice::None);
-        }
-
+    fn handle_event(&mut self, event: SearchEvent) -> (bool, SearchNotice) {
         match event {
             SearchEvent::Progress {
                 doc_epoch,
@@ -252,7 +261,7 @@ impl SearchState {
         }
     }
 
-    pub fn step_hit(
+    fn step_hit(
         &mut self,
         forward: bool,
         visible: VisiblePages,
@@ -295,7 +304,7 @@ impl SearchState {
         Ok(self.hits[next_idx].page)
     }
 
-    pub fn select_page(&mut self, page: PageIndex) -> bool {
+    fn select_page(&mut self, page: PageIndex) -> bool {
         let next = self.hits.iter().position(|hit| hit.page == page);
         let changed = self.current_hit != next;
         self.current_hit = next;
@@ -320,7 +329,7 @@ impl SearchState {
     }
 
     fn is_current(&self, doc_epoch: DocEpoch, job_id: u64) -> bool {
-        self.active_doc_epoch == Some(doc_epoch) && self.active_job_id == job_id
+        self.active_job == Some((doc_epoch, job_id))
     }
 }
 
@@ -348,11 +357,11 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use crate::pdf::test_support::doc_from_text_pages;
+    use crate::search::SearchEventSink;
     use crate::search::SearchMatcherKind;
-    use crate::search::worker::{SearchEventSink, SearchWorker};
     use crate::viewport::PageIndex;
 
-    use super::{SearchEvent, SearchState};
+    use super::{Search, SearchEvent, SearchState};
 
     struct VecSink(Arc<Mutex<Vec<SearchEvent>>>);
 
@@ -363,14 +372,12 @@ mod tests {
     }
 
     #[test]
-    fn one_pass_search_produces_hits_highlights_and_evicts_old_epoch_on_reload() {
+    fn search_reports_hits_and_highlights_and_reruns_on_reload() {
         let events = Arc::new(Mutex::new(Vec::new()));
-        let mut worker = SearchWorker::spawn(Arc::new(VecSink(Arc::clone(&events))));
         let doc1 = doc_from_text_pages(&["alpha target", "filler", "omega target"]);
-        let mut state = SearchState::default();
+        let mut search = Search::new(Arc::clone(&doc1), Arc::new(VecSink(Arc::clone(&events))));
 
-        state.submit(
-            Some(&mut worker),
+        search.submit(
             Arc::clone(&doc1),
             "target".to_string(),
             SearchMatcherKind::ContainsInsensitive,
@@ -380,8 +387,8 @@ mod tests {
             let drained: Vec<SearchEvent> = events.lock().expect("lock").drain(..).collect();
             let mut finished = false;
             for ev in drained {
-                let (_, _) = state.handle_event(ev);
-                if !state.is_in_progress() {
+                let (_, _) = search.handle_event(ev);
+                if !search.state().is_in_progress() {
                     finished = true;
                     break;
                 }
@@ -392,6 +399,7 @@ mod tests {
             std::thread::yield_now();
         };
         assert!(completed);
+        let state = search.state();
         assert_eq!(state.palette_entries().len(), 2);
         assert_eq!(state.status_bar_segment().as_deref(), Some("SEARCH 2 hits"));
         assert!(state.highlight_for_page(PageIndex(0)).is_some());
@@ -399,15 +407,15 @@ mod tests {
         assert!(state.highlight_for_page(PageIndex(2)).is_some());
 
         let doc2 = doc_from_text_pages(&["only one target"]);
-        state.on_document_reloaded(Some(&mut worker), doc1.epoch(), doc2);
-        assert!(state.is_active());
+        search.on_document_reloaded(doc1.epoch(), doc2);
+        assert!(search.state().is_active());
 
         let reloaded_completed = loop {
             let drained: Vec<SearchEvent> = events.lock().expect("lock").drain(..).collect();
             let mut finished = false;
             for ev in drained {
-                let (_, _) = state.handle_event(ev);
-                if !state.is_in_progress() {
+                let (_, _) = search.handle_event(ev);
+                if !search.state().is_in_progress() {
                     finished = true;
                     break;
                 }
@@ -418,8 +426,13 @@ mod tests {
             std::thread::yield_now();
         };
         assert!(reloaded_completed);
+        let state = search.state();
         assert_eq!(state.palette_entries().len(), 1);
         assert_eq!(state.status_bar_segment().as_deref(), Some("SEARCH 1 hits"));
+
+        assert!(search.cancel());
+        assert!(!search.state().is_active());
+        assert!(search.state().palette_entries().is_empty());
     }
 
     #[test]
@@ -429,15 +442,12 @@ mod tests {
 
         let doc = doc_from_text_pages(&["hit p1", "filler", "hit p3", "hit p4"]);
         let epoch = doc.epoch();
-        let mut state = SearchState::default();
-        state.submit(
-            None,
-            doc,
-            "hit".to_string(),
-            SearchMatcherKind::ContainsInsensitive,
-        );
-        state.in_progress = true;
-        state.active_job_id = 7;
+        let mut state = SearchState {
+            query: "hit".to_string(),
+            active_job: Some((epoch, 7)),
+            in_progress: true,
+            ..SearchState::default()
+        };
 
         let hit0 = SearchPageHit {
             page: PageIndex(0),

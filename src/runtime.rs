@@ -415,7 +415,17 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
         let interactive_window =
             last_input_at.is_some_and(|at| at.elapsed() < config.prefetch_pause_after_input);
 
-        let prepared = render.prepare_and_dispatch(&mut viewer, layout.viewer, interactive_window);
+        let prepared = render.prepare_and_dispatch(&viewer, layout.viewer, interactive_window);
+        if viewer.reconcile_render(
+            prepared.scene.effective_pan,
+            prepared.all_ready,
+            prepared
+                .failure
+                .as_ref()
+                .map(|f| (f.epoch, f.page, f.message.as_str())),
+        ) {
+            dirty = true;
+        }
         if viewer.sync_overlay(resolver.keymap()) {
             dirty = true;
         }

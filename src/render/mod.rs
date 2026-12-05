@@ -14,8 +14,8 @@ use crate::metrics::PerfStats;
 use crate::pdf::DocEpoch;
 use crate::terminal::{DrawSlotParams, GraphicsBlitter, GraphicsContext};
 use crate::ui::{draw_error_overlay, draw_loading_overlay};
-use crate::viewer::{NoticeKind, NoticeLevel, Viewer};
-use crate::viewport::PageIndex;
+use crate::viewer::Viewer;
+use crate::viewport::{PageIndex, PanOffset};
 
 use cache::{L1RasterCache, L2EncodeCache, L2Entry, RasterEntry, RasterKey, SlotEncodeKey};
 use pool::{
@@ -90,12 +90,19 @@ struct PrefetchStep {
     class: WorkClass,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderFailure {
+    pub epoch: DocEpoch,
+    pub page: PageIndex,
+    pub message: String,
+}
+
 pub struct PreparedScene {
     pub scene: RenderScene,
-    #[cfg(any(test, feature = "dev-tools"))]
     pub all_ready: bool,
     pub any_pending: bool,
     pub any_failed: bool,
+    pub failure: Option<RenderFailure>,
 }
 
 pub struct RenderEngine {
@@ -232,7 +239,7 @@ impl RenderEngine {
 
     pub fn prepare_and_dispatch(
         &mut self,
-        viewer: &mut Viewer,
+        viewer: &Viewer,
         viewer_area: Rect,
         interactive: bool,
     ) -> PreparedScene {
@@ -259,12 +266,11 @@ impl RenderEngine {
                 _ => None,
             },
         );
-        // Always persist clamped pan back into ViewportState so overshoot never accumulates.
-        viewer.viewport.pan = scene.effective_pan;
 
         let mut all_ready = true;
         let mut any_pending = false;
         let mut any_failed = false;
+        let mut failure: Option<RenderFailure> = None;
 
         for slot_opt in scene.slots.as_slice() {
             let Some(slot) = slot_opt else {
@@ -304,15 +310,12 @@ impl RenderEngine {
                 }
                 Some(RasterEntry::Failed(msg)) => {
                     any_failed = true;
-                    if viewer.notice.is_none() {
-                        viewer.set_notice(
-                            NoticeKind::RenderError {
-                                epoch: viewer.doc.epoch(),
-                                page: slot.page,
-                            },
-                            NoticeLevel::Error,
-                            format!("Could not render page {}: {msg}", slot.page.display()),
-                        );
+                    if failure.is_none() {
+                        failure = Some(RenderFailure {
+                            epoch: viewer.doc.epoch(),
+                            page: slot.page,
+                            message: msg.to_string(),
+                        });
                     }
                 }
                 None => {
@@ -333,12 +336,8 @@ impl RenderEngine {
             }
         }
 
-        if all_ready && !any_failed {
-            viewer.clear_render_notices();
-        }
-
         if all_ready && !interactive && self.prefetch_due {
-            self.dispatch_prefetch_batch(viewer, viewer_area);
+            self.dispatch_prefetch_batch(viewer, viewer_area, scene.effective_pan);
         }
 
         self.perf.set_l1_hit_rate(self.l1.hit_rate());
@@ -348,10 +347,10 @@ impl RenderEngine {
 
         PreparedScene {
             scene,
-            #[cfg(any(test, feature = "dev-tools"))]
             all_ready,
             any_pending,
             any_failed,
+            failure,
         }
     }
 
@@ -604,7 +603,12 @@ impl RenderEngine {
         }
     }
 
-    fn dispatch_prefetch_batch(&mut self, viewer: &Viewer, viewer_area: Rect) {
+    fn dispatch_prefetch_batch(
+        &mut self,
+        viewer: &Viewer,
+        viewer_area: Rect,
+        effective_pan: PanOffset,
+    ) {
         let cell_px = self.graphics.cell_px();
         let max_scale = self.graphics.max_base_render_scale();
         let mut dispatched = 0usize;
@@ -622,7 +626,7 @@ impl RenderEngine {
                     cell_px,
                     max_base_render_scale: max_scale,
                     search: &viewer.search,
-                    pan: viewer.viewport.pan,
+                    pan: effective_pan,
                 },
                 &mut |rkey| match self.l1.peek(&rkey) {
                     Some(RasterEntry::Ready(frame)) => Some((frame.width, frame.height)),
@@ -786,7 +790,7 @@ mod tests {
 
     fn prepare_ready_scene(
         engine: &mut RenderEngine,
-        viewer: &mut Viewer,
+        viewer: &Viewer,
         viewer_area: Rect,
         rx: &mpsc::Receiver<WorkerMsg>,
     ) -> PreparedScene {
@@ -819,13 +823,13 @@ mod tests {
         ] {
             let doc = doc_from_text_pages(&["Hello PDF"]);
             let doc_epoch = doc.epoch();
-            let mut viewer = Viewer::new(Arc::clone(&doc), &AppConfig::default());
+            let viewer = Viewer::new(Arc::clone(&doc), &AppConfig::default());
             let (tx, rx) = mpsc::channel();
             let graphics = GraphicsContext::headless_for_protocol(protocol);
             let mut engine = RenderEngine::new(1, graphics, Arc::new(ChannelSink(tx)), &viewer);
 
             let viewer_area = Rect::new(0, 0, 100, 29);
-            let prepared = prepare_ready_scene(&mut engine, &mut viewer, viewer_area, &rx);
+            let prepared = prepare_ready_scene(&mut engine, &viewer, viewer_area, &rx);
 
             let mut terminal =
                 Terminal::new(RecordingBackend::new(100, 30)).expect("test terminal init");
@@ -905,7 +909,7 @@ mod tests {
             let mut engine = RenderEngine::new(1, graphics, Arc::new(ChannelSink(tx)), &viewer);
 
             let viewer_area = Rect::new(0, 0, 100, 29);
-            let spread_paired = prepare_ready_scene(&mut engine, &mut viewer, viewer_area, &rx);
+            let spread_paired = prepare_ready_scene(&mut engine, &viewer, viewer_area, &rx);
             assert_eq!(spread_paired.scene.slots.len(), 2);
 
             let mut terminal =
@@ -939,7 +943,7 @@ mod tests {
 
             // Frame 2: advance to odd trailing page (page 3) so right spread slot is vacated.
             viewer.viewport.page = PageIndex::new(2);
-            let spread_odd_tail = prepare_ready_scene(&mut engine, &mut viewer, viewer_area, &rx);
+            let spread_odd_tail = prepare_ready_scene(&mut engine, &viewer, viewer_area, &rx);
             assert_eq!(spread_odd_tail.scene.slots.len(), 1);
             terminal
                 .draw(|f| {
@@ -962,7 +966,7 @@ mod tests {
 
             // Frame 3: return to 2-page spread, then Frame 4: switch to centered Single layout.
             viewer.viewport.page = PageIndex::new(0);
-            let spread_again = prepare_ready_scene(&mut engine, &mut viewer, viewer_area, &rx);
+            let spread_again = prepare_ready_scene(&mut engine, &viewer, viewer_area, &rx);
             assert_eq!(spread_again.scene.slots.len(), 2);
             terminal
                 .draw(|f| {
@@ -971,7 +975,7 @@ mod tests {
                 .expect("frame 3");
 
             viewer.viewport.layout = LayoutMode::Single;
-            let single_scene = prepare_ready_scene(&mut engine, &mut viewer, viewer_area, &rx);
+            let single_scene = prepare_ready_scene(&mut engine, &viewer, viewer_area, &rx);
             assert_eq!(single_scene.scene.slots.len(), 1);
             terminal
                 .draw(|f| {
@@ -1049,13 +1053,13 @@ mod tests {
         let viewer_area = Rect::new(0, 0, 80, 24);
 
         // Render page 0, step 0 -> 1 -> 2 so streak >= 2 queues directional leads for pages 3, 4, 5.
-        let _ = prepare_ready_scene(&mut engine, &mut viewer, viewer_area, &rx);
+        let _ = prepare_ready_scene(&mut engine, &viewer, viewer_area, &rx);
         viewer.viewport.page = PageIndex::new(1);
         viewer.view_revision += 1;
-        let _ = prepare_ready_scene(&mut engine, &mut viewer, viewer_area, &rx);
+        let _ = prepare_ready_scene(&mut engine, &viewer, viewer_area, &rx);
         viewer.viewport.page = PageIndex::new(2);
         viewer.view_revision += 1;
-        let _ = prepare_ready_scene(&mut engine, &mut viewer, viewer_area, &rx);
+        let _ = prepare_ready_scene(&mut engine, &viewer, viewer_area, &rx);
 
         // Wait until the single raster worker pops page 3 (leaving pages 4 & 5 queued in raster_pool).
         {
@@ -1069,7 +1073,7 @@ mod tests {
         // Jump back to page 0 while directional leads for pages 4 & 5 are still queued.
         viewer.viewport.page = PageIndex::new(0);
         viewer.view_revision += 1;
-        let _ = engine.prepare_and_dispatch(&mut viewer, viewer_area, false);
+        let _ = engine.prepare_and_dispatch(&viewer, viewer_area, false);
 
         // Unblock page 3 and drain all remaining queued work from workers.
         {
@@ -1098,7 +1102,7 @@ mod tests {
         // Visiting previously-pruned page 4 must dispatch and complete rendering.
         viewer.viewport.page = PageIndex::new(4);
         viewer.view_revision += 1;
-        let page4 = prepare_ready_scene(&mut engine, &mut viewer, viewer_area, &rx);
+        let page4 = prepare_ready_scene(&mut engine, &viewer, viewer_area, &rx);
         assert!(page4.all_ready);
     }
 
@@ -1118,7 +1122,7 @@ mod tests {
         let mut engine = RenderEngine::new(1, graphics, Arc::new(ChannelSink(tx)), &viewer);
         let viewer_area = Rect::new(0, 0, 80, 24);
 
-        let prepared = prepare_ready_scene(&mut engine, &mut viewer, viewer_area, &rx);
+        let prepared = prepare_ready_scene(&mut engine, &viewer, viewer_area, &rx);
         assert_eq!(prepared.scene.slots.len(), 2);
         let slot1_old_rect = prepared.scene.slots.as_slice()[1]
             .expect("slot 1 in frame 1")
@@ -1132,7 +1136,7 @@ mod tests {
         // Pan left so slot 0 expands into columns previously occupied by slot 1.
         viewer.viewport.pan.cells_x = 2;
         viewer.view_revision += 1;
-        let panned = prepare_ready_scene(&mut engine, &mut viewer, viewer_area, &rx);
+        let panned = prepare_ready_scene(&mut engine, &viewer, viewer_area, &rx);
         terminal
             .draw(|f| engine.draw_scene(f, viewer_area, doc_epoch, &panned, false))
             .expect("frame 2");
@@ -1160,7 +1164,7 @@ mod tests {
         viewer.viewport.layout = LayoutMode::Single;
         viewer.viewport.zoom = 1.0;
         viewer.view_revision += 1;
-        let pending = engine.prepare_and_dispatch(&mut viewer, viewer_area, false);
+        let pending = engine.prepare_and_dispatch(&viewer, viewer_area, false);
         assert!(pending.any_pending);
         terminal
             .draw(|f| engine.draw_scene(f, viewer_area, doc_epoch, &pending, false))

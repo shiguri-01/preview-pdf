@@ -203,13 +203,40 @@ impl Viewer {
         self.notice.take().is_some()
     }
 
-    pub fn clear_render_notices(&mut self) {
+    fn clear_render_notices(&mut self) -> bool {
         if self
             .notice
             .as_ref()
             .is_some_and(|n| matches!(n.kind, NoticeKind::RenderError { .. }))
         {
             self.notice = None;
+            return true;
+        }
+        false
+    }
+
+    pub fn reconcile_render(
+        &mut self,
+        effective_pan: PanOffset,
+        all_ready: bool,
+        failure: Option<(DocEpoch, PageIndex, &str)>,
+    ) -> bool {
+        // Always persist clamped pan back into ViewportState so overshoot never accumulates.
+        self.viewport.pan = effective_pan;
+        if let Some((epoch, page, msg)) = failure {
+            if self.notice.is_none() {
+                self.set_notice(
+                    NoticeKind::RenderError { epoch, page },
+                    NoticeLevel::Error,
+                    format!("Could not render page {}: {msg}", page.display()),
+                );
+                return true;
+            }
+            false
+        } else if all_ready {
+            self.clear_render_notices()
+        } else {
+            false
         }
     }
 

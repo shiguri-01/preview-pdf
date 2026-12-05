@@ -12,7 +12,7 @@ use ratatui::widgets::Clear;
 
 use crate::metrics::PerfStats;
 use crate::pdf::DocEpoch;
-use crate::terminal::{DrawSlotParams, GraphicsBlitter, GraphicsContext};
+use crate::terminal::{DrawSlotParams, GraphicsBlitter, GraphicsContext, ImageOcclusion};
 use crate::ui::{draw_error_overlay, draw_loading_overlay};
 use crate::viewer::Viewer;
 use crate::viewport::{PageIndex, PanOffset};
@@ -369,22 +369,9 @@ impl RenderEngine {
     ) {
         if occluded {
             self.blitter.preserve_drawn_slots(frame, viewer_area);
-            self.blitter.image_occluded_last_frame = true;
+            self.blitter.occlusion = ImageOcclusion::ModalOrReset;
             return;
         }
-
-        let force_redraw = self.blitter.image_occluded_last_frame;
-        if force_redraw && viewer_area.width > 0 && viewer_area.height > 0 {
-            frame.render_widget(Clear, viewer_area);
-        }
-        for rect in &prepared.scene.clear_rects {
-            let clipped = rect.intersection(viewer_area);
-            if clipped.width > 0 && clipped.height > 0 {
-                frame.render_widget(Clear, clipped);
-            }
-        }
-        self.blitter
-            .clear_vacated_slots(frame, prepared.scene.slots.len(), viewer_area);
 
         #[derive(Clone, Copy)]
         enum SlotRole {
@@ -421,11 +408,49 @@ impl RenderEngine {
             }
         }
 
+        let any_non_stale = selections
+            .iter()
+            .any(|sel| matches!(sel, Some((_, _, _, SlotRole::Full | SlotRole::Preview))));
+        let will_draw_status_overlay =
+            prepared.any_failed || (prepared.any_pending && !any_non_stale);
+
+        if will_draw_status_overlay {
+            if self.blitter.occlusion == ImageOcclusion::ModalOrReset {
+                if viewer_area.width > 0 && viewer_area.height > 0 {
+                    frame.render_widget(Clear, viewer_area);
+                }
+                self.blitter.clear_drawn_tracking();
+            } else {
+                self.blitter.preserve_drawn_slots(frame, viewer_area);
+            }
+
+            let label = prepared.scene.visible_pages.format_target();
+            if prepared.any_failed {
+                draw_error_overlay(frame, viewer_area, &label);
+            } else {
+                draw_loading_overlay(frame, viewer_area, &label);
+            }
+            self.blitter.occlusion = ImageOcclusion::StatusOverlay;
+            return;
+        }
+
+        let force_redraw = self.blitter.occlusion != ImageOcclusion::None;
+        if force_redraw && viewer_area.width > 0 && viewer_area.height > 0 {
+            frame.render_widget(Clear, viewer_area);
+        }
+        for rect in &prepared.scene.clear_rects {
+            let clipped = rect.intersection(viewer_area);
+            if clipped.width > 0 && clipped.height > 0 {
+                frame.render_widget(Clear, clipped);
+            }
+        }
+        self.blitter
+            .clear_vacated_slots(frame, prepared.scene.slots.len(), viewer_area);
+
         let planned = selections.map(|sel| sel.map(|(k, fit, target, _)| (k, fit, target)));
         self.blitter
             .prepare_slot_clears(frame, viewer_area, force_redraw, planned);
 
-        let mut any_drew = false;
         let mut any_full_drew = false;
         for (slot_idx, selection) in selections.into_iter().enumerate() {
             let Some((key, _, _, role)) = selection else {
@@ -435,12 +460,10 @@ impl RenderEngine {
                 match role {
                     SlotRole::Full => {
                         self.last_ready_slots[slot_idx] = Some(key);
-                        any_drew = true;
                         any_full_drew = true;
                     }
                     SlotRole::Preview => {
                         self.last_ready_slots[slot_idx] = Some(key);
-                        any_drew = true;
                     }
                     SlotRole::Stale => {}
                 }
@@ -450,20 +473,7 @@ impl RenderEngine {
         if any_full_drew {
             self.has_ever_drawn_image = true;
         }
-        self.blitter.image_occluded_last_frame = false;
-
-        if prepared.any_failed {
-            draw_error_overlay(
-                frame,
-                viewer_area,
-                &prepared.scene.visible_pages.format_target(),
-            );
-            self.blitter.image_occluded_last_frame = true;
-        } else if prepared.any_pending && !any_drew {
-            let label = prepared.scene.visible_pages.format_target();
-            draw_loading_overlay(frame, viewer_area, &label);
-            self.blitter.image_occluded_last_frame = true;
-        }
+        self.blitter.occlusion = ImageOcclusion::None;
     }
 
     fn try_draw_l2(
@@ -729,7 +739,7 @@ mod tests {
     use crate::pdf::PdfDocument;
     use crate::pdf::test_support::doc_from_text_pages;
     use crate::search::{Search, SearchEvent, SearchEventSink};
-    use crate::terminal::GraphicsContext;
+    use crate::terminal::{GraphicsContext, ImageOcclusion};
     use crate::viewer::Viewer;
     use crate::viewport::{LayoutMode, PageIndex};
 
@@ -1214,7 +1224,7 @@ mod tests {
         terminal
             .draw(|f| engine.draw_scene(f, viewer_area, doc_epoch, &pending, false))
             .expect("loading frame");
-        assert!(engine.blitter.image_occluded_last_frame);
+        assert_eq!(engine.blitter.occlusion, ImageOcclusion::StatusOverlay);
     }
 
     #[test]
@@ -1242,5 +1252,151 @@ mod tests {
             1,
             WorkClass::CriticalCurrent
         ));
+    }
+
+    #[test]
+    fn consecutive_loading_overlays_preserve_image_without_reemitting_and_reemit_when_ready() {
+        for protocol in [
+            ProtocolType::Halfblocks,
+            ProtocolType::Sixel,
+            ProtocolType::Iterm2,
+            ProtocolType::Kitty,
+        ] {
+            let doc = doc_from_text_pages(&["Page 1", "Page 2", "Page 3", "Page 4"]);
+            let doc_epoch = doc.epoch();
+            let config = AppConfig::default();
+            let mut viewer = viewer_for_render(&doc, &config);
+            let (tx, rx) = mpsc::channel();
+            let graphics = GraphicsContext::headless_for_protocol(protocol);
+            let mut engine = RenderEngine::new(1, graphics, Arc::new(ChannelSink(tx)), &viewer);
+
+            let viewer_area = Rect::new(0, 0, 100, 29);
+            let ready_p1 = prepare_ready_scene(&mut engine, &viewer, viewer_area, &rx);
+
+            let mut terminal =
+                Terminal::new(RecordingBackend::new(100, 30)).expect("test terminal init");
+
+            // Frame 1: draw p.1 ready so an image sits on screen.
+            terminal
+                .draw(|f| engine.draw_scene(f, viewer_area, doc_epoch, &ready_p1, false))
+                .expect("frame 1");
+
+            let image_top_left = terminal
+                .backend()
+                .inner
+                .buffer()
+                .area
+                .positions()
+                .find(|pos| terminal.backend().inner.buffer()[*pos].symbol() != " ")
+                .map(|pos| (pos.x, pos.y))
+                .expect("frame 1 should emit image cell");
+
+            let buffer_text = |term: &Terminal<RecordingBackend>| -> String {
+                let buf = term.backend().inner.buffer();
+                (0..viewer_area.height)
+                    .map(|y| {
+                        (0..viewer_area.width)
+                            .map(|x| buf[(x, y)].symbol())
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+
+            // Frame 2: step to uncached p.2 -> "Loading p.2…" without re-emitting p.1.
+            viewer.viewport.page = PageIndex::new(1);
+            let pending_p2 = engine.prepare_and_dispatch(&viewer, viewer_area, false);
+            assert!(pending_p2.any_pending);
+            terminal
+                .draw(|f| engine.draw_scene(f, viewer_area, doc_epoch, &pending_p2, false))
+                .expect("frame 2");
+            assert!(
+                !terminal
+                    .backend()
+                    .emitted
+                    .iter()
+                    .any(|(x, y, _)| (*x, *y) == image_top_left),
+                "{protocol:?}: frame 2 loading overlay should preserve image instead of re-emitting"
+            );
+            assert!(
+                buffer_text(&terminal).contains("Loading p.2…"),
+                "{protocol:?}: expected Loading p.2… in frame 2"
+            );
+
+            // Frame 3: rapidly step to uncached p.3 -> still must NOT re-emit stale p.1 underneath!
+            viewer.viewport.page = PageIndex::new(2);
+            let pending_p3 = engine.prepare_and_dispatch(&viewer, viewer_area, false);
+            assert!(pending_p3.any_pending);
+            terminal
+                .draw(|f| engine.draw_scene(f, viewer_area, doc_epoch, &pending_p3, false))
+                .expect("frame 3");
+            assert!(
+                !terminal
+                    .backend()
+                    .emitted
+                    .iter()
+                    .any(|(x, y, _)| (*x, *y) == image_top_left),
+                "{protocol:?}: frame 3 consecutive loading overlay re-emitted stale image underneath"
+            );
+            assert!(
+                buffer_text(&terminal).contains("Loading p.3…"),
+                "{protocol:?}: expected Loading p.3… in frame 3"
+            );
+
+            // Frame 4: return to cached p.1 -> must clear Loading overlay and re-emit p.1.
+            viewer.viewport.page = PageIndex::new(0);
+            let back_p1 = engine.prepare_and_dispatch(&viewer, viewer_area, false);
+            terminal
+                .draw(|f| engine.draw_scene(f, viewer_area, doc_epoch, &back_p1, false))
+                .expect("frame 4");
+            assert!(
+                terminal
+                    .backend()
+                    .emitted
+                    .iter()
+                    .any(|(x, y, sym)| (*x, *y) == image_top_left && sym != " "),
+                "{protocol:?}: frame 4 returning to ready page must re-emit image"
+            );
+            if protocol == ProtocolType::Halfblocks {
+                assert!(
+                    !buffer_text(&terminal).contains("Loading"),
+                    "{protocol:?}: Loading text lingered after ready draw in frame 4"
+                );
+            }
+
+            // Frame 5 -> 6: modal popup (occluded=true) followed by pending p.4 clears popup before Loading p.4….
+            let modal_wing = Rect::new(2, 2, 12, 1);
+            terminal
+                .draw(|f| {
+                    engine.draw_scene(f, viewer_area, doc_epoch, &back_p1, true);
+                    f.render_widget(Paragraph::new("ModalPopup"), modal_wing);
+                })
+                .expect("frame 5");
+            assert!(buffer_text(&terminal).contains("ModalPopup"));
+
+            viewer.viewport.page = PageIndex::new(3);
+            let pending_p4 = engine.prepare_and_dispatch(&viewer, viewer_area, false);
+            assert!(pending_p4.any_pending);
+            terminal
+                .draw(|f| engine.draw_scene(f, viewer_area, doc_epoch, &pending_p4, false))
+                .expect("frame 6");
+            let text6 = buffer_text(&terminal);
+            assert!(
+                !text6.contains("ModalPopup"),
+                "{protocol:?}: modal popup lingered behind frame 6 loading overlay"
+            );
+            assert!(
+                text6.contains("Loading p.4…"),
+                "{protocol:?}: expected Loading p.4… in frame 6"
+            );
+            assert!(
+                !terminal
+                    .backend()
+                    .emitted
+                    .iter()
+                    .any(|(x, y, sym)| (*x, *y) == image_top_left && sym != " "),
+                "{protocol:?}: frame 6 loading overlay after modal must not re-emit image"
+            );
+        }
     }
 }

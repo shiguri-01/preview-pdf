@@ -127,10 +127,18 @@ pub fn encode_slot_protocol(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ImageOcclusion {
+    #[default]
+    None,
+    StatusOverlay,
+    ModalOrReset,
+}
+
 pub struct GraphicsBlitter<K> {
     last_drawn_keys: [Option<K>; 2],
     last_drawn_areas: [Option<Rect>; 2],
-    pub image_occluded_last_frame: bool,
+    pub occlusion: ImageOcclusion,
 }
 
 impl<K> Default for GraphicsBlitter<K> {
@@ -138,7 +146,7 @@ impl<K> Default for GraphicsBlitter<K> {
         Self {
             last_drawn_keys: [None, None],
             last_drawn_areas: [None, None],
-            image_occluded_last_frame: false,
+            occlusion: ImageOcclusion::None,
         }
     }
 }
@@ -151,10 +159,14 @@ pub struct DrawSlotParams<K> {
 }
 
 impl<K: Copy + Eq> GraphicsBlitter<K> {
-    pub fn reset_for_redraw(&mut self) {
+    pub fn clear_drawn_tracking(&mut self) {
         self.last_drawn_keys = [None, None];
         self.last_drawn_areas = [None, None];
-        self.image_occluded_last_frame = true;
+    }
+
+    pub fn reset_for_redraw(&mut self) {
+        self.clear_drawn_tracking();
+        self.occlusion = ImageOcclusion::ModalOrReset;
     }
 
     pub fn preserve_drawn_slots(&self, frame: &mut Frame<'_>, bounds: Rect) {

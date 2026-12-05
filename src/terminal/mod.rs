@@ -2,7 +2,7 @@ pub mod graphics;
 pub mod session;
 
 pub use graphics::{
-    DrawSlotParams, EncodedSlot, GraphicsBlitter, GraphicsContext, HorizontalAlign,
+    DrawSlotParams, EncodedSlot, GraphicsBlitter, GraphicsContext, HorizontalAlign, ImageOcclusion,
     encode_slot_protocol,
 };
 #[cfg(any(test, feature = "dev-tools"))]

@@ -83,6 +83,16 @@ where
         self.insert_protected(key, value, cost_bytes, allow_single_oversize, &[])
     }
 
+    pub(crate) fn can_admit_protected(
+        &self,
+        key: &K,
+        cost_bytes: usize,
+        allow_single_oversize: bool,
+        protected: &[K],
+    ) -> bool {
+        self.can_admit_with_protected(key, cost_bytes.max(1), allow_single_oversize, protected)
+    }
+
     pub(crate) fn insert_protected(
         &mut self,
         key: K,

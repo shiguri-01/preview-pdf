@@ -114,15 +114,25 @@ impl L2EncodeCache {
         protected: &[SlotEncodeKey],
     ) {
         let cost = slot.cost_bytes.max(1);
-        let _ = self
-            .inner
-            .insert_protected(key, L2Entry::Ready(slot), cost, true, protected);
+        let effective_protected = if self.inner.can_admit_protected(&key, cost, true, protected) {
+            protected
+        } else {
+            &[]
+        };
+        let _ =
+            self.inner
+                .insert_protected(key, L2Entry::Ready(slot), cost, true, effective_protected);
     }
 
     pub fn insert_failed(&mut self, key: SlotEncodeKey, protected: &[SlotEncodeKey]) {
+        let effective_protected = if self.inner.can_admit_protected(&key, 64, false, protected) {
+            protected
+        } else {
+            &[]
+        };
         let _ = self
             .inner
-            .insert_protected(key, L2Entry::Failed, 64, false, protected);
+            .insert_protected(key, L2Entry::Failed, 64, false, effective_protected);
     }
 
     pub fn remove_epoch(&mut self, epoch: DocEpoch) {
@@ -131,5 +141,57 @@ impl L2EncodeCache {
 
     pub fn hit_rate(&self) -> f64 {
         self.inner.hit_rate()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use image::{DynamicImage, RgbaImage};
+    use ratatui::layout::Rect;
+    use ratatui_image::picker::ProtocolType;
+
+    use crate::pdf::DocEpoch;
+    use crate::render::scene::{CropRect, RenderQuality};
+    use crate::terminal::{EncodedSlot, GraphicsContext};
+    use crate::viewport::{PageIndex, QuantizedScale};
+
+    use super::{L2_MEMORY_BUDGET_BYTES, L2EncodeCache, L2Entry, SlotEncodeKey};
+
+    fn dummy_slot(cost_bytes: usize) -> EncodedSlot {
+        let picker = GraphicsContext::headless_for_protocol(ProtocolType::Halfblocks)
+            .picker_for_quality(false);
+        let protocol = picker.new_resize_protocol(DynamicImage::ImageRgba8(RgbaImage::new(1, 1)));
+        EncodedSlot {
+            protocol: Box::new(protocol),
+            fit_area: Rect::new(0, 0, 10, 10),
+            cost_bytes,
+        }
+    }
+
+    fn slot_key(page: usize) -> SlotEncodeKey {
+        SlotEncodeKey {
+            epoch: DocEpoch(1),
+            page: PageIndex::new(page),
+            scale: QuantizedScale::from_f32(1.0),
+            quality: RenderQuality::Full,
+            target_rect: Rect::new(0, 0, 10, 10),
+            source_crop: CropRect::Full,
+            highlight_stamp: None,
+        }
+    }
+
+    #[test]
+    fn insert_ready_falls_back_when_protected_slots_exhaust_budget() {
+        let mut cache = L2EncodeCache::default();
+        let half_plus = L2_MEMORY_BUDGET_BYTES / 2 + 1024;
+        let p0 = slot_key(0);
+        let p1 = slot_key(1);
+        let next = slot_key(2);
+
+        cache.insert_ready(p0, dummy_slot(half_plus), &[]);
+        cache.insert_ready(p1, dummy_slot(half_plus / 2), &[p0]);
+        cache.insert_ready(next, dummy_slot(half_plus), &[p0, p1]);
+
+        assert!(matches!(cache.peek(&next), Some(L2Entry::Ready(_))));
     }
 }

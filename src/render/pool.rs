@@ -353,12 +353,21 @@ impl EncodePool {
     }
 
     pub fn enqueue(&self, task: EncodeTask) {
-        let target = match task.class {
-            WorkClass::CriticalCurrent => &self.current_q,
-            _ => &self.bg_q,
-        };
-        let (lock, cv) = &**target;
-        let mut q = lock.lock().expect("encode queue lock");
+        if matches!(task.class, WorkClass::CriticalCurrent) {
+            self.bg_q
+                .0
+                .lock()
+                .expect("encode bg lock")
+                .entries
+                .remove(&task.key);
+            let (lock, cv) = &*self.current_q;
+            let mut q = lock.lock().expect("encode current lock");
+            q.push_upsert(task.key, task.class.rank(), task.generation, task);
+            cv.notify_one();
+            return;
+        }
+        let (lock, cv) = &*self.bg_q;
+        let mut q = lock.lock().expect("encode bg lock");
         q.push_upsert(task.key, task.class.rank(), task.generation, task);
         cv.notify_one();
     }
@@ -684,6 +693,114 @@ mod tests {
             [first.key.page, second.key.page],
             [PageIndex::new(0), PageIndex::new(2)]
         );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn encode_pool_promotes_queued_background_task_to_current_queue() {
+        use std::sync::mpsc;
+
+        use ratatui::layout::Rect;
+        use ratatui_image::picker::ProtocolType;
+
+        use crate::pdf::RgbaFrame;
+        use crate::render::scene::{CropRect, RenderQuality};
+        use crate::terminal::{GraphicsContext, HorizontalAlign};
+
+        use super::{EncodePool, EncodeTask, SlotEncodeKey};
+
+        struct PausedEncodeSink {
+            tx: mpsc::Sender<EncodeComplete>,
+            gate: Arc<(Mutex<(bool, bool)>, Condvar)>,
+        }
+
+        impl RenderWorkerSink for PausedEncodeSink {
+            fn on_raster_complete(&self, _event: RasterComplete) {}
+
+            fn on_encode_complete(&self, event: EncodeComplete) {
+                let _ = self.tx.send(event);
+                let (lock, cv) = &*self.gate;
+                let mut state = lock.lock().expect("gate lock");
+                if !state.0 {
+                    state.0 = true;
+                    cv.notify_all();
+                    while !state.1 {
+                        state = cv.wait(state).expect("gate wait");
+                    }
+                }
+            }
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let pool = EncodePool::spawn(Arc::new(PausedEncodeSink {
+            tx,
+            gate: Arc::clone(&gate),
+        }));
+        let picker = GraphicsContext::headless_for_protocol(ProtocolType::Halfblocks)
+            .picker_for_quality(false);
+        let frame = Arc::new(RgbaFrame {
+            width: 4,
+            height: 4,
+            pixels: Arc::from(vec![255u8; 4 * 4 * 4]),
+        });
+        let key_for = |page| SlotEncodeKey {
+            epoch: crate::pdf::DocEpoch(1),
+            page: PageIndex::new(page),
+            scale: QuantizedScale::from_f32(1.0),
+            quality: RenderQuality::Full,
+            target_rect: Rect::new(0, 0, 10, 10),
+            source_crop: CropRect::Full,
+            highlight_stamp: None,
+        };
+        let task_for = |page, class| EncodeTask {
+            key: key_for(page),
+            frame: Arc::clone(&frame),
+            page_pt: (100.0, 100.0),
+            highlights: None,
+            picker: picker.clone(),
+            cell_px: (10, 20),
+            align: HorizontalAlign::Center,
+            allow_upscale: false,
+            class,
+            generation: 1,
+            enqueued_at: Instant::now(),
+        };
+
+        // Block the bg worker on page 0 so page 1 stays queued in bg_q.
+        pool.enqueue(task_for(0, WorkClass::DirectionalLead));
+        {
+            let (lock, cv) = &*gate;
+            let mut state = lock.lock().expect("gate lock");
+            while !state.0 {
+                state = cv.wait(state).expect("wait bg worker pause");
+            }
+        }
+
+        pool.enqueue(task_for(1, WorkClass::DirectionalLead));
+        assert_eq!(pool.bg_q.0.lock().expect("bg lock").len(), 1);
+
+        // Promoting page 1 to CriticalCurrent removes it from bg_q and runs it on current_q.
+        pool.enqueue(task_for(1, WorkClass::CriticalCurrent));
+        assert_eq!(pool.bg_q.0.lock().expect("bg lock").len(), 0);
+
+        let promoted = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("initial bg complete");
+        let second = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("promoted current complete");
+        assert_eq!(
+            [promoted.key.page, second.key.page],
+            [PageIndex::new(0), PageIndex::new(1)]
+        );
+
+        {
+            let (lock, cv) = &*gate;
+            lock.lock().expect("gate lock").1 = true;
+            cv.notify_all();
+        }
+        let _ = rx.recv_timeout(Duration::from_secs(2));
         assert!(rx.try_recv().is_err());
     }
 }

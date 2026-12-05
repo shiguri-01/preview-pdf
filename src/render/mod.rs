@@ -2,7 +2,7 @@ pub mod cache;
 pub mod pool;
 pub mod scene;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -110,8 +110,8 @@ pub struct RenderEngine {
     l2: L2EncodeCache,
     raster_pool: RasterPool,
     encode_pool: EncodePool,
-    raster_in_flight: HashSet<RasterKey>,
-    encode_in_flight: HashSet<SlotEncodeKey>,
+    raster_in_flight: HashMap<RasterKey, WorkClass>,
+    encode_in_flight: HashMap<SlotEncodeKey, WorkClass>,
     blitter: GraphicsBlitter<SlotEncodeKey>,
     graphics: GraphicsContext,
     nav: NavState,
@@ -134,8 +134,8 @@ impl RenderEngine {
             l2: L2EncodeCache::default(),
             raster_pool: RasterPool::spawn(worker_threads, Arc::clone(&sink)),
             encode_pool: EncodePool::spawn(sink),
-            raster_in_flight: HashSet::new(),
-            encode_in_flight: HashSet::new(),
+            raster_in_flight: HashMap::new(),
+            encode_in_flight: HashMap::new(),
             blitter: GraphicsBlitter::default(),
             graphics,
             nav: NavState::new(viewer.viewport.page, viewer.view_revision),
@@ -175,11 +175,11 @@ impl RenderEngine {
         let canceled_e = self.encode_pool.prune_epoch(viewer.doc.epoch());
         self.perf.add_encode_canceled(canceled_e);
         self.raster_in_flight
-            .retain(|k| k.epoch == viewer.doc.epoch());
+            .retain(|k, _| k.epoch == viewer.doc.epoch());
         self.encode_in_flight
-            .retain(|k| k.epoch == viewer.doc.epoch());
+            .retain(|k, _| k.epoch == viewer.doc.epoch());
         self.last_ready_slots = [None, None];
-        self.blitter.reset();
+        self.blitter.reset_for_redraw();
         self.nav.sync(viewer);
         self.rebuild_prefetch_plan(viewer);
     }
@@ -292,7 +292,11 @@ impl RenderEngine {
             match self.l1.get(&rkey).cloned() {
                 Some(RasterEntry::Ready(frame)) => {
                     any_pending = true;
-                    if self.encode_in_flight.insert(enc_key) {
+                    if claim_in_flight(
+                        &mut self.encode_in_flight,
+                        enc_key,
+                        WorkClass::CriticalCurrent,
+                    ) {
                         self.encode_pool.enqueue(EncodeTask {
                             key: enc_key,
                             frame,
@@ -323,7 +327,8 @@ impl RenderEngine {
                     if !self.has_ever_drawn_image {
                         self.ensure_preview_enqueued(viewer, slot);
                     }
-                    if self.raster_in_flight.insert(rkey) {
+                    if claim_in_flight(&mut self.raster_in_flight, rkey, WorkClass::CriticalCurrent)
+                    {
                         self.raster_pool.enqueue(RasterTask {
                             doc: Arc::clone(&viewer.doc),
                             key: rkey,
@@ -524,7 +529,11 @@ impl RenderEngine {
             return;
         }
         if let Some(RasterEntry::Ready(frame)) = self.l1.peek(&rkey).cloned() {
-            if self.encode_in_flight.insert(enc_key) {
+            if claim_in_flight(
+                &mut self.encode_in_flight,
+                enc_key,
+                WorkClass::CriticalCurrent,
+            ) {
                 self.encode_pool.enqueue(EncodeTask {
                     key: enc_key,
                     frame,
@@ -539,7 +548,7 @@ impl RenderEngine {
                     enqueued_at: Instant::now(),
                 });
             }
-        } else if self.raster_in_flight.insert(rkey) {
+        } else if claim_in_flight(&mut self.raster_in_flight, rkey, WorkClass::CriticalCurrent) {
             self.raster_pool.enqueue(RasterTask {
                 doc: Arc::clone(&viewer.doc),
                 key: rkey,
@@ -644,7 +653,7 @@ impl RenderEngine {
                 }
                 let rkey = slot.raster_key(&viewer.doc);
                 if let Some(RasterEntry::Ready(frame)) = self.l1.peek(&rkey).cloned() {
-                    if self.encode_in_flight.insert(enc_key) {
+                    if claim_in_flight(&mut self.encode_in_flight, enc_key, step.class) {
                         self.encode_pool.enqueue(EncodeTask {
                             key: enc_key,
                             frame,
@@ -660,7 +669,9 @@ impl RenderEngine {
                         });
                         dispatched += 1;
                     }
-                } else if self.l1.peek(&rkey).is_none() && self.raster_in_flight.insert(rkey) {
+                } else if self.l1.peek(&rkey).is_none()
+                    && claim_in_flight(&mut self.raster_in_flight, rkey, step.class)
+                {
                     self.raster_pool.enqueue(RasterTask {
                         doc: Arc::clone(&viewer.doc),
                         key: rkey,
@@ -673,6 +684,27 @@ impl RenderEngine {
             }
         }
         self.prefetch_due = dispatched >= PREFETCH_DISPATCH_BUDGET;
+    }
+}
+
+fn claim_in_flight<K: Eq + std::hash::Hash>(
+    map: &mut HashMap<K, WorkClass>,
+    key: K,
+    class: WorkClass,
+) -> bool {
+    match map.entry(key) {
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            entry.insert(class);
+            true
+        }
+        std::collections::hash_map::Entry::Occupied(mut entry) => {
+            if entry.get().rank() < class.rank() {
+                entry.insert(class);
+                true
+            } else {
+                false
+            }
+        }
     }
 }
 
@@ -1183,5 +1215,32 @@ mod tests {
             .draw(|f| engine.draw_scene(f, viewer_area, doc_epoch, &pending, false))
             .expect("loading frame");
         assert!(engine.blitter.image_occluded_last_frame);
+    }
+
+    #[test]
+    fn claim_in_flight_allows_priority_upgrade_and_deduplicates_lower_priority() {
+        use std::collections::HashMap;
+
+        use super::claim_in_flight;
+        use super::pool::WorkClass;
+
+        let mut in_flight: HashMap<u8, WorkClass> = HashMap::new();
+        assert!(claim_in_flight(&mut in_flight, 1, WorkClass::GuardReverse));
+        assert!(!claim_in_flight(
+            &mut in_flight,
+            1,
+            WorkClass::DirectionalLead
+        ));
+        assert!(!claim_in_flight(&mut in_flight, 1, WorkClass::GuardReverse));
+        assert!(claim_in_flight(
+            &mut in_flight,
+            1,
+            WorkClass::CriticalCurrent
+        ));
+        assert!(!claim_in_flight(
+            &mut in_flight,
+            1,
+            WorkClass::CriticalCurrent
+        ));
     }
 }

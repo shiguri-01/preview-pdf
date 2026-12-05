@@ -11,19 +11,15 @@ pub(super) fn decode_pdf_text_string(bytes: &[u8]) -> String {
 
 fn decode_bom_prefixed_text(bytes: &[u8]) -> Option<String> {
     match bytes {
-        [0xFE, 0xFF, rest @ ..] => decode_utf16_bytes(rest, Utf16Endian::Big),
-        [0xFF, 0xFE, rest @ ..] => decode_utf16_bytes(rest, Utf16Endian::Little),
+        [0xFE, 0xFF, rest @ ..] => Some(decode_utf16_bytes(rest, Utf16Endian::Big)),
+        [0xFF, 0xFE, rest @ ..] => Some(decode_utf16_bytes(rest, Utf16Endian::Little)),
         [0xEF, 0xBB, 0xBF, rest @ ..] => Some(String::from_utf8_lossy(rest).into_owned()),
         _ => None,
     }
 }
 
-fn decode_utf16_bytes(bytes: &[u8], endian: Utf16Endian) -> Option<String> {
+fn decode_utf16_bytes(bytes: &[u8], endian: Utf16Endian) -> String {
     let (chunks, remainder) = bytes.as_chunks::<2>();
-    if !remainder.is_empty() {
-        return None;
-    }
-
     let code_units = chunks
         .iter()
         .map(|chunk| match endian {
@@ -32,7 +28,11 @@ fn decode_utf16_bytes(bytes: &[u8], endian: Utf16Endian) -> Option<String> {
         })
         .collect::<Vec<_>>();
 
-    Some(String::from_utf16_lossy(&code_units))
+    let mut decoded = String::from_utf16_lossy(&code_units);
+    if !remainder.is_empty() {
+        decoded.push('\u{FFFD}');
+    }
+    decoded
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +100,11 @@ mod tests {
                 "UTF-16BE with BOM",
                 &[0xFE, 0xFF, 0x30, 0x42, 0x30, 0x44, 0x30, 0x46, 0x30, 0x48],
                 "あいうえ",
+            ),
+            (
+                "Truncated odd-length UTF-16BE with BOM",
+                &[0xFE, 0xFF, 0x00, b'A', 0x00],
+                "A\u{FFFD}",
             ),
             ("ASCII in PDFDocEncoding without BOM", b"outline", "outline"),
             (

@@ -151,10 +151,10 @@ pub struct DrawSlotParams<K> {
 }
 
 impl<K: Copy + Eq> GraphicsBlitter<K> {
-    pub fn reset(&mut self) {
+    pub fn reset_for_redraw(&mut self) {
         self.last_drawn_keys = [None, None];
         self.last_drawn_areas = [None, None];
-        self.image_occluded_last_frame = false;
+        self.image_occluded_last_frame = true;
     }
 
     pub fn preserve_drawn_slots(&self, frame: &mut Frame<'_>, bounds: Rect) {

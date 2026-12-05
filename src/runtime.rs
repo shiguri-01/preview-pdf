@@ -409,7 +409,7 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
         let term_size = surface
             .size()
             .map_err(|source| AppError::io_with_context(source, "reading terminal size"))?;
-        let layout = split_layout(Rect::new(0, 0, term_size.width, term_size.height));
+        let mut layout = split_layout(Rect::new(0, 0, term_size.width, term_size.height));
         let interactive_window =
             last_input_at.is_some_and(|at| at.elapsed() < config.prefetch_pause_after_input);
 
@@ -560,7 +560,8 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
                             break;
                         }
                     }
-                    Event::Resize(_, _) => {
+                    Event::Resize(w, h) => {
+                        layout = split_layout(Rect::new(0, 0, w, h));
                         last_input_at = Some(Instant::now());
                         dirty = true;
                         render.perf.record_redraw(RedrawReason::Input);

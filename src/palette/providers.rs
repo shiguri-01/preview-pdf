@@ -16,7 +16,8 @@ use crate::search::SearchMatcherKind;
 use crate::search::state::SearchPaletteEntry;
 
 use super::{
-    InputHistoryRecord, PaletteCandidate, PaletteReadView, PaletteSubmitEffect, PaletteTextPart,
+    CandidateValue, InputHistoryRecord, PaletteCandidate, PaletteReadView, PaletteSubmitEffect,
+    PaletteTextPart,
 };
 
 pub fn title(kind: PaletteKind) -> String {
@@ -52,11 +53,15 @@ pub fn initial_selected_idx(
         PaletteKind::SearchResults => {
             let visible = view.viewport.visible_pages(view.page_count);
             candidates.iter().position(|candidate| {
-                search_result_entry(view, candidate)
-                    .is_some_and(|entry| visible.contains(entry.page))
+                matches!(
+                    candidate.value,
+                    CandidateValue::SearchResult { page, .. } if visible.contains(page)
+                )
             })
         }
-        PaletteKind::History => candidates.iter().position(|c| c.id == "history-current"),
+        PaletteKind::History => candidates
+            .iter()
+            .position(|c| matches!(c.value, CandidateValue::HistoryCurrent)),
         _ => None,
     }
 }
@@ -71,13 +76,21 @@ pub fn on_tab(
         return None;
     }
     let candidate = selected?;
-    let analysis = analyze_command_input(input);
-    if let Some(arg) = analysis.active_argument
-        && arg.is_enum()
-    {
-        return Some(apply_enum_completion(&analysis, &candidate.id));
+    match &candidate.value {
+        CandidateValue::CommandEnumArg(value) => {
+            let analysis = analyze_command_input(input);
+            if analysis
+                .active_argument
+                .is_some_and(ActiveArgument::is_enum)
+            {
+                Some(apply_enum_completion(&analysis, value))
+            } else {
+                None
+            }
+        }
+        CandidateValue::Command(spec) => Some(format!("{} ", spec.name)),
+        _ => None,
     }
-    Some(format!("{} ", candidate.id))
 }
 
 pub fn on_submit(
@@ -89,9 +102,9 @@ pub fn on_submit(
     match kind {
         PaletteKind::Command => submit_command(input, view, selected),
         PaletteKind::Search => submit_search(input, selected),
-        PaletteKind::SearchResults => Ok(submit_search_result(view, selected)),
-        PaletteKind::History => Ok(submit_history(view, selected)),
-        PaletteKind::Outline => Ok(submit_outline(view, selected)),
+        PaletteKind::SearchResults => Ok(submit_search_result(selected)),
+        PaletteKind::History => Ok(submit_history(selected)),
+        PaletteKind::Outline => Ok(submit_outline(selected)),
     }
 }
 
@@ -231,7 +244,7 @@ fn list_commands(input: &str, view: &PaletteReadView<'_>) -> Vec<PaletteCandidat
             .enum_values()
             .iter()
             .map(|value| PaletteCandidate {
-                id: (*value).to_string(),
+                value: CandidateValue::CommandEnumArg(value),
                 label: vec![PaletteTextPart::primary(*value)],
                 detail: Vec::new(),
             })
@@ -264,7 +277,7 @@ fn list_commands(input: &str, view: &PaletteReadView<'_>) -> Vec<PaletteCandidat
             rs.score
                 .cmp(&ls.score)
                 .then_with(|| ls.tie_len.cmp(&rs.tie_len))
-                .then_with(|| lc.id.cmp(&rc.id))
+                .then_with(|| command_match_key(&lc.value).cmp(&command_match_key(&rc.value)))
         });
         candidates = scored.into_iter().map(|(c, _)| c).collect();
     }
@@ -280,10 +293,11 @@ fn submit_command(
     let search_active = view.search.is_active();
     let analysis = analyze_command_input(input);
     if let Some(candidate) = selected
+        && let CandidateValue::CommandEnumArg(value) = candidate.value
         && let Some(arg) = analysis.active_argument
         && arg.is_enum()
     {
-        let synthesized = apply_enum_completion(&analysis, &candidate.id);
+        let synthesized = apply_enum_completion(&analysis, value);
         let synth_trimmed = synthesized.trim();
         return Ok(
             match parse_user_command_text(synth_trimmed, search_active) {
@@ -316,7 +330,7 @@ fn submit_command(
     }
 
     if let Some(candidate) = selected
-        && let Some(spec) = find_command_spec(&candidate.id)
+        && let CandidateValue::Command(spec) = candidate.value
     {
         if !spec.args.iter().any(|arg| arg.required) {
             if let Ok(cmd) = parse_user_command_text(spec.name, search_active) {
@@ -351,7 +365,7 @@ fn command_candidate(spec: &'static CommandSpec) -> PaletteCandidate {
         label.push(PaletteTextPart::secondary(usage));
     }
     PaletteCandidate {
-        id: spec.name.to_string(),
+        value: CandidateValue::Command(spec),
         label,
         detail: vec![PaletteTextPart::secondary(spec.title)],
     }
@@ -463,19 +477,27 @@ struct CandidateScore {
     tie_len: usize,
 }
 
+fn command_match_key(value: &CandidateValue) -> Option<&'static str> {
+    match value {
+        CandidateValue::Command(spec) => Some(spec.name),
+        CandidateValue::CommandEnumArg(value) => Some(value),
+        _ => None,
+    }
+}
+
 fn score_command_candidate(query: &str, candidate: &PaletteCandidate) -> Option<CandidateScore> {
-    let id = candidate.id.to_ascii_lowercase();
-    let id_score = if id == query {
+    let key = command_match_key(&candidate.value)?.to_ascii_lowercase();
+    let key_score = if key == query {
         10_000
-    } else if id.starts_with(query) {
+    } else if key.starts_with(query) {
         9_000
-    } else if id.split('-').any(|token| token.starts_with(query)) {
+    } else if key.split('-').any(|token| token.starts_with(query)) {
         8_000
-    } else if acronym(&id).starts_with(query) {
+    } else if acronym(&key).starts_with(query) {
         7_000
-    } else if id.contains(query) {
+    } else if key.contains(query) {
         6_000
-    } else if is_subsequence(query, &id) {
+    } else if is_subsequence(query, &key) {
         5_000
     } else {
         0
@@ -494,10 +516,10 @@ fn score_command_candidate(query: &str, candidate: &PaletteCandidate) -> Option<
     } else {
         0
     };
-    let score = id_score.max(text_score);
+    let score = key_score.max(text_score);
     (score > 0).then_some(CandidateScore {
         score,
-        tie_len: id.len(),
+        tie_len: key.len(),
     })
 }
 
@@ -530,12 +552,12 @@ fn is_subsequence(query: &str, text: &str) -> bool {
 fn list_search_matchers() -> Vec<PaletteCandidate> {
     vec![
         PaletteCandidate {
-            id: SearchMatcherKind::ContainsInsensitive.as_str().to_string(),
+            value: CandidateValue::SearchMatcher(SearchMatcherKind::ContainsInsensitive),
             label: vec![PaletteTextPart::primary("Contains (case insensitive)")],
             detail: Vec::new(),
         },
         PaletteCandidate {
-            id: SearchMatcherKind::ContainsSensitive.as_str().to_string(),
+            value: CandidateValue::SearchMatcher(SearchMatcherKind::ContainsSensitive),
             label: vec![PaletteTextPart::primary("Contains (case sensitive)")],
             detail: Vec::new(),
         },
@@ -546,19 +568,20 @@ fn submit_search(
     input: &str,
     selected: Option<&PaletteCandidate>,
 ) -> AppResult<PaletteSubmitEffect> {
+    let matcher = match selected.map(|c| &c.value) {
+        Some(CandidateValue::SearchMatcher(kind)) => *kind,
+        _ => SearchMatcherKind::ContainsInsensitive,
+    };
     let query = input.trim();
     if query.is_empty() {
         return Ok(PaletteSubmitEffect::Reopen {
             kind: PaletteKind::Search,
             options: PaletteOpenOptions {
-                initial_selection_id: selected.map(|c| c.id.clone()),
+                initial_matcher: Some(matcher),
                 ..PaletteOpenOptions::default()
             },
         });
     }
-    let matcher = selected
-        .and_then(|c| SearchMatcherKind::parse(&c.id))
-        .unwrap_or(SearchMatcherKind::ContainsInsensitive);
     Ok(PaletteSubmitEffect::Dispatch {
         action: Action::SubmitSearch {
             query: query.to_string(),
@@ -575,7 +598,7 @@ fn list_search_results(input: &str, view: &PaletteReadView<'_>) -> Vec<PaletteCa
         return entries
             .iter()
             .enumerate()
-            .map(|(idx, e)| search_result_candidate(idx + 1, e))
+            .map(|(idx, e)| search_result_candidate(idx, e))
             .collect();
     }
 
@@ -585,7 +608,7 @@ fn list_search_results(input: &str, view: &PaletteReadView<'_>) -> Vec<PaletteCa
 
     for (idx, entry) in entries.iter().enumerate() {
         let one_idx = idx + 1;
-        let candidate = search_result_candidate(one_idx, entry);
+        let candidate = search_result_candidate(idx, entry);
         if one_idx.to_string().contains(&query) {
             index_matches.push(candidate);
         } else if entry.snippet.to_lowercase().contains(&query) {
@@ -604,11 +627,15 @@ fn list_search_results(input: &str, view: &PaletteReadView<'_>) -> Vec<PaletteCa
         .collect()
 }
 
-fn search_result_candidate(display_idx: usize, entry: &SearchPaletteEntry) -> PaletteCandidate {
+fn search_result_candidate(index: usize, entry: &SearchPaletteEntry) -> PaletteCandidate {
+    let display_idx = index + 1;
     let mut label = vec![PaletteTextPart::primary(format!("{display_idx}. "))];
     label.extend(snippet_parts(entry));
     PaletteCandidate {
-        id: entry.id.clone(),
+        value: CandidateValue::SearchResult {
+            index,
+            page: entry.page,
+        },
         label,
         detail: vec![PaletteTextPart::secondary(
             PaletteReadView::format_page_detail(entry.page),
@@ -639,27 +666,12 @@ fn snippet_parts(entry: &SearchPaletteEntry) -> Vec<PaletteTextPart> {
     parts
 }
 
-fn search_result_entry<'a>(
-    view: &'a PaletteReadView<'_>,
-    candidate: &PaletteCandidate,
-) -> Option<&'a SearchPaletteEntry> {
-    let idx = candidate
-        .id
-        .strip_prefix("result-")?
-        .parse::<usize>()
-        .ok()?;
-    view.search.palette_entries().get(idx)
-}
-
-fn submit_search_result(
-    view: &PaletteReadView<'_>,
-    selected: Option<&PaletteCandidate>,
-) -> PaletteSubmitEffect {
-    let Some(entry) = selected.and_then(|c| search_result_entry(view, c)) else {
+fn submit_search_result(selected: Option<&PaletteCandidate>) -> PaletteSubmitEffect {
+    let Some(CandidateValue::SearchResult { page, .. }) = selected.map(|c| &c.value) else {
         return PaletteSubmitEffect::Close;
     };
     PaletteSubmitEffect::Dispatch {
-        action: Action::JumpSearchResult { page: entry.page },
+        action: Action::JumpSearchResult { page: *page },
         history_record: None,
     }
 }
@@ -698,14 +710,14 @@ fn list_history(input: &str, view: &PaletteReadView<'_>) -> Vec<PaletteCandidate
 }
 
 fn history_candidate(entry: &HistoryViewEntry) -> PaletteCandidate {
-    let id = if entry.is_current {
-        "history-current".to_string()
+    let value = if entry.is_current {
+        CandidateValue::HistoryCurrent
     } else {
-        format!("history-{}", entry.entry_id)
+        CandidateValue::HistoryEntry(entry.entry_id)
     };
     let reason = history_reason_text(entry);
     PaletteCandidate {
-        id,
+        value,
         label: vec![PaletteTextPart::primary(format!(
             "{}  {reason}",
             entry.display_index
@@ -725,25 +737,14 @@ fn history_reason_text(entry: &HistoryViewEntry) -> String {
     }
 }
 
-fn submit_history(
-    _view: &PaletteReadView<'_>,
-    selected: Option<&PaletteCandidate>,
-) -> PaletteSubmitEffect {
-    let Some(candidate) = selected else {
-        return PaletteSubmitEffect::Close;
-    };
-    if candidate.id == "history-current" {
-        return PaletteSubmitEffect::Close;
-    }
-    let Some(entry_id) = candidate
-        .id
-        .strip_prefix("history-")
-        .and_then(|s| s.parse::<u64>().ok())
-    else {
+fn submit_history(selected: Option<&PaletteCandidate>) -> PaletteSubmitEffect {
+    let Some(CandidateValue::HistoryEntry(entry_id)) = selected.map(|c| &c.value) else {
         return PaletteSubmitEffect::Close;
     };
     PaletteSubmitEffect::Dispatch {
-        action: Action::JumpHistory { entry_id },
+        action: Action::JumpHistory {
+            entry_id: *entry_id,
+        },
         history_record: None,
     }
 }
@@ -786,7 +787,11 @@ fn list_outline(input: &str, view: &PaletteReadView<'_>) -> Vec<PaletteCandidate
 fn outline_candidate(index: usize, entry: &OutlineEntry) -> PaletteCandidate {
     let indent = "  ".repeat(entry.depth);
     PaletteCandidate {
-        id: format!("outline-{index}"),
+        value: CandidateValue::Outline {
+            index,
+            page: entry.page,
+            title: entry.title.clone(),
+        },
         label: vec![PaletteTextPart::primary(format!("{indent}{}", entry.title))],
         detail: vec![PaletteTextPart::secondary(
             PaletteReadView::format_page_detail(entry.page),
@@ -794,20 +799,14 @@ fn outline_candidate(index: usize, entry: &OutlineEntry) -> PaletteCandidate {
     }
 }
 
-fn submit_outline(
-    view: &PaletteReadView<'_>,
-    selected: Option<&PaletteCandidate>,
-) -> PaletteSubmitEffect {
-    let Some(entry) = selected.and_then(|c| {
-        let idx = c.id.strip_prefix("outline-")?.parse::<usize>().ok()?;
-        view.outline.entries().get(idx)
-    }) else {
+fn submit_outline(selected: Option<&PaletteCandidate>) -> PaletteSubmitEffect {
+    let Some(CandidateValue::Outline { page, title, .. }) = selected.map(|c| &c.value) else {
         return PaletteSubmitEffect::Close;
     };
     PaletteSubmitEffect::Dispatch {
         action: Action::JumpOutline {
-            page: entry.page,
-            title: entry.title.clone(),
+            page: *page,
+            title: title.clone(),
         },
         history_record: None,
     }
@@ -823,7 +822,7 @@ mod tests {
     use crate::search::SearchState;
     use crate::viewport::ViewportState;
 
-    use super::{assistive_text, list};
+    use super::{assistive_text, list, on_tab};
 
     #[test]
     fn command_enum_filter_returns_empty_on_unmatched_query_and_hints_show_context_pairs() {
@@ -843,11 +842,29 @@ mod tests {
 
         let matching = list(PaletteKind::Command, "layout-spread", &view);
         assert_eq!(matching.len(), 1);
-        assert_eq!(matching[0].id, "layout-spread");
+        assert_eq!(
+            on_tab(
+                PaletteKind::Command,
+                "layout-spread",
+                &view,
+                matching.first()
+            )
+            .as_deref(),
+            Some("layout-spread ")
+        );
 
         let enum_matching = list(PaletteKind::Command, "layout-spread lt", &view);
         assert_eq!(enum_matching.len(), 1);
-        assert_eq!(enum_matching[0].id, "ltr");
+        assert_eq!(
+            on_tab(
+                PaletteKind::Command,
+                "layout-spread lt",
+                &view,
+                enum_matching.first()
+            )
+            .as_deref(),
+            Some("layout-spread ltr ")
+        );
 
         let unmatched = list(PaletteKind::Command, "layout-spread zzz", &view);
         assert!(unmatched.is_empty());

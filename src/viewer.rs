@@ -714,12 +714,12 @@ impl Viewer {
             }
             BoundCommand::OpenSearch => {
                 let initial_input = self.search.query().to_string();
-                let initial_selection_id = Some(self.search.matcher().as_str().to_string());
+                let initial_matcher = Some(self.search.matcher());
                 self.open_palette(
                     PaletteKind::Search,
                     PaletteOpenOptions {
                         initial_input,
-                        initial_selection_id,
+                        initial_matcher,
                     },
                     keymap,
                 )?;

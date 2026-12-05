@@ -5,7 +5,7 @@ use crate::command::{PaletteKind, PaletteOpenOptions};
 use crate::error::AppResult;
 
 use super::providers;
-use super::{PaletteCandidate, PaletteReadView, PaletteSubmitEffect, PaletteView};
+use super::{CandidateValue, PaletteCandidate, PaletteReadView, PaletteSubmitEffect, PaletteView};
 
 #[derive(Debug)]
 pub struct PaletteSession {
@@ -42,7 +42,8 @@ impl PaletteSession {
             draft_input: String::new(),
             synced_revision: current_revision,
         };
-        session.rebuild(view, options.initial_selection_id.as_deref(), true);
+        let initial_selection = options.initial_matcher.map(CandidateValue::SearchMatcher);
+        session.rebuild(view, initial_selection.as_ref(), true);
         session
     }
 
@@ -59,8 +60,8 @@ impl PaletteSession {
             return false;
         }
         self.synced_revision = current_revision;
-        let selected_id = self.selected_candidate().map(|c| c.id.clone());
-        self.rebuild(view, selected_id.as_deref(), false);
+        let selected = self.selected_candidate().map(|c| c.value.clone());
+        self.rebuild(view, selected.as_ref(), false);
         true
     }
 
@@ -75,10 +76,10 @@ impl PaletteSession {
         if self.input.value() != previous {
             self.history_cursor = None;
             let reset = providers::reset_selection_on_input_change(self.kind);
-            let selected_id = (!reset)
-                .then(|| self.selected_candidate().map(|c| c.id.clone()))
+            let selected = (!reset)
+                .then(|| self.selected_candidate().map(|c| c.value.clone()))
                 .flatten();
-            self.rebuild(view, selected_id.as_deref(), false);
+            self.rebuild(view, selected.as_ref(), false);
         }
         changed
     }
@@ -177,10 +178,10 @@ impl PaletteSession {
 
         self.input = Input::new(new_value);
         let reset = providers::reset_selection_on_input_change(self.kind);
-        let selected_id = (!reset)
-            .then(|| self.selected_candidate().map(|c| c.id.clone()))
+        let selected = (!reset)
+            .then(|| self.selected_candidate().map(|c| c.value.clone()))
             .flatten();
-        self.rebuild(view, selected_id.as_deref(), false);
+        self.rebuild(view, selected.as_ref(), false);
         true
     }
 
@@ -212,14 +213,17 @@ impl PaletteSession {
     fn rebuild(
         &mut self,
         view: &PaletteReadView<'_>,
-        preferred_id: Option<&str>,
+        preferred: Option<&CandidateValue>,
         initial_open: bool,
     ) {
         self.candidates = providers::list(self.kind, self.input.value(), view);
         self.selected_idx = if self.candidates.is_empty() {
             0
-        } else if let Some(id) = preferred_id
-            && let Some(idx) = self.candidates.iter().position(|c| c.id == id)
+        } else if let Some(preferred_value) = preferred
+            && let Some(idx) = self
+                .candidates
+                .iter()
+                .position(|c| &c.value == preferred_value)
         {
             idx
         } else if initial_open

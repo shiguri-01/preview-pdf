@@ -3,11 +3,11 @@ pub mod session;
 
 use std::collections::VecDeque;
 
-use crate::command::{Action, PaletteKind, PaletteOpenOptions};
+use crate::command::{Action, CommandSpec, PaletteKind, PaletteOpenOptions};
 use crate::history::JumpHistory;
 use crate::keymap::Keymap;
 use crate::outline::OutlineCache;
-use crate::search::SearchState;
+use crate::search::{SearchMatcherKind, SearchState};
 use crate::viewport::{PageIndex, ViewportState};
 
 pub use session::PaletteSession;
@@ -51,8 +51,26 @@ impl PaletteTextPart {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum CandidateValue {
+    Command(&'static CommandSpec),
+    CommandEnumArg(&'static str),
+    SearchMatcher(SearchMatcherKind),
+    SearchResult {
+        index: usize,
+        page: PageIndex,
+    },
+    HistoryCurrent,
+    HistoryEntry(u64),
+    Outline {
+        index: usize,
+        page: PageIndex,
+        title: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaletteCandidate {
-    pub id: String,
+    pub(super) value: CandidateValue,
     pub label: Vec<PaletteTextPart>,
     pub detail: Vec<PaletteTextPart>,
 }

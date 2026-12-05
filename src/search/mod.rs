@@ -10,22 +10,5 @@ pub enum SearchMatcherKind {
     ContainsSensitive,
 }
 
-impl SearchMatcherKind {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::ContainsInsensitive => "contains-insensitive",
-            Self::ContainsSensitive => "contains-sensitive",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "contains-insensitive" => Some(Self::ContainsInsensitive),
-            "contains-sensitive" => Some(Self::ContainsSensitive),
-            _ => None,
-        }
-    }
-}
-
 pub use highlight::PageHighlight;
 pub use state::{SearchEvent, SearchNotice, SearchState};

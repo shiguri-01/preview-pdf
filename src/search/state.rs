@@ -25,7 +25,6 @@ pub struct SearchPageHit {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchPaletteEntry {
-    pub id: String,
     pub page: PageIndex,
     pub snippet: String,
     pub match_start: Option<usize>,
@@ -326,9 +325,8 @@ impl SearchState {
 }
 
 fn append_palette_entries(entries: &mut Vec<SearchPaletteEntry>, hit: &SearchPageHit) {
-    for (global_idx, occ) in (entries.len()..).zip(hit.occurrences.iter()) {
+    for occ in &hit.occurrences {
         entries.push(SearchPaletteEntry {
-            id: format!("result-{global_idx}"),
             page: hit.page,
             snippet: occ.snippet.clone(),
             match_start: occ.snippet_match_start,

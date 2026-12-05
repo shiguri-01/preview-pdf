@@ -33,14 +33,14 @@ impl PaletteKind {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PaletteOpenOptions {
     pub initial_input: String,
-    pub initial_selection_id: Option<String>,
+    pub initial_matcher: Option<SearchMatcherKind>,
 }
 
 impl PaletteOpenOptions {
     pub fn input(initial_input: impl Into<String>) -> Self {
         Self {
             initial_input: initial_input.into(),
-            initial_selection_id: None,
+            initial_matcher: None,
         }
     }
 }
@@ -114,13 +114,13 @@ pub enum ArgKind {
     String,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArgHint {
     None,
     Enum(&'static [&'static str]),
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArgSpec {
     pub name: &'static str,
     pub kind: ArgKind,
@@ -128,7 +128,7 @@ pub struct ArgSpec {
     pub hint: ArgHint,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommandSpec {
     pub id: CommandId,
     pub name: &'static str,

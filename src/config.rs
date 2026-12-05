@@ -148,7 +148,6 @@ impl PartialConfig {
             watch_settle_delay: Duration::from_millis(500),
             sequence_timeout: DEFAULT_SEQUENCE_TIMEOUT,
             prefetch_pause_after_input: Duration::from_millis(120),
-            pending_redraw_interval: Duration::from_millis(33),
             keymap,
         })
     }
@@ -167,7 +166,6 @@ pub struct AppConfig {
     pub watch_settle_delay: Duration,
     pub sequence_timeout: Duration,
     pub prefetch_pause_after_input: Duration,
-    pub pending_redraw_interval: Duration,
     pub keymap: Keymap,
 }
 

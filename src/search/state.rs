@@ -295,8 +295,11 @@ impl SearchState {
         Ok(self.hits[next_idx].page)
     }
 
-    pub fn select_page(&mut self, page: PageIndex) {
-        self.current_hit = self.hits.iter().position(|hit| hit.page == page);
+    pub fn select_page(&mut self, page: PageIndex) -> bool {
+        let next = self.hits.iter().position(|hit| hit.page == page);
+        let changed = self.current_hit != next;
+        self.current_hit = next;
+        changed
     }
 
     pub fn highlight_for_page(&self, page: PageIndex) -> Option<PageHighlight> {

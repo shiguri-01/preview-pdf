@@ -111,7 +111,7 @@ impl JumpHistory {
 
     pub fn jump_to(&mut self, current_page: PageIndex, entry_id: u64) -> Option<PageIndex> {
         if let Some(pos) = self.back_stack.iter().position(|slot| slot.id == entry_id) {
-            let target = self.back_stack[pos].clone();
+            let target = self.back_stack.remove(pos)?;
             let current_slot = self.new_slot(current_page, self.current_cause.clone());
             Self::push_bounded(&mut self.back_stack, current_slot);
             self.current_cause = target.cause;
@@ -122,7 +122,7 @@ impl JumpHistory {
             .iter()
             .position(|slot| slot.id == entry_id)
         {
-            let target = self.forward_stack[pos].clone();
+            let target = self.forward_stack.remove(pos)?;
             let current_slot = self.new_slot(current_page, self.current_cause.clone());
             Self::push_bounded(&mut self.back_stack, current_slot);
             self.current_cause = target.cause;
@@ -236,5 +236,20 @@ mod tests {
         assert_eq!(history.back(PageIndex(7)), Some(PageIndex(5)));
         assert_eq!(history.back(PageIndex(5)), Some(PageIndex(0)));
         assert_eq!(history.forward(PageIndex(0)), Some(PageIndex(5)));
+
+        // Jumping via the history list removes the target from its stack and records the departure.
+        let entries = history.entries(PageIndex(5));
+        let fwd_entry = entries
+            .iter()
+            .find(|e| e.display_index > 0 && e.page == PageIndex(7))
+            .expect("page 7 should be in forward stack");
+        assert_eq!(
+            history.jump_to(PageIndex(5), fwd_entry.entry_id),
+            Some(PageIndex(7))
+        );
+        let after_jump = history.entries(PageIndex(7));
+        assert!(after_jump.iter().all(|e| e.entry_id != fwd_entry.entry_id));
+        assert_eq!(after_jump.iter().filter(|e| e.is_current).count(), 1);
+        assert_eq!(history.back(PageIndex(7)), Some(PageIndex(5)));
     }
 }

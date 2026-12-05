@@ -92,6 +92,7 @@ struct PrefetchStep {
 
 pub struct PreparedScene {
     pub scene: RenderScene,
+    #[cfg(any(test, feature = "dev-tools"))]
     pub all_ready: bool,
     pub any_pending: bool,
     pub any_failed: bool,
@@ -347,6 +348,7 @@ impl RenderEngine {
 
         PreparedScene {
             scene,
+            #[cfg(any(test, feature = "dev-tools"))]
             all_ready,
             any_pending,
             any_failed,

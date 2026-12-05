@@ -199,8 +199,8 @@ impl Viewer {
         });
     }
 
-    pub fn clear_notice(&mut self) {
-        self.notice = None;
+    pub fn clear_notice(&mut self) -> bool {
+        self.notice.take().is_some()
     }
 
     pub fn clear_render_notices(&mut self) {
@@ -426,24 +426,27 @@ impl Viewer {
                 Ok((ViewerEffects::REDRAW, None))
             }
             Action::JumpSearchResult { page } => {
-                self.clear_notice();
-                self.search.select_page(page);
+                let cleared = self.clear_notice();
+                let selected_changed = self.search.select_page(page);
                 let query = self.search.query().to_string();
                 let changed = self.navigate_to(page, NavCause::Search { query });
-                Ok((ViewerEffects::redraw_if(changed), None))
+                Ok((
+                    ViewerEffects::redraw_if(changed || selected_changed || cleared),
+                    None,
+                ))
             }
             Action::JumpHistory { entry_id } => {
-                self.clear_notice();
+                let cleared = self.clear_notice();
                 let changed = self
                     .history
                     .jump_to(self.viewport.page, entry_id)
                     .is_some_and(|target| self.navigate_to(target, NavCause::HistoryMove));
-                Ok((ViewerEffects::redraw_if(changed), None))
+                Ok((ViewerEffects::redraw_if(changed || cleared), None))
             }
             Action::JumpOutline { page, title } => {
-                self.clear_notice();
+                let cleared = self.clear_notice();
                 let changed = self.navigate_to(page, NavCause::Outline { title });
-                Ok((ViewerEffects::redraw_if(changed), None))
+                Ok((ViewerEffects::redraw_if(changed || cleared), None))
             }
             Action::Command(cmd) => self.apply_command(cmd, keymap, viewer_area, search_worker),
         }
@@ -454,8 +457,8 @@ impl Viewer {
         if changed {
             self.view_revision += 1;
         }
-        self.clear_notice();
-        ViewerEffects::redraw_if(changed)
+        let cleared = self.clear_notice();
+        ViewerEffects::redraw_if(changed || cleared)
     }
 
     fn apply_command(
@@ -478,27 +481,27 @@ impl Viewer {
                     .viewport
                     .next_page(self.viewport.page, self.doc.page_count());
                 let changed = self.navigate_to(target, NavCause::Step);
-                self.clear_notice();
-                Ok((ViewerEffects::redraw_if(changed), None))
+                let cleared = self.clear_notice();
+                Ok((ViewerEffects::redraw_if(changed || cleared), None))
             }
             BoundCommand::PrevPage => {
                 let target = self
                     .viewport
                     .prev_page(self.viewport.page, self.doc.page_count());
                 let changed = self.navigate_to(target, NavCause::Step);
-                self.clear_notice();
-                Ok((ViewerEffects::redraw_if(changed), None))
+                let cleared = self.clear_notice();
+                Ok((ViewerEffects::redraw_if(changed || cleared), None))
             }
             BoundCommand::FirstPage => {
                 let changed = self.navigate_to(PageIndex(0), NavCause::FirstPage);
-                self.clear_notice();
-                Ok((ViewerEffects::redraw_if(changed), None))
+                let cleared = self.clear_notice();
+                Ok((ViewerEffects::redraw_if(changed || cleared), None))
             }
             BoundCommand::LastPage => {
                 let last = PageIndex(self.doc.page_count().saturating_sub(1));
                 let changed = self.navigate_to(last, NavCause::LastPage);
-                self.clear_notice();
-                Ok((ViewerEffects::redraw_if(changed), None))
+                let cleared = self.clear_notice();
+                Ok((ViewerEffects::redraw_if(changed || cleared), None))
             }
             BoundCommand::GotoPage(page) => {
                 let page_count = self.doc.page_count();
@@ -506,8 +509,8 @@ impl Viewer {
                     return Err(AppError::page_out_of_range(page.display(), page_count));
                 }
                 let changed = self.navigate_to(page, NavCause::GotoPage);
-                self.clear_notice();
-                Ok((ViewerEffects::redraw_if(changed), None))
+                let cleared = self.clear_notice();
+                Ok((ViewerEffects::redraw_if(changed || cleared), None))
             }
             BoundCommand::SetZoom(value) => {
                 if !value.is_finite() || value <= 0.0 {
@@ -523,10 +526,10 @@ impl Viewer {
             }
             BoundCommand::ZoomReset => Ok((self.apply_zoom(1.0), None)),
             BoundCommand::Pan { direction, amount } => {
-                self.clear_notice();
+                let cleared = self.clear_notice();
                 if self.viewport.zoom <= 1.0 {
                     self.viewport.pan = PanOffset::default();
-                    return Ok((ViewerEffects::NONE, None));
+                    return Ok((ViewerEffects::redraw_if(cleared), None));
                 }
                 let cells = match amount {
                     PanAmount::DefaultStep => {
@@ -553,7 +556,7 @@ impl Viewer {
                 Ok((ViewerEffects::REDRAW, None))
             }
             BoundCommand::LayoutSingle => {
-                self.clear_notice();
+                let cleared = self.clear_notice();
                 let changed = self.viewport.layout != LayoutMode::Single;
                 self.viewport.layout = LayoutMode::Single;
                 self.viewport.normalize_current_page(self.doc.page_count());
@@ -561,10 +564,10 @@ impl Viewer {
                     self.view_revision += 1;
                     self.palette_data_revision += 1;
                 }
-                Ok((ViewerEffects::redraw_if(changed), None))
+                Ok((ViewerEffects::redraw_if(changed || cleared), None))
             }
             BoundCommand::LayoutSpread { direction, cover } => {
-                self.clear_notice();
+                let cleared = self.clear_notice();
                 let prev = (
                     self.viewport.layout,
                     self.viewport.spread_direction,
@@ -590,7 +593,7 @@ impl Viewer {
                     self.view_revision += 1;
                     self.palette_data_revision += 1;
                 }
-                Ok((ViewerEffects::redraw_if(changed), None))
+                Ok((ViewerEffects::redraw_if(changed || cleared), None))
             }
             BoundCommand::OpenPalette { kind, options } => {
                 self.open_palette(kind, options, keymap)?;
@@ -729,34 +732,31 @@ impl Viewer {
             }
             BoundCommand::CancelSearch => {
                 let canceled = self.search.cancel(search_worker);
-                self.clear_notice();
+                let cleared = self.clear_notice();
                 self.palette_data_revision += 1;
-                Ok((ViewerEffects::redraw_if(canceled), None))
+                Ok((ViewerEffects::redraw_if(canceled || cleared), None))
             }
             BoundCommand::HistoryBack => {
-                self.clear_notice();
+                let cleared = self.clear_notice();
                 let Some(target) = self.history.back(self.viewport.page) else {
-                    return Ok((ViewerEffects::NONE, None));
+                    return Ok((ViewerEffects::redraw_if(cleared), None));
                 };
                 let changed = self.navigate_to(target, NavCause::HistoryMove);
-                self.palette_data_revision += 1;
-                Ok((ViewerEffects::redraw_if(changed), None))
+                Ok((ViewerEffects::redraw_if(changed || cleared), None))
             }
             BoundCommand::HistoryForward => {
-                self.clear_notice();
+                let cleared = self.clear_notice();
                 let Some(target) = self.history.forward(self.viewport.page) else {
-                    return Ok((ViewerEffects::NONE, None));
+                    return Ok((ViewerEffects::redraw_if(cleared), None));
                 };
                 let changed = self.navigate_to(target, NavCause::HistoryMove);
-                self.palette_data_revision += 1;
-                Ok((ViewerEffects::redraw_if(changed), None))
+                Ok((ViewerEffects::redraw_if(changed || cleared), None))
             }
             BoundCommand::OpenHistory => {
                 self.open_palette(PaletteKind::History, PaletteOpenOptions::default(), keymap)?;
                 Ok((ViewerEffects::REDRAW, None))
             }
             BoundCommand::OpenOutline => {
-                self.outline.ensure_loaded(&self.doc)?;
                 self.open_palette(PaletteKind::Outline, PaletteOpenOptions::default(), keymap)?;
                 Ok((ViewerEffects::REDRAW, None))
             }

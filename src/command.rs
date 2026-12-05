@@ -681,6 +681,11 @@ fn parse_zoom(args_text: &str) -> AppResult<BoundCommand> {
     let value = value_text
         .parse::<f32>()
         .map_err(|_| AppError::invalid_argument("zoom ratio must be f32"))?;
+    if !value.is_finite() || value <= 0.0 {
+        return Err(AppError::invalid_argument(
+            "zoom ratio must be a positive finite value",
+        ));
+    }
     Ok(BoundCommand::SetZoom(value))
 }
 
@@ -872,6 +877,10 @@ mod tests {
             "zoom 1.0 2.0",
             "pan",
             "pan sideways",
+            "zoom NaN",
+            "zoom inf",
+            "zoom -1",
+            "zoom 0",
             "pan left abc",
             "pan left 1 2",
             "layout-spread sideways",
@@ -889,7 +898,7 @@ mod tests {
 
     #[test]
     fn parse_user_command_text_enforces_invocation_and_search_preconditions() {
-        assert!(parse_user_command_text("palette-submit", false).is_err());
+        assert!(parse_user_command_text("palette.submit", false).is_err());
         assert!(parse_user_command_text("close-help", true).is_err());
 
         assert!(parse_user_command_text("next-search-hit", false).is_err());

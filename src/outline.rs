@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use crate::error::AppResult;
 use crate::pdf::{DocEpoch, OutlineNode, PdfDocument};
 use crate::viewport::PageIndex;
@@ -18,32 +16,31 @@ pub struct OutlineCache {
 
 struct LoadedOutline {
     epoch: DocEpoch,
-    entries: Arc<[OutlineEntry]>,
+    entries: Vec<OutlineEntry>,
 }
 
 impl OutlineCache {
-    pub fn ensure_loaded(&mut self, doc: &PdfDocument) -> AppResult<Arc<[OutlineEntry]>> {
-        if let Some(loaded) = &self.loaded
-            && loaded.epoch == doc.epoch()
-        {
-            return Ok(Arc::clone(&loaded.entries));
+    pub fn ensure_loaded(&mut self, doc: &PdfDocument) -> AppResult<&[OutlineEntry]> {
+        let needs_load = self
+            .loaded
+            .as_ref()
+            .is_none_or(|loaded| loaded.epoch != doc.epoch());
+        if needs_load {
+            let nodes = doc.extract_outline()?;
+            let mut entries = Vec::new();
+            flatten_outline(&nodes, 0, &mut entries);
+            self.loaded = Some(LoadedOutline {
+                epoch: doc.epoch(),
+                entries,
+            });
         }
-
-        let nodes = doc.extract_outline()?;
-        let mut entries = Vec::new();
-        flatten_outline(&nodes, 0, &mut entries);
-        let entries: Arc<[OutlineEntry]> = Arc::from(entries);
-        self.loaded = Some(LoadedOutline {
-            epoch: doc.epoch(),
-            entries: Arc::clone(&entries),
-        });
-        Ok(entries)
+        Ok(self.entries())
     }
 
     pub fn entries(&self) -> &[OutlineEntry] {
         self.loaded
             .as_ref()
-            .map(|loaded| loaded.entries.as_ref())
+            .map(|loaded| loaded.entries.as_slice())
             .unwrap_or(&[])
     }
 

@@ -316,7 +316,7 @@ impl ReloadState {
 
     #[cfg(any(test, feature = "dev-tools"))]
     fn is_busy(&self) -> bool {
-        self.in_flight.is_some() || self.pending.is_some()
+        self.in_flight.is_some() || self.pending.is_some() || self.retry_deadline.is_some()
     }
 
     fn request(&mut self, manual: bool, path: &Path, tx: &UnboundedSender<RuntimeEvent>) {
@@ -405,26 +405,19 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
 
     let mut reload = ReloadState::new();
     let mut dirty = true;
-    let mut last_input_at = Instant::now() - config.prefetch_pause_after_input;
-    let mut last_pending_redraw = Instant::now();
+    let mut last_input_at: Option<Instant> = None;
 
     let output = loop {
         let term_size = surface
             .size()
             .map_err(|source| AppError::io_with_context(source, "reading terminal size"))?;
         let layout = split_layout(Rect::new(0, 0, term_size.width, term_size.height));
-        let interactive_window = last_input_at.elapsed() < config.prefetch_pause_after_input;
+        let interactive_window =
+            last_input_at.is_some_and(|at| at.elapsed() < config.prefetch_pause_after_input);
 
         let prepared = render.prepare_and_dispatch(&mut viewer, layout.viewer, interactive_window);
         if viewer.sync_overlay(resolver.keymap()) {
             dirty = true;
-        }
-        if prepared.any_pending
-            && !prepared.all_ready
-            && last_pending_redraw.elapsed() >= config.pending_redraw_interval
-        {
-            dirty = true;
-            render.perf.record_redraw(RedrawReason::PendingWork);
         }
 
         if dirty {
@@ -470,9 +463,6 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
             if let Some(max_scroll) = clamped_help_max {
                 viewer.clamp_help_scroll(max_scroll);
             }
-            if !prepared.all_ready {
-                last_pending_redraw = Instant::now();
-            }
             dirty = false;
         }
 
@@ -508,12 +498,11 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
         if let Some(d) = resolver.deadline() {
             next_deadline = Some(next_deadline.map_or(d, |cur| cur.min(d)));
         }
-        if render.has_prefetch_pending() && interactive_window {
-            let d = last_input_at + config.prefetch_pause_after_input;
-            next_deadline = Some(next_deadline.map_or(d, |cur| cur.min(d)));
-        }
-        if prepared.any_pending && !prepared.all_ready {
-            let d = last_pending_redraw + config.pending_redraw_interval;
+        if render.has_prefetch_pending()
+            && interactive_window
+            && let Some(at) = last_input_at
+        {
+            let d = at + config.prefetch_pause_after_input;
             next_deadline = Some(next_deadline.map_or(d, |cur| cur.min(d)));
         }
         if let Some(d) = reload.retry_deadline {
@@ -529,40 +518,7 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
             }, if next_deadline.is_some() => None,
         };
 
-        // Check conditional timers upon wakeup
-        match resolver.flush_timeout(&viewer.key_context()) {
-            TimeoutResolution::NotDue => {}
-            TimeoutResolution::Cleared => {
-                dirty = true;
-                render.perf.record_redraw(RedrawReason::Timer);
-            }
-            TimeoutResolution::Dispatch(cmd) => {
-                let mut effects = viewer.apply(
-                    Action::Command(cmd),
-                    resolver.keymap(),
-                    layout.viewer,
-                    Some(&mut search_worker),
-                );
-                resolver.reconcile(&viewer.key_context());
-                effects.redraw = true;
-                if apply_effects(
-                    effects,
-                    &mut dirty,
-                    &mut reload,
-                    &viewer.doc,
-                    &tx,
-                    &mut render.perf,
-                    RedrawReason::Timer,
-                ) {
-                    break driver.on_break()?;
-                }
-            }
-        }
-        if reload.take_due_retry(Instant::now()) {
-            reload.start(false, viewer.doc.path(), &tx);
-        }
-
-        // Drain incoming event(s) in batch
+        // Drain incoming event(s) in batch before flushing expired timers so arriving input wins races.
         let mut should_break = false;
         let mut batch = Vec::new();
         if let Some(ev) = first_event {
@@ -581,7 +537,7 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
                     Event::Key(key)
                         if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
                     {
-                        last_input_at = Instant::now();
+                        last_input_at = Some(Instant::now());
                         let effects = viewer.handle_key_event(
                             key,
                             &mut resolver,
@@ -602,7 +558,7 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
                         }
                     }
                     Event::Resize(_, _) => {
-                        last_input_at = Instant::now();
+                        last_input_at = Some(Instant::now());
                         dirty = true;
                         render.perf.record_redraw(RedrawReason::Input);
                     }
@@ -621,6 +577,7 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
                         layout.viewer,
                         Some(&mut search_worker),
                     );
+                    resolver.reconcile(&viewer.key_context());
                     if apply_effects(
                         effects,
                         &mut dirty,
@@ -706,6 +663,38 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
 
         if should_break {
             break driver.on_break()?;
+        }
+
+        match resolver.flush_timeout(&viewer.key_context()) {
+            TimeoutResolution::NotDue => {}
+            TimeoutResolution::Cleared => {
+                dirty = true;
+                render.perf.record_redraw(RedrawReason::Timer);
+            }
+            TimeoutResolution::Dispatch(cmd) => {
+                let mut effects = viewer.apply(
+                    Action::Command(cmd),
+                    resolver.keymap(),
+                    layout.viewer,
+                    Some(&mut search_worker),
+                );
+                resolver.reconcile(&viewer.key_context());
+                effects.redraw = true;
+                if apply_effects(
+                    effects,
+                    &mut dirty,
+                    &mut reload,
+                    &viewer.doc,
+                    &tx,
+                    &mut render.perf,
+                    RedrawReason::Timer,
+                ) {
+                    break driver.on_break()?;
+                }
+            }
+        }
+        if reload.take_due_retry(Instant::now()) {
+            reload.start(false, viewer.doc.path(), &tx);
         }
     };
 

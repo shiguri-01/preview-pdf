@@ -200,17 +200,18 @@ fn parse_angle_key(token: &str) -> AppResult<ShortcutKey> {
         return Ok(ShortcutKey::char(','));
     }
 
-    let parts: Vec<&str> = token.split('-').collect();
-    if parts.iter().any(|part| part.is_empty()) {
-        return Err(AppError::invalid_argument(format!(
-            "unknown key name: {token}"
-        )));
-    }
-
-    let key_name = parts[parts.len() - 1].to_ascii_lowercase();
     let mut modifiers = KeyModifiers::NONE;
-    for modifier in &parts[..parts.len() - 1] {
-        let modifier = modifier.to_ascii_lowercase();
+    let mut remaining = token;
+    while let Some((head, rest)) = remaining.split_once('-') {
+        if head.is_empty() && rest.is_empty() {
+            break;
+        }
+        if rest.is_empty() {
+            return Err(AppError::invalid_argument(format!(
+                "unknown key name: {token}"
+            )));
+        }
+        let modifier = head.to_ascii_lowercase();
         let bit = match modifier.as_str() {
             "c" | "ctrl" | "control" => KeyModifiers::CONTROL,
             "m" | "alt" => KeyModifiers::ALT,
@@ -227,12 +228,27 @@ fn parse_angle_key(token: &str) -> AppResult<ShortcutKey> {
             )));
         }
         modifiers.insert(bit);
+        remaining = rest;
     }
 
+    let key_name = remaining.to_ascii_lowercase();
     let mut code = parse_base_key(&key_name)?;
     if code == KeyCode::Tab && modifiers.contains(KeyModifiers::SHIFT) {
         code = KeyCode::BackTab;
         modifiers.remove(KeyModifiers::SHIFT);
+    } else if let KeyCode::Char(ch) = code
+        && modifiers.contains(KeyModifiers::SHIFT)
+    {
+        if ch.is_ascii_alphabetic() {
+            if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+                code = KeyCode::Char(ch.to_ascii_uppercase());
+            }
+            modifiers.remove(KeyModifiers::SHIFT);
+        } else {
+            return Err(AppError::invalid_argument(format!(
+                "shift modifier is not supported with character key: {token}"
+            )));
+        }
     }
     ShortcutKey::try_new(code, modifiers).map_err(AppError::invalid_argument)
 }
@@ -730,6 +746,16 @@ impl SequenceResolver {
             return KeyResolution::Cleared;
         }
 
+        self.resolve_single_or_sequence(event, key, ctx, true)
+    }
+
+    fn resolve_single_or_sequence(
+        &mut self,
+        event: KeyEvent,
+        key: ShortcutKey,
+        ctx: &KeyContext,
+        allow_retry_on_miss: bool,
+    ) -> KeyResolution {
         // Numeric count prefix in Normal scope (e.g. `42G`)
         if self.pending_keys.is_empty()
             && self.keymap.has_numeric_goto_in(ctx)
@@ -778,19 +804,9 @@ impl SequenceResolver {
             (None, false) => {
                 let had_prefix = self.pending_keys.len() > 1;
                 self.clear();
-                if had_prefix {
-                    // Retry the trailing key by itself if a multi-key prefix missed.
-                    let single = self.keymap.match_exact(&[key], ctx);
-                    if let Some(cmd) = single.command
-                        && !single.has_longer_prefix
-                    {
-                        return KeyResolution::Dispatch(cmd);
-                    }
-                    if single.has_longer_prefix {
-                        self.pending_keys.push(key);
-                        self.started_at = Some(Instant::now());
-                        return KeyResolution::Pending;
-                    }
+                if allow_retry_on_miss && had_prefix {
+                    // Retry the trailing key by itself (including numeric count) if a prefix missed.
+                    return self.resolve_single_or_sequence(event, key, ctx, false);
                 }
                 KeyResolution::Unbound(event)
             }
@@ -1214,12 +1230,17 @@ mod tests {
         );
 
         assert!(parse_keymap_patch("normal", "j", Some("help-scroll-down")).is_err());
-        assert!(parse_keymap_patch("help", "j", Some("palette-submit")).is_err());
+        assert!(parse_keymap_patch("help", "j", Some("palette.submit")).is_err());
         assert!(
             parse_keymap_patch("normal.search-inactive", "n", Some("next-search-hit")).is_err()
         );
         assert!(
-            parse_keymap_patch("palette.outline", "<up>", Some("palette-history-older")).is_err()
+            parse_keymap_patch(
+                "palette.outline",
+                "<up>",
+                Some("palette.input-history-older")
+            )
+            .is_err()
         );
     }
 
@@ -1267,5 +1288,40 @@ mod tests {
             super::TimeoutResolution::Cleared
         );
         assert!(!resolver.has_pending());
+    }
+
+    #[test]
+    fn angle_keys_support_dash_and_shift_letters() {
+        let ctrl_dash = parse_key_sequence("<c-->").expect("ctrl-dash should parse");
+        assert_eq!(ctrl_dash, vec![ShortcutKey::ctrl('-')]);
+
+        let shift_g = parse_key_sequence("<S-g>").expect("shift-letter should normalize case");
+        assert_eq!(shift_g, vec![ShortcutKey::char('G')]);
+
+        let ctrl_shift_g = parse_key_sequence("<C-S-g>").expect("ctrl-shift-letter should parse");
+        assert_eq!(ctrl_shift_g, vec![ShortcutKey::ctrl('g')]);
+
+        assert!(parse_key_sequence("<S-1>").is_err());
+        assert!(parse_key_sequence("<c->").is_err());
+    }
+
+    #[test]
+    fn missed_sequence_prefix_retries_trailing_numeric_count() {
+        let km = Keymap::default();
+        let mut resolver = SequenceResolver::new(km, Duration::from_secs(1));
+        let normal = normal_ctx(false);
+
+        assert_eq!(
+            resolver.handle_key(key(KeyCode::Char('g'), KeyModifiers::NONE), &normal),
+            KeyResolution::Pending
+        );
+        assert_eq!(
+            resolver.handle_key(key(KeyCode::Char('2'), KeyModifiers::NONE), &normal),
+            KeyResolution::Pending
+        );
+        assert_eq!(
+            resolver.handle_key(key(KeyCode::Char('G'), KeyModifiers::SHIFT), &normal),
+            KeyResolution::Dispatch(BoundCommand::GotoPage(PageIndex::new(1)))
+        );
     }
 }

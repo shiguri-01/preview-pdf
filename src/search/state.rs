@@ -69,7 +69,7 @@ pub struct SearchState {
     in_progress: bool,
     hit_pages_progress: usize,
     hits: Vec<SearchPageHit>,
-    palette_entries: Arc<[SearchPaletteEntry]>,
+    palette_entries: Vec<SearchPaletteEntry>,
     current_hit: Option<usize>,
     warned_highlight_unavailable: bool,
     warned_page_skipped: bool,
@@ -137,7 +137,7 @@ impl SearchState {
         self.active_doc_epoch = Some(doc.epoch());
         self.hit_pages_progress = 0;
         self.hits.clear();
-        self.palette_entries = Arc::from([]);
+        self.palette_entries.clear();
         self.current_hit = None;
         self.in_progress = worker.is_some();
         self.warned_highlight_unavailable = false;
@@ -158,7 +158,7 @@ impl SearchState {
         self.in_progress = false;
         self.hit_pages_progress = 0;
         self.hits.clear();
-        self.palette_entries = Arc::from([]);
+        self.palette_entries.clear();
         self.current_hit = None;
         self.warned_highlight_unavailable = false;
         self.warned_page_skipped = false;
@@ -173,13 +173,14 @@ impl SearchState {
     ) {
         let active_query = self.is_active().then(|| (self.query.clone(), self.matcher));
         if let Some(worker) = worker {
-            worker.evict_doc(old_epoch);
-            worker.prewarm(Arc::clone(&new_doc));
             if let Some((query, matcher)) = active_query {
-                self.submit(Some(worker), new_doc, query, matcher);
+                self.submit(Some(worker), Arc::clone(&new_doc), query, matcher);
             } else {
+                self.active_job_id = worker.cancel();
                 self.active_doc_epoch = Some(new_doc.epoch());
             }
+            worker.evict_doc(old_epoch);
+            worker.prewarm(new_doc);
         } else if let Some((query, matcher)) = active_query {
             self.submit(None, new_doc, query, matcher);
         }
@@ -205,8 +206,8 @@ impl SearchState {
                 self.hit_pages_progress = hit_pages;
                 self.in_progress = true;
                 if let Some(hit) = new_hit {
+                    append_palette_entries(&mut self.palette_entries, &hit);
                     self.hits.push(hit);
-                    self.palette_entries = build_palette_entries(&self.hits);
                 }
                 (changed, SearchNotice::None)
             }
@@ -324,22 +325,24 @@ impl SearchState {
     }
 }
 
-fn build_palette_entries(hits: &[SearchPageHit]) -> Arc<[SearchPaletteEntry]> {
-    let mut entries = Vec::new();
-    let mut global_idx = 0usize;
-    for hit in hits {
-        for occ in &hit.occurrences {
-            entries.push(SearchPaletteEntry {
-                id: format!("result-{global_idx}"),
-                page: hit.page,
-                snippet: occ.snippet.clone(),
-                match_start: occ.snippet_match_start,
-                match_end: occ.snippet_match_end,
-            });
-            global_idx += 1;
-        }
+fn append_palette_entries(entries: &mut Vec<SearchPaletteEntry>, hit: &SearchPageHit) {
+    for (global_idx, occ) in (entries.len()..).zip(hit.occurrences.iter()) {
+        entries.push(SearchPaletteEntry {
+            id: format!("result-{global_idx}"),
+            page: hit.page,
+            snippet: occ.snippet.clone(),
+            match_start: occ.snippet_match_start,
+            match_end: occ.snippet_match_end,
+        });
     }
-    Arc::from(entries)
+}
+
+fn build_palette_entries(hits: &[SearchPageHit]) -> Vec<SearchPaletteEntry> {
+    let mut entries = Vec::new();
+    for hit in hits {
+        append_palette_entries(&mut entries, hit);
+    }
+    entries
 }
 
 #[cfg(test)]
@@ -400,6 +403,25 @@ mod tests {
         let doc2 = doc_from_text_pages(&["only one target"]);
         state.on_document_reloaded(Some(&mut worker), doc1.epoch(), doc2);
         assert!(state.is_active());
+
+        let reloaded_completed = loop {
+            let drained: Vec<SearchEvent> = events.lock().expect("lock").drain(..).collect();
+            let mut finished = false;
+            for ev in drained {
+                let (_, _) = state.handle_event(ev);
+                if !state.is_in_progress() {
+                    finished = true;
+                    break;
+                }
+            }
+            if finished {
+                break true;
+            }
+            std::thread::yield_now();
+        };
+        assert!(reloaded_completed);
+        assert_eq!(state.palette_entries().len(), 1);
+        assert_eq!(state.status_bar_segment().as_deref(), Some("SEARCH 1 hits"));
     }
 
     #[test]

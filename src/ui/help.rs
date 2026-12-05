@@ -88,7 +88,7 @@ fn build_help_lines(keymap: &Keymap) -> Vec<Line<'static>> {
                 if keys.is_empty() {
                     return None;
                 }
-                let key_col = format!("{:<16}", keys.join("/"));
+                let key_col = format!("{:<15} ", keys.join("/"));
                 Some(Line::from(vec![
                     Span::styled(key_col, primary_text()),
                     Span::styled(spec.title, secondary_text()),
@@ -138,10 +138,35 @@ fn wrapped_line_rows(line: &Line<'_>, max_width: usize) -> usize {
         if w > max_width {
             let extra = (col + w).saturating_sub(1) / max_width;
             rows += extra;
-            col = (col + w) % max_width;
+            let rem = (col + w) % max_width;
+            col = if rem == 0 { max_width } else { rem };
         } else {
             col += w;
         }
     }
     rows
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::text::Line;
+
+    use crate::keymap::Keymap;
+
+    use super::{build_help_lines, wrapped_line_rows};
+
+    #[test]
+    fn help_lines_separate_long_key_columns_and_wrap_exact_width_chunks() {
+        let lines = build_help_lines(&Keymap::default());
+        for line in &lines {
+            if line.spans.len() == 2 {
+                assert!(line.spans[0].content.ends_with(' '));
+            }
+        }
+
+        // A 4-char word wrapped at max_width=4 fills row 1 cleanly without losing col=4.
+        assert_eq!(wrapped_line_rows(&Line::from("abcd e"), 4), 2);
+        // A word longer than max_width that ends on an exact boundary wraps the next word to row 3.
+        assert_eq!(wrapped_line_rows(&Line::from("abcdefgh x"), 4), 3);
+    }
 }

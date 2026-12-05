@@ -2,7 +2,7 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use unicode_truncate::UnicodeTruncateStr;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -64,9 +64,9 @@ pub fn draw_error_overlay(frame: &mut Frame<'_>, area: Rect, message: &str) {
     if inner.width == 0 || inner.height == 0 {
         return;
     }
-    let (text, _) = message.unicode_truncate(inner.width as usize);
     frame.render_widget(
-        Paragraph::new(text)
+        Paragraph::new(message)
+            .wrap(Wrap { trim: true })
             .alignment(Alignment::Center)
             .style(error_text()),
         inner,

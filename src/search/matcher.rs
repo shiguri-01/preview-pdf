@@ -86,17 +86,24 @@ fn build_hit_snippet(
         .saturating_add(1)
         .min(glyphs.len());
 
+    let normalize_char = |ch: char| -> char {
+        if ch.is_whitespace() || ch.is_control() {
+            ' '
+        } else {
+            ch
+        }
+    };
     let before: String = glyphs[context_start..match_start]
         .iter()
-        .map(|glyph| glyph.ch)
+        .map(|glyph| normalize_char(glyph.ch))
         .collect();
     let matched: String = glyphs[match_start..=match_end]
         .iter()
-        .map(|glyph| glyph.ch)
+        .map(|glyph| normalize_char(glyph.ch))
         .collect();
     let after: String = glyphs[match_end + 1..context_end]
         .iter()
-        .map(|glyph| glyph.ch)
+        .map(|glyph| normalize_char(glyph.ch))
         .collect();
 
     let mut snippet = String::new();
@@ -246,6 +253,25 @@ mod tests {
         assert_eq!(occs.len(), 1);
         assert_eq!(occs[0].match_start, 0);
         assert_eq!(occs[0].match_end, 5);
+
+        let multiline = vec![
+            glyph('a', 10.0, 20.0, 18.0, 32.0),
+            glyph('\n', 18.0, 20.0, 20.0, 32.0),
+            glyph('b', 20.0, 20.0, 28.0, 32.0),
+            glyph('\t', 28.0, 20.0, 32.0, 32.0),
+            glyph('c', 32.0, 20.0, 40.0, 32.0),
+        ];
+        let mut occ = SearchOccurrence {
+            match_start: 2,
+            match_end: 2,
+            rects: Vec::new(),
+            snippet: String::new(),
+            snippet_match_start: None,
+            snippet_match_end: None,
+        };
+        apply_hit_snippet(&mut occ, &multiline);
+        assert_eq!(occ.snippet, "a b c");
+        assert!(!occ.snippet.contains('\n') && !occ.snippet.contains('\t'));
     }
 
     #[test]

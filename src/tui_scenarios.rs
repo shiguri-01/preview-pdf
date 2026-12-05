@@ -387,7 +387,7 @@ async fn terminal_resize_rerenders_cleanly() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn document_reload_clamps_current_page_and_updates_page_count() {
     let pdf = TempPdf::text("reload", &["Old 1", "Old 2", "Old 3"]);
-    // HayroPdfBackend reads bytes into memory on open(), so rewriting the file on
+    // PdfDocument reads bytes into memory on open(), so rewriting the file on
     // disk afterward lets ReloadFile exercise the full reload path from disk.
     let backend = pdf.open_backend();
     fs::write(pdf.path(), build_pdf(&["New 1", "New 2"]))

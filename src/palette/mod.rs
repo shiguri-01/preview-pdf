@@ -55,7 +55,6 @@ pub struct PaletteCandidate {
     pub id: String,
     pub label: Vec<PaletteTextPart>,
     pub detail: Vec<PaletteTextPart>,
-    pub match_text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

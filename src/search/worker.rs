@@ -156,6 +156,7 @@ fn worker_main(
     let mut pending = PendingRequests::default();
     let mut page_cache = SearchPageCache::new();
     let mut prewarm_finished = HashSet::<DocEpoch>::new();
+    let mut evicted_epochs = HashSet::<DocEpoch>::new();
 
     loop {
         if let Some(job) = pending.query.take() {
@@ -167,6 +168,7 @@ fn worker_main(
                 &mut pending,
                 &mut page_cache,
                 &mut prewarm_finished,
+                &mut evicted_epochs,
             ) {
                 Control::Continue => continue,
                 Control::Shutdown => break,
@@ -180,6 +182,7 @@ fn worker_main(
                 &mut pending,
                 &mut page_cache,
                 &mut prewarm_finished,
+                &mut evicted_epochs,
             ) {
                 Control::Continue => continue,
                 Control::Shutdown => break,
@@ -187,14 +190,53 @@ fn worker_main(
         }
 
         match request_rx.recv() {
-            Ok(WorkerRequest::Query(job)) => pending.query = Some(job),
-            Ok(WorkerRequest::Prewarm(doc)) => pending.prewarm = Some(doc),
+            Ok(WorkerRequest::Query(job)) => {
+                if !evicted_epochs.contains(&job.doc.epoch()) {
+                    pending.query = Some(job);
+                }
+            }
+            Ok(WorkerRequest::Prewarm(doc)) => {
+                if !evicted_epochs.contains(&doc.epoch()) {
+                    pending.prewarm = Some(doc);
+                }
+            }
             Ok(WorkerRequest::EvictDoc(epoch)) => {
-                page_cache.evict_epoch(epoch);
-                prewarm_finished.remove(&epoch);
+                evict_epoch(
+                    epoch,
+                    &mut pending,
+                    &mut page_cache,
+                    &mut prewarm_finished,
+                    &mut evicted_epochs,
+                );
             }
             Ok(WorkerRequest::Shutdown) | Err(_) => break,
         }
+    }
+}
+
+fn evict_epoch(
+    epoch: DocEpoch,
+    pending: &mut PendingRequests,
+    page_cache: &mut SearchPageCache,
+    prewarm_finished: &mut HashSet<DocEpoch>,
+    evicted_epochs: &mut HashSet<DocEpoch>,
+) {
+    evicted_epochs.insert(epoch);
+    page_cache.evict_epoch(epoch);
+    prewarm_finished.remove(&epoch);
+    if pending
+        .prewarm
+        .as_ref()
+        .is_some_and(|doc| doc.epoch() == epoch)
+    {
+        pending.prewarm = None;
+    }
+    if pending
+        .query
+        .as_ref()
+        .is_some_and(|job| job.doc.epoch() == epoch)
+    {
+        pending.query = None;
     }
 }
 
@@ -203,18 +245,22 @@ fn drain_requests(
     pending: &mut PendingRequests,
     page_cache: &mut SearchPageCache,
     prewarm_finished: &mut HashSet<DocEpoch>,
+    evicted_epochs: &mut HashSet<DocEpoch>,
 ) -> Control {
     loop {
         match request_rx.try_recv() {
             Ok(WorkerRequest::Query(job)) => {
-                pending.query = Some(job);
+                if !evicted_epochs.contains(&job.doc.epoch()) {
+                    pending.query = Some(job);
+                }
             }
             Ok(WorkerRequest::Prewarm(doc)) => {
-                pending.prewarm = Some(doc);
+                if !evicted_epochs.contains(&doc.epoch()) {
+                    pending.prewarm = Some(doc);
+                }
             }
             Ok(WorkerRequest::EvictDoc(epoch)) => {
-                page_cache.evict_epoch(epoch);
-                prewarm_finished.remove(&epoch);
+                evict_epoch(epoch, pending, page_cache, prewarm_finished, evicted_epochs);
             }
             Ok(WorkerRequest::Shutdown) | Err(TryRecvError::Disconnected) => {
                 return Control::Shutdown;
@@ -230,17 +276,27 @@ fn run_prewarm(
     pending: &mut PendingRequests,
     page_cache: &mut SearchPageCache,
     prewarm_finished: &mut HashSet<DocEpoch>,
+    evicted_epochs: &mut HashSet<DocEpoch>,
 ) -> Control {
     let epoch = doc.epoch();
-    if prewarm_finished.contains(&epoch) {
+    if evicted_epochs.contains(&epoch) || prewarm_finished.contains(&epoch) {
         return Control::Continue;
     }
 
     let total_pages = doc.page_count();
     for page in 0..total_pages {
-        match drain_requests(request_rx, pending, page_cache, prewarm_finished) {
+        match drain_requests(
+            request_rx,
+            pending,
+            page_cache,
+            prewarm_finished,
+            evicted_epochs,
+        ) {
             Control::Shutdown => return Control::Shutdown,
             Control::Continue => {
+                if evicted_epochs.contains(&epoch) || pending.prewarm.is_some() {
+                    return Control::Continue;
+                }
                 if pending.query.is_some() {
                     pending.prewarm = Some(doc);
                     return Control::Continue;
@@ -265,6 +321,7 @@ fn run_prewarm(
     Control::Continue
 }
 
+#[expect(clippy::too_many_arguments)]
 fn run_query(
     job: SearchQueryJob,
     request_rx: &Receiver<WorkerRequest>,
@@ -273,8 +330,12 @@ fn run_query(
     pending: &mut PendingRequests,
     page_cache: &mut SearchPageCache,
     prewarm_finished: &mut HashSet<DocEpoch>,
+    evicted_epochs: &mut HashSet<DocEpoch>,
 ) -> Control {
     let doc_epoch = job.doc.epoch();
+    if evicted_epochs.contains(&doc_epoch) {
+        return Control::Continue;
+    }
     let prepared = prepare_query(&job.query, job.matcher);
     if prepared.is_empty() {
         sink.send(SearchEvent::Completed {
@@ -295,12 +356,21 @@ fn run_query(
             return Control::Continue;
         }
         if matches!(
-            drain_requests(request_rx, pending, page_cache, prewarm_finished),
+            drain_requests(
+                request_rx,
+                pending,
+                page_cache,
+                prewarm_finished,
+                evicted_epochs,
+            ),
             Control::Shutdown
         ) {
             return Control::Shutdown;
         }
-        if active_job_id.load(Ordering::Acquire) != job.job_id || pending.query.is_some() {
+        if evicted_epochs.contains(&doc_epoch)
+            || active_job_id.load(Ordering::Acquire) != job.job_id
+            || pending.query.is_some()
+        {
             return Control::Continue;
         }
 
@@ -356,4 +426,82 @@ fn run_query(
     }
 
     Control::Continue
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::mpsc;
+
+    use crate::pdf::test_support::doc_from_text_pages;
+    use crate::search::SearchMatcherKind;
+    use crate::search::state::SearchEvent;
+
+    use super::{
+        PendingRequests, SearchEventSink, SearchPageCache, SearchQueryJob, WorkerRequest,
+        run_prewarm, run_query,
+    };
+
+    struct CollectSink(std::sync::Mutex<Vec<SearchEvent>>);
+
+    impl SearchEventSink for CollectSink {
+        fn send(&self, event: SearchEvent) {
+            self.0.lock().expect("sink").push(event);
+        }
+    }
+
+    #[test]
+    fn evicted_doc_aborts_prewarm_and_ignores_stale_requests() {
+        let doc1 = doc_from_text_pages(&["alpha", "beta"]);
+        let doc2 = doc_from_text_pages(&["gamma"]);
+        let (tx, rx) = mpsc::channel();
+        tx.send(WorkerRequest::Prewarm(Arc::clone(&doc2)))
+            .expect("send doc2");
+        tx.send(WorkerRequest::EvictDoc(doc1.epoch()))
+            .expect("send evict");
+
+        let mut pending = PendingRequests::default();
+        let mut cache = SearchPageCache::new();
+        let mut finished = HashSet::new();
+        let mut evicted = HashSet::new();
+
+        run_prewarm(
+            Arc::clone(&doc1),
+            &rx,
+            &mut pending,
+            &mut cache,
+            &mut finished,
+            &mut evicted,
+        );
+
+        assert!(evicted.contains(&doc1.epoch()));
+        assert!(!finished.contains(&doc1.epoch()));
+        assert!(cache.get(doc1.epoch(), 0).is_none());
+        assert_eq!(
+            pending.prewarm.as_ref().map(|d| d.epoch()),
+            Some(doc2.epoch())
+        );
+
+        let sink: Arc<dyn SearchEventSink> =
+            Arc::new(CollectSink(std::sync::Mutex::new(Vec::new())));
+        let active_id = AtomicU64::new(1);
+        run_query(
+            SearchQueryJob {
+                job_id: 1,
+                doc: Arc::clone(&doc1),
+                query: "alpha".to_string(),
+                matcher: SearchMatcherKind::ContainsInsensitive,
+            },
+            &rx,
+            &sink,
+            &active_id,
+            &mut pending,
+            &mut cache,
+            &mut finished,
+            &mut evicted,
+        );
+        assert!(cache.get(doc1.epoch(), 0).is_none());
+    }
 }

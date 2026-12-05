@@ -7,7 +7,10 @@ use crate::command::{
 };
 use crate::error::AppResult;
 use crate::history::{HistoryLabel, HistoryViewEntry};
-use crate::keymap::{Keymap, ShortcutKey, format_shortcut_alternatives_tight, format_shortcut_key};
+use crate::keymap::{
+    KeyContext, Keymap, ShortcutKey, SurfaceMode, format_shortcut_alternatives_tight,
+    format_shortcut_key,
+};
 use crate::outline::OutlineEntry;
 use crate::search::SearchMatcherKind;
 use crate::search::state::SearchPaletteEntry;
@@ -98,13 +101,20 @@ pub fn assistive_text(
     view: &PaletteReadView<'_>,
     _selected: Option<&PaletteCandidate>,
 ) -> Option<String> {
+    let ctx = KeyContext {
+        surface: SurfaceMode::Palette(kind),
+        search_active: view.search.is_active(),
+        palette_input_empty: input.is_empty(),
+    };
     let enter = key_hint(
         view.keymap,
+        &ctx,
         CommandId::PaletteSubmit,
         ShortcutKey::key(KeyCode::Enter),
     );
     let select = pair_hint(
         view.keymap,
+        &ctx,
         CommandId::PaletteSelectPrev,
         CommandId::PaletteSelectNext,
         ShortcutKey::ctrl('p'),
@@ -112,6 +122,7 @@ pub fn assistive_text(
     );
     let history = pair_hint(
         view.keymap,
+        &ctx,
         CommandId::PaletteInputHistoryOlder,
         CommandId::PaletteInputHistoryNewer,
         ShortcutKey::key(KeyCode::Up),
@@ -179,30 +190,33 @@ pub fn assistive_text(
     }
 }
 
-fn key_hint(keymap: &Keymap, cmd: CommandId, fallback: ShortcutKey) -> String {
-    let seqs = keymap.keys_for_command(cmd);
-    if seqs.is_empty() {
-        format_shortcut_key(fallback)
-    } else {
-        format_shortcut_alternatives_tight(&seqs)
+fn key_hint(keymap: &Keymap, ctx: &KeyContext, cmd: CommandId, fallback: ShortcutKey) -> String {
+    let seqs = keymap.keys_for_command_in(cmd, ctx);
+    match seqs.into_iter().next() {
+        Some(seq) => format_shortcut_alternatives_tight(&[seq]),
+        None => format_shortcut_key(fallback),
     }
 }
 
 fn pair_hint(
     keymap: &Keymap,
+    ctx: &KeyContext,
     first: CommandId,
     second: CommandId,
     fallback_a: ShortcutKey,
     fallback_b: ShortcutKey,
 ) -> String {
-    let mut seqs = keymap.keys_for_command(first);
-    seqs.extend(keymap.keys_for_command(second));
-    if seqs.is_empty() {
-        format_shortcut_alternatives_tight(&[vec![fallback_a], vec![fallback_b]])
-    } else {
-        let deduped: Vec<Vec<ShortcutKey>> = seqs.into_iter().take(2).collect();
-        format_shortcut_alternatives_tight(&deduped)
-    }
+    let a = keymap
+        .keys_for_command_in(first, ctx)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| vec![fallback_a]);
+    let b = keymap
+        .keys_for_command_in(second, ctx)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| vec![fallback_b]);
+    format_shortcut_alternatives_tight(&[a, b])
 }
 
 // --- Command provider ---
@@ -220,19 +234,11 @@ fn list_commands(input: &str, view: &PaletteReadView<'_>) -> Vec<PaletteCandidat
                 id: (*value).to_string(),
                 label: vec![PaletteTextPart::primary(*value)],
                 detail: Vec::new(),
-                match_text: (*value).to_string(),
             })
             .collect();
         let q = arg.token.trim().to_ascii_lowercase();
         if !q.is_empty() {
-            let filtered: Vec<_> = candidates
-                .iter()
-                .filter(|c| score_command_candidate(&q, c).is_some())
-                .cloned()
-                .collect();
-            if !filtered.is_empty() {
-                candidates = filtered;
-            }
+            candidates.retain(|c| score_command_candidate(&q, c).is_some());
         }
         return candidates;
     }
@@ -348,7 +354,6 @@ fn command_candidate(spec: &'static CommandSpec) -> PaletteCandidate {
         id: spec.name.to_string(),
         label,
         detail: vec![PaletteTextPart::secondary(spec.title)],
-        match_text: format!("{} {}", spec.name, spec.title),
     }
 }
 
@@ -460,7 +465,6 @@ struct CandidateScore {
 
 fn score_command_candidate(query: &str, candidate: &PaletteCandidate) -> Option<CandidateScore> {
     let id = candidate.id.to_ascii_lowercase();
-    let match_text = candidate.match_text.to_ascii_lowercase();
     let id_score = if id == query {
         10_000
     } else if id.starts_with(query) {
@@ -476,9 +480,16 @@ fn score_command_candidate(query: &str, candidate: &PaletteCandidate) -> Option<
     } else {
         0
     };
-    let text_score = if match_text.starts_with(query) {
+    let detail_text: String = candidate
+        .detail
+        .iter()
+        .map(|part| part.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    let text_score = if detail_text.starts_with(query) {
         800
-    } else if match_text.contains(query) {
+    } else if detail_text.contains(query) {
         700
     } else {
         0
@@ -522,13 +533,11 @@ fn list_search_matchers() -> Vec<PaletteCandidate> {
             id: SearchMatcherKind::ContainsInsensitive.as_str().to_string(),
             label: vec![PaletteTextPart::primary("Contains (case insensitive)")],
             detail: Vec::new(),
-            match_text: "Contains (case insensitive)".to_string(),
         },
         PaletteCandidate {
             id: SearchMatcherKind::ContainsSensitive.as_str().to_string(),
             label: vec![PaletteTextPart::primary("Contains (case sensitive)")],
             detail: Vec::new(),
-            match_text: "Contains (case sensitive)".to_string(),
         },
     ]
 }
@@ -604,7 +613,6 @@ fn search_result_candidate(display_idx: usize, entry: &SearchPaletteEntry) -> Pa
         detail: vec![PaletteTextPart::secondary(
             PaletteReadView::format_page_detail(entry.page),
         )],
-        match_text: entry.snippet.clone(),
     }
 }
 
@@ -635,10 +643,12 @@ fn search_result_entry<'a>(
     view: &'a PaletteReadView<'_>,
     candidate: &PaletteCandidate,
 ) -> Option<&'a SearchPaletteEntry> {
-    view.search
-        .palette_entries()
-        .iter()
-        .find(|entry| entry.id == candidate.id)
+    let idx = candidate
+        .id
+        .strip_prefix("result-")?
+        .parse::<usize>()
+        .ok()?;
+    view.search.palette_entries().get(idx)
 }
 
 fn submit_search_result(
@@ -658,7 +668,7 @@ fn submit_search_result(
 
 fn list_history(input: &str, view: &PaletteReadView<'_>) -> Vec<PaletteCandidate> {
     let entries = view.history.entries(view.viewport.page);
-    let query = input.trim().to_ascii_lowercase();
+    let query = input.trim().to_lowercase();
     if query.is_empty() {
         return entries.iter().map(history_candidate).collect();
     }
@@ -673,9 +683,9 @@ fn list_history(input: &str, view: &PaletteReadView<'_>) -> Vec<PaletteCandidate
         let page_text = PaletteReadView::format_page_detail(entry.page);
         if entry.display_index.to_string().contains(&query) {
             idx_matches.push(candidate);
-        } else if reason_text.to_ascii_lowercase().contains(&query) {
+        } else if reason_text.to_lowercase().contains(&query) {
             reason_matches.push(candidate);
-        } else if page_text.to_ascii_lowercase().contains(&query) {
+        } else if page_text.to_lowercase().contains(&query) {
             page_matches.push(candidate);
         }
     }
@@ -703,7 +713,6 @@ fn history_candidate(entry: &HistoryViewEntry) -> PaletteCandidate {
         detail: vec![PaletteTextPart::secondary(
             PaletteReadView::format_page_detail(entry.page),
         )],
-        match_text: reason,
     }
 }
 
@@ -782,7 +791,6 @@ fn outline_candidate(index: usize, entry: &OutlineEntry) -> PaletteCandidate {
         detail: vec![PaletteTextPart::secondary(
             PaletteReadView::format_page_detail(entry.page),
         )],
-        match_text: entry.title.clone(),
     }
 }
 
@@ -802,5 +810,50 @@ fn submit_outline(
             title: entry.title.clone(),
         },
         history_record: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::command::PaletteKind;
+    use crate::history::JumpHistory;
+    use crate::keymap::Keymap;
+    use crate::outline::OutlineCache;
+    use crate::palette::PaletteReadView;
+    use crate::search::SearchState;
+    use crate::viewport::ViewportState;
+
+    use super::{assistive_text, list};
+
+    #[test]
+    fn command_enum_filter_returns_empty_on_unmatched_query_and_hints_show_context_pairs() {
+        let viewport = ViewportState::default();
+        let search = SearchState::default();
+        let history = JumpHistory::default();
+        let outline = OutlineCache::default();
+        let keymap = Keymap::default();
+        let view = PaletteReadView {
+            page_count: 10,
+            viewport: &viewport,
+            search: &search,
+            history: &history,
+            outline: &outline,
+            keymap: &keymap,
+        };
+
+        let matching = list(PaletteKind::Command, "layout-spread", &view);
+        assert_eq!(matching.len(), 1);
+        assert_eq!(matching[0].id, "layout-spread");
+
+        let enum_matching = list(PaletteKind::Command, "layout-spread lt", &view);
+        assert_eq!(enum_matching.len(), 1);
+        assert_eq!(enum_matching[0].id, "ltr");
+
+        let unmatched = list(PaletteKind::Command, "layout-spread zzz", &view);
+        assert!(unmatched.is_empty());
+
+        let hint = assistive_text(PaletteKind::Command, "", &view, None).expect("command hint");
+        assert!(hint.contains("<c-p>/<c-n> select"), "got: {hint}");
+        assert!(hint.contains("<up>/<down> history"), "got: {hint}");
     }
 }

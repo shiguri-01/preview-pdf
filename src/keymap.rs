@@ -600,6 +600,22 @@ impl Keymap {
             .collect()
     }
 
+    pub fn keys_for_command_in(&self, id: CommandId, ctx: &KeyContext) -> Vec<Vec<ShortcutKey>> {
+        self.exact
+            .iter()
+            .filter(|b| {
+                b.command.id() == id
+                    && b.scope.matches(ctx)
+                    && self
+                        .match_exact(&b.keys, ctx)
+                        .command
+                        .as_ref()
+                        .is_some_and(|resolved| resolved.id() == id)
+            })
+            .map(|b| b.keys.clone())
+            .collect()
+    }
+
     pub fn numeric_goto_keys(&self) -> Vec<ShortcutKey> {
         self.numeric_goto.iter().map(|b| b.key).collect()
     }

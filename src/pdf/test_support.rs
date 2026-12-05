@@ -1,29 +1,19 @@
+use std::io::Write;
 use std::path::PathBuf;
-use std::process;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+
+use tempfile::{Builder, TempPath};
 
 use super::{PdfDocument, TextPage};
 
-static TEMP_PATH_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-pub(crate) fn unique_temp_path(suffix: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("clock should be after unix epoch")
-        .as_nanos();
-    let counter = TEMP_PATH_COUNTER.fetch_add(1, Ordering::Relaxed);
-
-    let mut path = std::env::temp_dir();
-    std::fs::create_dir_all(&path).expect("test temp directory should be created");
-    path.push(format!(
-        "pvf_{suffix}_{}_{}_{}",
-        process::id(),
-        nanos,
-        counter
-    ));
-    path
+pub(crate) fn write_temp_pdf(label: &str, bytes: &[u8]) -> TempPath {
+    let mut file = Builder::new()
+        .prefix(&format!("pvf_{label}_"))
+        .suffix(".pdf")
+        .tempfile()
+        .expect("test PDF file should be created");
+    file.write_all(bytes).expect("test PDF should be written");
+    file.into_temp_path()
 }
 
 pub(crate) fn doc_from_text_pages(pages: &[&str]) -> Arc<PdfDocument> {

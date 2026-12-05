@@ -388,20 +388,16 @@ pub fn write_report(report: &PerfSuiteReport, out: Option<&Path>) -> AppResult<(
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-
-    use crate::pdf::test_support::{build_pdf, unique_temp_path};
+    use crate::pdf::test_support::{build_pdf, write_temp_pdf};
 
     use super::*;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn runtime_smoke_returns_all_scenarios() {
-        let file = unique_temp_path("perf_smoke.pdf");
-        fs::write(&file, build_pdf(&["One", "Two", "Three", "Four"]))
-            .expect("test pdf should be written");
+        let file = write_temp_pdf("perf_smoke", &build_pdf(&["One", "Two", "Three", "Four"]));
 
         let report = run_suite(PerfSuiteConfig {
-            pdf_path: file.clone(),
+            pdf_path: file.to_path_buf(),
             scenarios: PerfScenarioId::all().to_vec(),
             warmup_iterations: 0,
             measured_iterations: 1,
@@ -412,6 +408,5 @@ mod tests {
         .expect("perf suite should succeed");
 
         assert_eq!(report.scenarios.len(), PerfScenarioId::ALL.len());
-        fs::remove_file(&file).expect("test pdf should be removed");
     }
 }

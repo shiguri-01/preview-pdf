@@ -1,9 +1,10 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use tempfile::TempPath;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::config::{AppConfig, PartialConfig};
@@ -11,7 +12,7 @@ use crate::error::{AppError, AppResult};
 use crate::keymap::parse_keymap_patch;
 use crate::metrics::PerfStats;
 use crate::pdf::PdfDocument;
-use crate::pdf::test_support::{build_pdf, build_pdf_with_outline, unique_temp_path};
+use crate::pdf::test_support::{build_pdf, build_pdf_with_outline, write_temp_pdf};
 use crate::runtime::{
     DriverDecision, HeadlessConfig, HeadlessFrameSnapshot, HeadlessRunReport, HeadlessStep,
     RuntimeDriver, RuntimeEvent, RuntimeObservation, run_driver, run_headless,
@@ -19,38 +20,26 @@ use crate::runtime::{
 use crate::terminal::{HeadlessTerminal, HeadlessTerminalHandle};
 use crate::viewer::Mode;
 
-struct TempPdf {
-    path: PathBuf,
-}
+struct TempPdf(TempPath);
 
 impl TempPdf {
-    fn from_bytes(label: &str, bytes: &[u8]) -> Self {
-        let mut path = unique_temp_path(label);
-        path.set_extension("pdf");
-        fs::write(&path, bytes).expect("temp pdf should be written");
-        Self { path }
-    }
-
     fn text(label: &str, pages: &[&str]) -> Self {
-        Self::from_bytes(label, &build_pdf(pages))
+        Self(write_temp_pdf(label, &build_pdf(pages)))
     }
 
     fn with_outline(label: &str, pages: &[&str], outline: &[(&str, usize)]) -> Self {
-        Self::from_bytes(label, &build_pdf_with_outline(pages, outline))
+        Self(write_temp_pdf(
+            label,
+            &build_pdf_with_outline(pages, outline),
+        ))
     }
 
     fn path(&self) -> &Path {
-        &self.path
+        &self.0
     }
 
     fn open_backend(&self) -> Arc<PdfDocument> {
-        Arc::new(PdfDocument::open(&self.path).expect("pdf document should open temp pdf"))
-    }
-}
-
-impl Drop for TempPdf {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        Arc::new(PdfDocument::open(self.path()).expect("pdf document should open temp pdf"))
     }
 }
 

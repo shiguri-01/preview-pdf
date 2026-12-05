@@ -192,38 +192,31 @@ fn pixel_buffer_from_pixmap(pixmap: Pixmap) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use tempfile::tempdir;
 
     use crate::error::AppError;
     use crate::pdf::test_support::{
-        build_pdf, build_pdf_from_objects, build_pdf_with_raw_streams, plain_text, unique_temp_path,
+        build_pdf, build_pdf_from_objects, build_pdf_with_raw_streams, plain_text, write_temp_pdf,
     };
 
     use super::PdfDocument;
 
     #[test]
     fn open_rejects_directory_path() {
-        let dir = unique_temp_path("dir");
-        fs::create_dir_all(&dir).expect("test directory should be created");
-
-        let result = PdfDocument::open(&dir);
+        let dir = tempdir().expect("test directory should be created");
+        let result = PdfDocument::open(dir.path());
         assert!(matches!(
             result,
             Err(AppError::InvalidArgument(message))
                 if message == "pdf path must be a regular file"
         ));
-
-        fs::remove_dir_all(&dir).expect("test directory should be removed");
     }
 
     #[test]
     fn open_and_render_valid_pdf_exposes_metadata_and_rgba_frame() {
-        let file = unique_temp_path("file.pdf");
-        fs::write(&file, build_pdf(&["first page", "second page"]))
-            .expect("test file should be created");
-
+        let file = write_temp_pdf("file", &build_pdf(&["first page", "second page"]));
         let doc = PdfDocument::open(&file).expect("regular file path should be accepted");
-        assert_eq!(doc.path(), file.as_path());
+        assert_eq!(doc.path(), &*file);
         assert_eq!(doc.page_count(), 2);
         assert_ne!(doc.epoch().0, 0);
 
@@ -243,24 +236,19 @@ mod tests {
             frame.pixels.len(),
             frame.width as usize * frame.height as usize * 4
         );
-
-        fs::remove_file(&file).expect("test file should be removed");
     }
 
     #[test]
     fn epoch_advances_on_every_open() {
-        let file = unique_temp_path("epoch.pdf");
-        fs::write(&file, build_pdf(&["alpha"])).expect("test pdf should be written");
+        let file = write_temp_pdf("epoch", &build_pdf(&["alpha"]));
         let first = PdfDocument::open(&file).expect("first open");
         let second = PdfDocument::open(&file).expect("second open");
         assert!(second.epoch() > first.epoch());
-        fs::remove_file(&file).expect("test file should be removed");
     }
 
     #[test]
     fn render_page_rejects_out_of_range_page() {
-        let file = unique_temp_path("render.pdf");
-        fs::write(&file, build_pdf(&["hello"])).expect("test file should be created");
+        let file = write_temp_pdf("render", &build_pdf(&["hello"]));
         let doc = PdfDocument::open(&file).expect("doc should open");
 
         let err = doc
@@ -271,15 +259,11 @@ mod tests {
             err,
             AppError::InvalidArgument(message) if message == "page index is out of range"
         ));
-
-        fs::remove_file(&file).expect("test file should be removed");
     }
 
     #[test]
     fn extract_text_page_isolates_requested_page_text() {
-        let file = unique_temp_path("text.pdf");
-        fs::write(&file, build_pdf(&["hello world", "second page"]))
-            .expect("test file should be created");
+        let file = write_temp_pdf("text", &build_pdf(&["hello world", "second page"]));
 
         let doc = PdfDocument::open(&file).expect("doc should open");
         let page = doc.extract_text_page(0).expect("extract should succeed");
@@ -287,31 +271,24 @@ mod tests {
         let normalized: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
         assert!(normalized.contains("helloworld"));
         assert!(!normalized.contains("secondpage"));
-
-        fs::remove_file(&file).expect("test file should be removed");
     }
 
     #[test]
     fn extract_text_page_preserves_words_across_small_tj_kerning_adjustments() {
-        let file = unique_temp_path("tj_gap.pdf");
-        fs::write(
-            &file,
-            build_pdf_with_raw_streams(&["BT /F1 14 Tf 36 260 Td [(hello) -220 (world)] TJ ET"]),
-        )
-        .expect("test file should be created");
+        let file = write_temp_pdf(
+            "tj_gap",
+            &build_pdf_with_raw_streams(&["BT /F1 14 Tf 36 260 Td [(hello) -220 (world)] TJ ET"]),
+        );
 
         let doc = PdfDocument::open(&file).expect("doc should open");
         let page = doc.extract_text_page(0).expect("extract should succeed");
         let text = plain_text(&page).to_lowercase();
         assert!(text.contains("helloworld") && !text.contains("hello world"));
-
-        fs::remove_file(&file).expect("test file should be removed");
     }
 
     #[test]
     fn render_context_renders_multiple_pages_with_reused_cache() {
-        let file = unique_temp_path("render_context.pdf");
-        fs::write(&file, build_pdf(&["first", "second"])).expect("test file should be created");
+        let file = write_temp_pdf("render_context", &build_pdf(&["first", "second"]));
 
         let doc = PdfDocument::open(&file).expect("doc should open");
         let mut render_context = doc.render_context();
@@ -326,8 +303,6 @@ mod tests {
             second.pixels.len(),
             second.width as usize * second.height as usize * 4
         );
-
-        fs::remove_file(&file).expect("test file should be removed");
     }
 
     #[test]
@@ -343,14 +318,12 @@ mod tests {
             "<< /Names [(chapter-1) [5 0 R /Fit]] >>".to_string(),
             "<< /Length 36 >>\nstream\nBT /F1 14 Tf 36 260 Td (hello) Tj ET\nendstream".to_string(),
         ];
-        let file = unique_temp_path("outline_named_dest.pdf");
-        fs::write(&file, build_pdf_from_objects(&objects)).expect("test file should be created");
+        let file = write_temp_pdf("outline_named_dest", &build_pdf_from_objects(&objects));
         let doc = PdfDocument::open(&file).expect("doc should open");
         let outline = doc.extract_outline().expect("outline should extract");
         assert_eq!(outline.len(), 1);
         assert_eq!(outline[0].title, "Chapter 1");
         assert_eq!(outline[0].page, 0);
-        fs::remove_file(&file).expect("test file should be removed");
     }
 
     #[test]

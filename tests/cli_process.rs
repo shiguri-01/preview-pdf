@@ -1,48 +1,7 @@
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{self, Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Command, Output};
 
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-struct TempFile {
-    path: PathBuf,
-}
-
-impl TempFile {
-    fn new(name: &str, contents: &[u8]) -> Self {
-        let path = unique_temp_path(name);
-        fs::write(&path, contents).expect("temp file should be written");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempFile {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
-fn unique_temp_path(suffix: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("clock should be after unix epoch")
-        .as_nanos();
-    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mut path = std::env::temp_dir();
-    path.push(format!(
-        "pvf_cli_{}_{}_{}_{suffix}",
-        process::id(),
-        nanos,
-        counter
-    ));
-    path
-}
+use tempfile::tempdir;
 
 fn run_pvf(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_pvf"))
@@ -123,7 +82,8 @@ fn missing_pdf_argument_exits_with_usage_error() {
 
 #[test]
 fn nonexistent_pdf_path_exits_nonzero() {
-    let missing = unique_temp_path("missing.pdf");
+    let dir = tempdir().expect("test directory should be created");
+    let missing = dir.path().join("missing.pdf");
     let missing_str = missing.to_str().expect("temp path should be utf-8");
     let output = run_pvf(&["--no-config", missing_str]);
     assert!(!output.status.success());
@@ -147,13 +107,15 @@ fn conflicting_config_and_no_config_flags_are_rejected() {
 
 #[test]
 fn missing_config_file_is_rejected_cleanly() {
-    let pdf = TempFile::new("valid.pdf", &minimal_pdf_bytes());
-    let missing_config = unique_temp_path("missing_config.toml");
+    let dir = tempdir().expect("test directory should be created");
+    let pdf = dir.path().join("valid.pdf");
+    fs::write(&pdf, minimal_pdf_bytes()).expect("test PDF should be written");
+    let missing_config = dir.path().join("missing_config.toml");
 
     let output = run_pvf(&[
         "--config",
         missing_config.to_str().expect("temp path should be utf-8"),
-        pdf.path().to_str().expect("temp path should be utf-8"),
+        pdf.to_str().expect("temp path should be utf-8"),
     ]);
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -165,16 +127,16 @@ fn missing_config_file_is_rejected_cleanly() {
 
 #[test]
 fn invalid_toml_config_file_is_rejected_cleanly() {
-    let pdf = TempFile::new("valid.pdf", &minimal_pdf_bytes());
-    let bad_config = TempFile::new("invalid.toml", b"[view\ninitial_page = ???\n");
+    let dir = tempdir().expect("test directory should be created");
+    let pdf = dir.path().join("valid.pdf");
+    fs::write(&pdf, minimal_pdf_bytes()).expect("test PDF should be written");
+    let bad_config = dir.path().join("invalid.toml");
+    fs::write(&bad_config, b"[view\ninitial_page = ???\n").expect("test config should be written");
 
     let output = run_pvf(&[
         "--config",
-        bad_config
-            .path()
-            .to_str()
-            .expect("temp path should be utf-8"),
-        pdf.path().to_str().expect("temp path should be utf-8"),
+        bad_config.to_str().expect("temp path should be utf-8"),
+        pdf.to_str().expect("temp path should be utf-8"),
     ]);
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);

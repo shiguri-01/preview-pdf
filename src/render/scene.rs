@@ -234,16 +234,15 @@ fn compute_spread_scene(
         ..
     } = req;
     let (left_area, gap_area, right_area) = split_spread_areas(viewer_area, SPREAD_GAP_CELLS);
-    let anchor_pt = doc
-        .page_dimensions(visible_pages.anchor.get())
-        .unwrap_or(DEFAULT_PAGE_SIZE_PT);
-    let scale = compute_target_scale(
-        left_area,
-        cell_px,
-        anchor_pt,
-        viewport_state.zoom,
-        max_base_render_scale,
-    );
+    let scale_for_page = |page_pt: (f32, f32)| {
+        compute_target_scale(
+            left_area,
+            cell_px,
+            page_pt,
+            viewport_state.zoom,
+            max_base_render_scale,
+        )
+    };
 
     let side_specs = [
         (visible_pages.left, left_area, HorizontalAlign::End),
@@ -266,6 +265,7 @@ fn compute_spread_scene(
             let page_pt = doc
                 .page_dimensions(page.get())
                 .unwrap_or(DEFAULT_PAGE_SIZE_PT);
+            let scale = scale_for_page(page_pt);
             let highlights = search.highlight_for_page(page).map(Arc::new);
             slots.push(PageSlotSpec {
                 page,
@@ -288,31 +288,36 @@ fn compute_spread_scene(
     }
 
     // Zoomed spread canvas shared pan space
-    let left_dims = visible_pages.left.map(|p| {
+    let mut side_dim = |p: PageIndex| {
         let pt = doc.page_dimensions(p.get()).unwrap_or(DEFAULT_PAGE_SIZE_PT);
+        let scale = scale_for_page(pt);
         let dims = frame_dims(RasterKey {
             epoch: doc.epoch(),
             page: p,
             scale,
         })
         .unwrap_or_else(|| estimated_dims(pt, scale));
-        (p, pt, dims)
-    });
-    let right_dims = visible_pages.right.map(|p| {
-        let pt = doc.page_dimensions(p.get()).unwrap_or(DEFAULT_PAGE_SIZE_PT);
-        let dims = frame_dims(RasterKey {
-            epoch: doc.epoch(),
-            page: p,
-            scale,
-        })
-        .unwrap_or_else(|| estimated_dims(pt, scale));
-        (p, pt, dims)
-    });
+        (p, pt, scale, dims)
+    };
+    let left_dims = visible_pages.left.map(&mut side_dim);
+    let right_dims = visible_pages.right.map(side_dim);
 
-    let lw = left_dims.or(right_dims).map(|(_, _, d)| d.0).unwrap_or(1);
-    let rw = right_dims.or(left_dims).map(|(_, _, d)| d.0).unwrap_or(1);
-    let lh = left_dims.or(right_dims).map(|(_, _, d)| d.1).unwrap_or(1);
-    let rh = right_dims.or(left_dims).map(|(_, _, d)| d.1).unwrap_or(1);
+    let lw = left_dims
+        .or(right_dims)
+        .map(|(_, _, _, d)| d.0)
+        .unwrap_or(1);
+    let rw = right_dims
+        .or(left_dims)
+        .map(|(_, _, _, d)| d.0)
+        .unwrap_or(1);
+    let lh = left_dims
+        .or(right_dims)
+        .map(|(_, _, _, d)| d.1)
+        .unwrap_or(1);
+    let rh = right_dims
+        .or(left_dims)
+        .map(|(_, _, _, d)| d.1)
+        .unwrap_or(1);
     let gap_px = u32::from(SPREAD_GAP_CELLS).saturating_mul(u32::from(cell_px.0.max(1)));
     let canvas_w = lw.saturating_add(gap_px).saturating_add(rw);
     let canvas_h = lh.max(rh);
@@ -332,7 +337,7 @@ fn compute_spread_scene(
             .into_iter()
             .enumerate()
     {
-        let Some((page, page_pt, (pw, ph))) = info else {
+        let Some((page, page_pt, scale, (pw, ph))) = info else {
             continue;
         };
         let page_origin_y = canvas_h.saturating_sub(ph) / 2;
@@ -467,14 +472,15 @@ fn px_to_cells_ceil(px: u32, cell_px: u16) -> u16 {
 mod tests {
     use ratatui::layout::Rect;
 
-    use crate::pdf::test_support::doc_from_text_pages;
+    use crate::pdf::MAX_RENDER_PIXELS;
+    use crate::pdf::test_support::{doc_from_page_sizes, doc_from_text_pages};
     use crate::search::SearchState;
     use crate::terminal::HorizontalAlign;
     use crate::viewport::{
         LayoutMode, PageIndex, PanOffset, SpreadCover, SpreadDirection, ViewportState,
     };
 
-    use super::{CropRect, SceneRequest, compute_scene};
+    use super::{CropRect, SceneRequest, compute_scene, estimated_dims};
 
     #[test]
     fn compute_scene_zoomed_single_crops_and_clamps_pan() {
@@ -588,5 +594,100 @@ mod tests {
             PageIndex::new(2)
         );
         assert_eq!(odd_tail.clear_rects.len(), 2);
+    }
+
+    #[test]
+    fn compute_scene_spread_respects_pixel_budget_per_page_with_mixed_sizes() {
+        let doc = doc_from_page_sizes(&[(300.0, 300.0), (12_000.0, 12_000.0)]);
+        let search = SearchState::default();
+        let viewer_area = Rect::new(0, 0, 120, 40);
+
+        let unzoomed_vp = ViewportState {
+            layout: LayoutMode::Spread,
+            spread_direction: SpreadDirection::Ltr,
+            spread_cover: SpreadCover::Paired,
+            zoom: 1.0,
+            ..ViewportState::default()
+        };
+        let unzoomed = compute_scene(
+            &SceneRequest {
+                doc: &doc,
+                viewport_state: &unzoomed_vp,
+                target_page: PageIndex::new(0),
+                viewer_area,
+                cell_px: (10, 20),
+                max_base_render_scale: 2.5,
+                search: &search,
+                pan: PanOffset::default(),
+            },
+            &mut |_| None,
+        );
+        assert_eq!(unzoomed.slots.len(), 2);
+        let small = unzoomed.slots.as_slice()[0].expect("small left slot");
+        let giant = unzoomed.slots.as_slice()[1].expect("giant right slot");
+        assert!(small.scale.as_f32() >= 1.0);
+        let (gw, gh) = estimated_dims(giant.page_pt, giant.scale);
+        assert!(
+            u64::from(gw) * u64::from(gh) <= MAX_RENDER_PIXELS as u64,
+            "unzoomed giant page {gw}x{gh} exceeded pixel budget"
+        );
+
+        let zoomed_vp = ViewportState {
+            zoom: 2.5,
+            ..unzoomed_vp
+        };
+        let left_panned = compute_scene(
+            &SceneRequest {
+                doc: &doc,
+                viewport_state: &zoomed_vp,
+                target_page: PageIndex::new(0),
+                viewer_area,
+                cell_px: (10, 20),
+                max_base_render_scale: 2.5,
+                search: &search,
+                pan: PanOffset {
+                    cells_x: 0,
+                    cells_y: 110,
+                },
+            },
+            &mut |_| None,
+        );
+        let left_slot = left_panned
+            .slots
+            .as_slice()
+            .into_iter()
+            .flatten()
+            .find(|s| s.page == PageIndex::new(0))
+            .expect("small left slot visible after panning down");
+        assert!(left_slot.scale.as_f32() >= 1.0);
+
+        let right_panned = compute_scene(
+            &SceneRequest {
+                doc: &doc,
+                viewport_state: &zoomed_vp,
+                target_page: PageIndex::new(0),
+                viewer_area,
+                cell_px: (10, 20),
+                max_base_render_scale: 2.5,
+                search: &search,
+                pan: PanOffset {
+                    cells_x: 150,
+                    cells_y: 0,
+                },
+            },
+            &mut |_| None,
+        );
+        let right_slot = right_panned
+            .slots
+            .as_slice()
+            .into_iter()
+            .flatten()
+            .find(|s| s.page == PageIndex::new(1))
+            .expect("giant right slot visible after panning right");
+        let (zgw, zgh) = estimated_dims(right_slot.page_pt, right_slot.scale);
+        assert!(
+            u64::from(zgw) * u64::from(zgh) <= MAX_RENDER_PIXELS as u64,
+            "zoomed giant page {zgw}x{zgh} exceeded pixel budget"
+        );
     }
 }

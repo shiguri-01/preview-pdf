@@ -9,6 +9,22 @@ use std::sync::Arc;
 
 pub use document::{DocEpoch, PdfDocument};
 
+pub const MAX_RENDER_PIXELS: f32 = 16_000_000.0;
+
+pub fn clamp_scale_to_pixel_budget(scale: f32, page_pt: (f32, f32)) -> f32 {
+    let (page_w, page_h) = page_pt;
+    let area = f64::from(page_w) * f64::from(page_h);
+    if !area.is_finite() || area <= 0.0 {
+        return scale;
+    }
+    let max_scale = (f64::from(MAX_RENDER_PIXELS) / area).sqrt() as f32;
+    if max_scale.is_finite() && max_scale > 0.0 {
+        scale.min(max_scale)
+    } else {
+        scale
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RgbaFrame {
     pub width: u32,

@@ -1,11 +1,12 @@
 use ratatui::layout::Rect;
 
+pub use crate::pdf::MAX_RENDER_PIXELS;
+
 pub const ZOOM_MIN: f32 = 0.25;
 pub const ZOOM_MAX: f32 = 4.0;
 pub const SCALE_QUANTUM: f32 = 0.05;
 pub const MIN_BASE_RENDER_SCALE: f32 = 1.0;
 pub const DEFAULT_PAGE_SIZE_PT: (f32, f32) = (612.0, 792.0);
-pub const MAX_RENDER_PIXELS: f32 = 16_000_000.0;
 pub const SPREAD_GAP_CELLS: u16 = 3;
 
 const ZOOM_STEPS: [f32; 10] = [ZOOM_MIN, 0.5, 0.75, 1.0, 1.1, 1.25, 1.5, 2.0, 3.0, ZOOM_MAX];
@@ -166,9 +167,11 @@ pub fn compute_target_scale(
 
     let effective_max_base = max_base_render_scale.max(MIN_BASE_RENDER_SCALE);
     let base_scale = fit_scale.clamp(MIN_BASE_RENDER_SCALE, effective_max_base);
-    let pixel_budget_max = (MAX_RENDER_PIXELS / (page_w_pt * page_h_pt))
-        .sqrt()
-        .max(SCALE_QUANTUM);
+    let raw_budget_max = (f64::from(MAX_RENDER_PIXELS)
+        / (f64::from(page_w_pt) * f64::from(page_h_pt)))
+    .sqrt() as f32;
+    let pixel_budget_max =
+        ((raw_budget_max / SCALE_QUANTUM).floor() * SCALE_QUANTUM).max(SCALE_QUANTUM);
     let target = (clamp_zoom(zoom) * base_scale).min(pixel_budget_max);
     QuantizedScale::from_f32(target)
 }

@@ -34,6 +34,19 @@ pub(crate) fn doc_from_text_pages(pages: &[&str]) -> Arc<PdfDocument> {
     )
 }
 
+pub(crate) fn doc_from_page_sizes(sizes: &[(f32, f32)]) -> Arc<PdfDocument> {
+    let streams: Vec<String> = sizes.iter().map(|_| String::new()).collect();
+    let bytes = Arc::new(build_pdf_from_streams_and_outline(
+        &streams,
+        &[],
+        Some(sizes),
+    ));
+    Arc::new(
+        PdfDocument::from_bytes(PathBuf::from("test_sizes.pdf"), bytes)
+            .expect("synthetic sized PDF should open"),
+    )
+}
+
 pub(crate) fn doc_with_outline(pages: &[&str], outline: &[(&str, usize)]) -> Arc<PdfDocument> {
     let bytes = Arc::new(build_pdf_with_outline(pages, outline));
     Arc::new(
@@ -59,7 +72,7 @@ pub(crate) fn build_pdf_with_outline(page_texts: &[&str], outline: &[(&str, usiz
             .collect()
     };
 
-    build_pdf_from_streams_and_outline(&page_texts, outline)
+    build_pdf_from_streams_and_outline(&page_texts, outline, None)
 }
 
 pub(crate) fn build_pdf_with_raw_streams(page_streams: &[&str]) -> Vec<u8> {
@@ -72,12 +85,13 @@ pub(crate) fn build_pdf_with_raw_streams(page_streams: &[&str]) -> Vec<u8> {
             .collect()
     };
 
-    build_pdf_from_streams_and_outline(&page_streams, &[])
+    build_pdf_from_streams_and_outline(&page_streams, &[], None)
 }
 
 fn build_pdf_from_streams_and_outline(
     page_streams: &[String],
     outline: &[(&str, usize)],
+    page_sizes: Option<&[(f32, f32)]>,
 ) -> Vec<u8> {
     let page_count = page_streams.len().max(1);
     let page_ids: Vec<usize> = (0..page_count).map(|i| 4 + i * 2).collect();
@@ -104,8 +118,11 @@ fn build_pdf_from_streams_and_outline(
 
     for (index, stream) in page_streams.iter().enumerate() {
         let content_id = 5 + index * 2;
+        let (w, h) = page_sizes
+            .and_then(|sizes| sizes.get(index).copied())
+            .unwrap_or((300.0, 300.0));
         let page_obj = format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << /Font << /F1 3 0 R >> >> /Contents {content_id} 0 R >>"
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} {h}] /Resources << /Font << /F1 3 0 R >> >> /Contents {content_id} 0 R >>"
         );
         let content_obj = format!(
             "<< /Length {} >>\nstream\n{}\nendstream",

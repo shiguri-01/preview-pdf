@@ -144,9 +144,11 @@ impl PdfDocument {
             .get(page)
             .ok_or(AppError::invalid_argument("page index is out of range"))?;
 
+        let effective_scale =
+            super::clamp_scale_to_pixel_budget(scale, page_ref.render_dimensions());
         let pixmap_settings = PixmapSettings {
-            x_scale: scale,
-            y_scale: scale,
+            x_scale: effective_scale,
+            y_scale: effective_scale,
             bg_color: WHITE,
         };
         let render_settings = RenderSettings::default();
@@ -349,5 +351,21 @@ mod tests {
         assert_eq!(outline[0].title, "Chapter 1");
         assert_eq!(outline[0].page, 0);
         fs::remove_file(&file).expect("test file should be removed");
+    }
+
+    #[test]
+    fn render_page_clamps_giant_page_scale_to_pixel_budget() {
+        let doc = super::super::test_support::doc_from_page_sizes(&[(12_000.0, 12_000.0)]);
+        let mut ctx = doc.render_context();
+        let frame = ctx
+            .render_page(0, 1.0)
+            .expect("oversize page should clamp cleanly");
+        assert!(
+            u64::from(frame.width) * u64::from(frame.height)
+                <= super::super::MAX_RENDER_PIXELS as u64,
+            "got {}x{}",
+            frame.width,
+            frame.height
+        );
     }
 }

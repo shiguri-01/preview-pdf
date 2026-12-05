@@ -43,7 +43,6 @@ enum Utf16Endian {
 
 fn decode_pdf_doc_encoding_byte(byte: u8) -> char {
     match byte {
-        0x16 => '\u{0016}',
         0x18 => '\u{02D8}',
         0x19 => '\u{02C7}',
         0x1A => '\u{02C6}',
@@ -84,6 +83,8 @@ fn decode_pdf_doc_encoding_byte(byte: u8) -> char {
         0x9C => '\u{0153}',
         0x9D => '\u{0161}',
         0x9E => '\u{017E}',
+        0x9F | 0xAD => '\u{FFFD}',
+        0xA0 => '\u{20AC}',
         _ => byte as char,
     }
 }
@@ -107,6 +108,11 @@ mod tests {
                 "\u{201C}A\u{201D}",
             ),
             ("PDFDocEncoding control byte 0x16", &[0x16], "\u{0016}"),
+            (
+                "PDFDocEncoding euro 0xA0 and undefined 0x9F/0xAD",
+                &[0xA0, 0x9F, 0xAD],
+                "\u{20AC}\u{FFFD}\u{FFFD}",
+            ),
         ];
 
         for (name, bytes, expected) in cases {

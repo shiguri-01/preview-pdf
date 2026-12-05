@@ -2,7 +2,7 @@ pub mod cache;
 pub mod pool;
 pub mod scene;
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -107,7 +107,7 @@ pub struct RenderEngine {
     blitter: GraphicsBlitter<SlotEncodeKey>,
     graphics: GraphicsContext,
     nav: NavState,
-    prefetch_queue: VecDeque<PrefetchStep>,
+    prefetch_plan: Vec<PrefetchStep>,
     prefetch_due: bool,
     last_ready_slots: [Option<SlotEncodeKey>; 2],
     pub has_ever_drawn_image: bool,
@@ -131,7 +131,7 @@ impl RenderEngine {
             blitter: GraphicsBlitter::default(),
             graphics,
             nav: NavState::new(viewer.viewport.page, viewer.view_revision),
-            prefetch_queue: VecDeque::new(),
+            prefetch_plan: Vec::new(),
             prefetch_due: true,
             last_ready_slots: [None, None],
             has_ever_drawn_image: false,
@@ -145,7 +145,7 @@ impl RenderEngine {
     }
 
     pub fn has_prefetch_pending(&self) -> bool {
-        self.prefetch_due && !self.prefetch_queue.is_empty()
+        self.prefetch_due && !self.prefetch_plan.is_empty()
     }
 
     fn prune_stale_raster_prefetch(&mut self, epoch: DocEpoch) {
@@ -189,6 +189,13 @@ impl RenderEngine {
         match event.result {
             Ok(frame) => {
                 self.l1.insert_ready(event.key, frame);
+                if self
+                    .prefetch_plan
+                    .iter()
+                    .any(|step| step.page == event.key.page)
+                {
+                    self.prefetch_due = true;
+                }
             }
             Err(err) => {
                 self.l1.insert_failed(event.key, err.to_string());
@@ -309,6 +316,9 @@ impl RenderEngine {
                 }
                 None => {
                     any_pending = true;
+                    if !self.has_ever_drawn_image {
+                        self.ensure_preview_enqueued(viewer, slot);
+                    }
                     if self.raster_in_flight.insert(rkey) {
                         self.raster_pool.enqueue(RasterTask {
                             doc: Arc::clone(&viewer.doc),
@@ -317,9 +327,6 @@ impl RenderEngine {
                             generation: self.nav.generation,
                             enqueued_at: Instant::now(),
                         });
-                    }
-                    if !self.has_ever_drawn_image {
-                        self.ensure_preview_enqueued(viewer, slot);
                     }
                 }
             }
@@ -365,45 +372,76 @@ impl RenderEngine {
             frame.render_widget(Clear, viewer_area);
         }
         for rect in &prepared.scene.clear_rects {
-            if rect.width > 0 && rect.height > 0 {
-                frame.render_widget(Clear, *rect);
+            let clipped = rect.intersection(viewer_area);
+            if clipped.width > 0 && clipped.height > 0 {
+                frame.render_widget(Clear, clipped);
             }
         }
         self.blitter
-            .clear_vacated_slots(frame, prepared.scene.slots.len());
-        let mut any_drew = false;
+            .clear_vacated_slots(frame, prepared.scene.slots.len(), viewer_area);
 
+        #[derive(Clone, Copy)]
+        enum SlotRole {
+            Full,
+            Preview,
+            Stale,
+        }
+
+        let mut selections: [Option<(SlotEncodeKey, Rect, Rect, SlotRole)>; 2] = [None, None];
         for (slot_idx, slot_opt) in prepared.scene.slots.as_slice().iter().enumerate() {
             let Some(slot) = slot_opt else {
                 continue;
             };
             let full_key = slot.encode_key_for_epoch(doc_epoch);
-
-            let drawn = self.try_draw_l2(frame, slot_idx, full_key, slot.target_rect, force_redraw);
-            if drawn {
-                self.last_ready_slots[slot_idx] = Some(full_key);
-                any_drew = true;
-                continue;
-            }
-
-            // Try preview key during cold start
-            if !self.has_ever_drawn_image
+            let candidate = if let Some(L2Entry::Ready(encoded)) = self.l2.peek(&full_key) {
+                Some((full_key, encoded.fit_area, SlotRole::Full))
+            } else if !self.has_ever_drawn_image
                 && let Some(preview_key) = self.find_preview_key(doc_epoch, slot)
-                && self.try_draw_l2(frame, slot_idx, preview_key, slot.target_rect, force_redraw)
+                && let Some(L2Entry::Ready(encoded)) = self.l2.peek(&preview_key)
             {
-                any_drew = true;
-                continue;
-            }
-
-            // Stale fallback while loading
-            if let Some(prev_key) = self.last_ready_slots[slot_idx]
+                Some((preview_key, encoded.fit_area, SlotRole::Preview))
+            } else if let Some(prev_key) = self.last_ready_slots[slot_idx]
                 && prev_key != full_key
+                && prev_key.target_rect == slot.target_rect
+                && let Some(L2Entry::Ready(encoded)) = self.l2.peek(&prev_key)
+                && encoded.fit_area.intersection(viewer_area) == encoded.fit_area
             {
-                let _ = self.try_draw_l2(frame, slot_idx, prev_key, slot.target_rect, force_redraw);
+                Some((prev_key, encoded.fit_area, SlotRole::Stale))
+            } else {
+                None
+            };
+            if let Some((key, fit_area, role)) = candidate {
+                selections[slot_idx] = Some((key, fit_area, slot.target_rect, role));
             }
         }
 
-        if any_drew {
+        let planned = selections.map(|sel| sel.map(|(k, fit, target, _)| (k, fit, target)));
+        self.blitter
+            .prepare_slot_clears(frame, viewer_area, force_redraw, planned);
+
+        let mut any_drew = false;
+        let mut any_full_drew = false;
+        for (slot_idx, selection) in selections.into_iter().enumerate() {
+            let Some((key, _, _, role)) = selection else {
+                continue;
+            };
+            if self.try_draw_l2(frame, slot_idx, key, force_redraw) {
+                match role {
+                    SlotRole::Full => {
+                        self.last_ready_slots[slot_idx] = Some(key);
+                        any_drew = true;
+                        any_full_drew = true;
+                    }
+                    SlotRole::Preview => {
+                        self.last_ready_slots[slot_idx] = Some(key);
+                        any_drew = true;
+                    }
+                    SlotRole::Stale => {}
+                }
+            }
+        }
+
+        if any_full_drew {
             self.has_ever_drawn_image = true;
         }
         self.blitter.image_occluded_last_frame = false;
@@ -414,9 +452,11 @@ impl RenderEngine {
                 viewer_area,
                 &prepared.scene.visible_pages.format_target(),
             );
+            self.blitter.image_occluded_last_frame = true;
         } else if prepared.any_pending && !any_drew {
             let label = prepared.scene.visible_pages.format_target();
             draw_loading_overlay(frame, viewer_area, &label);
+            self.blitter.image_occluded_last_frame = true;
         }
     }
 
@@ -425,7 +465,6 @@ impl RenderEngine {
         frame: &mut Frame<'_>,
         slot_idx: usize,
         key: SlotEncodeKey,
-        target_area: Rect,
         force_redraw: bool,
     ) -> bool {
         let Some(L2Entry::Ready(encoded)) = self.l2.get_mut(&key) else {
@@ -440,7 +479,6 @@ impl RenderEngine {
                 DrawSlotParams {
                     slot_index: slot_idx,
                     key,
-                    target_area,
                     force_redraw,
                 },
             )
@@ -512,7 +550,7 @@ impl RenderEngine {
     }
 
     fn rebuild_prefetch_plan(&mut self, viewer: &Viewer) {
-        self.prefetch_queue.clear();
+        self.prefetch_plan.clear();
         self.prefetch_due = true;
         let page_count = viewer.doc.page_count();
         let lead_depth = if self.nav.streak >= 2 {
@@ -539,7 +577,7 @@ impl RenderEngine {
             if !seen.insert(next) {
                 break;
             }
-            self.prefetch_queue.push_back(PrefetchStep {
+            self.prefetch_plan.push(PrefetchStep {
                 page: next,
                 class: WorkClass::DirectionalLead,
             });
@@ -556,7 +594,7 @@ impl RenderEngine {
             if !seen.insert(next) {
                 break;
             }
-            self.prefetch_queue.push_back(PrefetchStep {
+            self.prefetch_plan.push(PrefetchStep {
                 page: next,
                 class: WorkClass::GuardReverse,
             });
@@ -569,11 +607,10 @@ impl RenderEngine {
         let max_scale = self.graphics.max_base_render_scale();
         let mut dispatched = 0usize;
 
-        while dispatched < PREFETCH_DISPATCH_BUDGET {
-            let Some(step) = self.prefetch_queue.pop_front() else {
-                self.prefetch_due = false;
+        for step in &self.prefetch_plan {
+            if dispatched >= PREFETCH_DISPATCH_BUDGET {
                 break;
-            };
+            }
             let scene = compute_scene(
                 &SceneRequest {
                     doc: &viewer.doc,
@@ -592,6 +629,9 @@ impl RenderEngine {
             );
 
             for slot in scene.slots.as_slice().into_iter().flatten() {
+                if dispatched >= PREFETCH_DISPATCH_BUDGET {
+                    break;
+                }
                 let enc_key = slot.encode_key(&viewer.doc);
                 if self.l2.peek(&enc_key).is_some() {
                     continue;
@@ -626,6 +666,7 @@ impl RenderEngine {
                 }
             }
         }
+        self.prefetch_due = dispatched >= PREFETCH_DISPATCH_BUDGET;
     }
 }
 
@@ -1057,5 +1098,71 @@ mod tests {
         viewer.view_revision += 1;
         let page4 = prepare_ready_scene(&mut engine, &mut viewer, viewer_area, &rx);
         assert!(page4.all_ready);
+    }
+
+    #[test]
+    fn zoomed_spread_left_pan_and_loading_overlay_preserve_and_reemit_images() {
+        use ratatui::style::Color;
+
+        let doc = doc_from_text_pages(&["LeftPage", "RightPage", "Empty"]);
+        let doc_epoch = doc.epoch();
+        let mut viewer = Viewer::new(Arc::clone(&doc), &AppConfig::default());
+        viewer.viewport.layout = LayoutMode::Spread;
+        viewer.viewport.zoom = 2.5;
+        viewer.viewport.pan.cells_x = 12;
+
+        let (tx, rx) = mpsc::channel();
+        let graphics = GraphicsContext::headless_for_protocol(ProtocolType::Halfblocks);
+        let mut engine = RenderEngine::new(1, graphics, Arc::new(ChannelSink(tx)), &viewer);
+        let viewer_area = Rect::new(0, 0, 80, 24);
+
+        let prepared = prepare_ready_scene(&mut engine, &mut viewer, viewer_area, &rx);
+        assert_eq!(prepared.scene.slots.len(), 2);
+        let slot1_old_rect = prepared.scene.slots.as_slice()[1]
+            .expect("slot 1 in frame 1")
+            .target_rect;
+
+        let mut terminal = Terminal::new(RecordingBackend::new(80, 25)).expect("test terminal");
+        terminal
+            .draw(|f| engine.draw_scene(f, viewer_area, doc_epoch, &prepared, false))
+            .expect("frame 1");
+
+        // Pan left so slot 0 expands into columns previously occupied by slot 1.
+        viewer.viewport.pan.cells_x = 2;
+        viewer.view_revision += 1;
+        let panned = prepare_ready_scene(&mut engine, &mut viewer, viewer_area, &rx);
+        terminal
+            .draw(|f| engine.draw_scene(f, viewer_area, doc_epoch, &panned, false))
+            .expect("frame 2");
+
+        let slot0_rect = panned.scene.slots.as_slice()[0]
+            .expect("slot 0")
+            .target_rect;
+        let overlap = slot0_rect.intersection(slot1_old_rect);
+        assert!(
+            overlap.width > 0 && overlap.height > 0,
+            "expected slot0 {slot0_rect:?} to overlap old slot1 {slot1_old_rect:?}"
+        );
+        let buf = terminal.backend().inner.buffer();
+        let all_overlap_cols_drawn = (overlap.left()..overlap.right()).all(|x| {
+            (overlap.top()..overlap.bottom())
+                .any(|y| buf[(x, y)].bg != Color::Reset || buf[(x, y)].symbol() != " ")
+        });
+        assert!(
+            all_overlap_cols_drawn,
+            "slot 1 pre-clear should not erase slot 0 overlap columns during left pan"
+        );
+
+        // Drawing loading overlay must mark the image occluded so stepping back re-emits it.
+        viewer.viewport.page = PageIndex::new(2);
+        viewer.viewport.layout = LayoutMode::Single;
+        viewer.viewport.zoom = 1.0;
+        viewer.view_revision += 1;
+        let pending = engine.prepare_and_dispatch(&mut viewer, viewer_area, false);
+        assert!(pending.any_pending);
+        terminal
+            .draw(|f| engine.draw_scene(f, viewer_area, doc_epoch, &pending, false))
+            .expect("loading frame");
+        assert!(engine.blitter.image_occluded_last_frame);
     }
 }

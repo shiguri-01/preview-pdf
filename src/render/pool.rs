@@ -73,7 +73,7 @@ impl<K: Eq> PartialOrd for HeapItem<K> {
 
 impl<K: Eq> PartialEq for HeapItem<K> {
     fn eq(&self, other: &Self) -> bool {
-        self.priority == other.priority && self.key == other.key
+        self.priority == other.priority
     }
 }
 
@@ -236,18 +236,23 @@ fn raster_worker_loop(
     shared: Arc<(Mutex<UpsertQueue<RasterKey, RasterTask>>, Condvar)>,
     sink: Arc<dyn RenderWorkerSink>,
 ) {
+    let mut next_task: Option<RasterTask> = None;
+
     loop {
-        let first_task = {
-            let (lock, cv) = &*shared;
-            let mut q = lock.lock().expect("raster queue lock");
-            loop {
-                if q.closed {
-                    return;
+        let first_task = match next_task.take() {
+            Some(task) => task,
+            None => {
+                let (lock, cv) = &*shared;
+                let mut q = lock.lock().expect("raster queue lock");
+                loop {
+                    if q.closed {
+                        return;
+                    }
+                    if let Some((_, task)) = q.pop() {
+                        break task;
+                    }
+                    q = cv.wait(q).expect("raster queue condvar");
                 }
-                if let Some((_, task)) = q.pop() {
-                    break task;
-                }
-                q = cv.wait(q).expect("raster queue condvar");
             }
         };
 
@@ -257,14 +262,6 @@ fn raster_worker_loop(
         let mut pending_task = Some(first_task);
 
         while let Some(task) = pending_task.take() {
-            if task.doc.epoch() != active_epoch {
-                // Re-insert or switch doc context cleanly on next outer iteration
-                let (lock, cv) = &*shared;
-                let mut q = lock.lock().expect("raster queue lock");
-                q.push_upsert(task.key, task.class.rank(), task.generation, task);
-                cv.notify_one();
-                break;
-            }
             let started = Instant::now();
             let result = render_ctx
                 .render_page(task.key.page.get(), task.key.scale.as_f32())
@@ -276,13 +273,21 @@ fn raster_worker_loop(
                 elapsed: started.elapsed(),
             });
 
-            let (lock, _) = &*shared;
+            let (lock, cv) = &*shared;
             let mut q = lock.lock().expect("raster queue lock");
-            if q.closed {
-                return;
-            }
-            if let Some((_, next)) = q.pop() {
-                pending_task = Some(next);
+            loop {
+                if q.closed {
+                    return;
+                }
+                if let Some((_, next)) = q.pop() {
+                    if next.doc.epoch() == active_epoch {
+                        pending_task = Some(next);
+                    } else {
+                        next_task = Some(next);
+                    }
+                    break;
+                }
+                q = cv.wait(q).expect("raster queue condvar");
             }
         }
     }
@@ -551,7 +556,6 @@ mod tests {
     use std::sync::{Arc, Condvar, Mutex, mpsc};
     use std::time::{Duration, Instant};
 
-    use crate::pdf::DocEpoch;
     use crate::pdf::test_support::doc_from_text_pages;
     use crate::render::cache::RasterKey;
     use crate::viewport::{PageIndex, QuantizedScale};
@@ -681,6 +685,5 @@ mod tests {
             [PageIndex::new(0), PageIndex::new(2)]
         );
         assert!(rx.try_recv().is_err());
-        let _ = DocEpoch(0);
     }
 }

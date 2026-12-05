@@ -147,7 +147,6 @@ impl<K> Default for GraphicsBlitter<K> {
 pub struct DrawSlotParams<K> {
     pub slot_index: usize,
     pub key: K,
-    pub target_area: Rect,
     pub force_redraw: bool,
 }
 
@@ -167,15 +166,43 @@ impl<K: Copy + Eq> GraphicsBlitter<K> {
         }
     }
 
-    pub fn clear_vacated_slots(&mut self, frame: &mut Frame<'_>, active_slots: usize) {
+    pub fn clear_vacated_slots(
+        &mut self,
+        frame: &mut Frame<'_>,
+        active_slots: usize,
+        bounds: Rect,
+    ) {
         for idx in active_slots..2 {
-            if let Some(old_area) = self.last_drawn_areas[idx].take()
-                && old_area.width > 0
-                && old_area.height > 0
-            {
-                frame.render_widget(Clear, old_area);
+            if let Some(old_area) = self.last_drawn_areas[idx].take() {
+                clear_clipped(frame, old_area, bounds);
             }
             self.last_drawn_keys[idx] = None;
+        }
+    }
+
+    pub fn prepare_slot_clears(
+        &mut self,
+        frame: &mut Frame<'_>,
+        bounds: Rect,
+        force_redraw: bool,
+        planned: [Option<(K, Rect, Rect)>; 2],
+    ) {
+        for (idx, slot) in planned.into_iter().enumerate() {
+            let Some((key, render_area, target_area)) = slot else {
+                continue;
+            };
+            let preserved = !force_redraw
+                && self.last_drawn_keys[idx] == Some(key)
+                && self.last_drawn_areas[idx] == Some(render_area);
+            if preserved {
+                continue;
+            }
+            if force_redraw || self.last_drawn_areas[idx] != Some(render_area) {
+                if let Some(old_area) = self.last_drawn_areas[idx] {
+                    clear_clipped(frame, old_area, bounds);
+                }
+                clear_clipped(frame, target_area, bounds);
+            }
         }
     }
 
@@ -188,7 +215,6 @@ impl<K: Copy + Eq> GraphicsBlitter<K> {
         let DrawSlotParams {
             slot_index,
             key,
-            target_area,
             force_redraw,
         } = params;
         let render_area = encoded.fit_area;
@@ -198,15 +224,6 @@ impl<K: Copy + Eq> GraphicsBlitter<K> {
         {
             preserve_terminal_area(frame, render_area);
             return Ok(());
-        }
-
-        if force_redraw
-            || self.last_drawn_areas.get(slot_index).copied().flatten() != Some(render_area)
-        {
-            if let Some(old_area) = self.last_drawn_areas.get(slot_index).copied().flatten() {
-                frame.render_widget(Clear, old_area);
-            }
-            frame.render_widget(Clear, target_area);
         }
 
         frame.render_stateful_widget(
@@ -226,6 +243,13 @@ impl<K: Copy + Eq> GraphicsBlitter<K> {
             self.last_drawn_areas[slot_index] = Some(render_area);
         }
         Ok(())
+    }
+}
+
+fn clear_clipped(frame: &mut Frame<'_>, area: Rect, bounds: Rect) {
+    let clipped = area.intersection(bounds);
+    if clipped.width > 0 && clipped.height > 0 {
+        frame.render_widget(Clear, clipped);
     }
 }
 

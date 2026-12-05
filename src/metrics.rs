@@ -1,20 +1,23 @@
 use std::time::Duration;
 
+#[cfg(any(test, feature = "dev-tools"))]
 use serde::Serialize;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(any(test, feature = "dev-tools"), derive(Serialize))]
+#[cfg_attr(any(test, feature = "dev-tools"), serde(rename_all = "snake_case"))]
 pub enum RedrawReason {
     Input,
+    #[cfg(any(test, feature = "dev-tools"))]
     Command,
     AppEvent,
     RenderComplete,
-    PendingWork,
     Timer,
     InputError,
     StateChanged,
 }
 
+#[cfg(any(test, feature = "dev-tools"))]
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 pub struct RedrawReasonCounts {
     pub input: u64,
@@ -27,6 +30,7 @@ pub struct RedrawReasonCounts {
     pub state_changed: u64,
 }
 
+#[cfg(any(test, feature = "dev-tools"))]
 impl RedrawReasonCounts {
     fn record(&mut self, reason: RedrawReason) {
         match reason {
@@ -34,77 +38,70 @@ impl RedrawReasonCounts {
             RedrawReason::Command => self.command += 1,
             RedrawReason::AppEvent => self.app_event += 1,
             RedrawReason::RenderComplete => self.render_complete += 1,
-            RedrawReason::PendingWork => self.pending_work += 1,
             RedrawReason::Timer => self.timer += 1,
             RedrawReason::InputError => self.input_error += 1,
             RedrawReason::StateChanged => self.state_changed += 1,
         }
     }
+
+    fn merge_from(&mut self, other: &Self) {
+        self.input += other.input;
+        self.command += other.command;
+        self.app_event += other.app_event;
+        self.render_complete += other.render_complete;
+        self.pending_work += other.pending_work;
+        self.timer += other.timer;
+        self.input_error += other.input_error;
+        self.state_changed += other.state_changed;
+    }
 }
 
+#[cfg(any(test, feature = "dev-tools"))]
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PerfStats {
-    pub render_ms: f64,
-    pub convert_ms: f64,
-    pub blit_ms: f64,
     pub cache_hit_rate_l1: f64,
     pub cache_hit_rate_l2: f64,
-    pub queue_depth: usize,
-    pub canceled_tasks: usize,
-    pub render_samples: u64,
-    pub convert_samples: u64,
-    pub blit_samples: u64,
-    pub render_in_flight: usize,
-    pub encode_queue_depth: usize,
-    pub encode_in_flight: usize,
     pub render_canceled_tasks: usize,
     pub encode_canceled_tasks: usize,
     pub redraw_requests_total: u64,
     pub redraw_by_reason: RedrawReasonCounts,
     collect_samples: bool,
-    render_samples_ms: Vec<f64>,
-    encode_samples_ms: Vec<f64>,
-    blit_samples_ms: Vec<f64>,
-    render_queue_wait_samples_ms: Vec<f64>,
-    encode_queue_wait_samples_ms: Vec<f64>,
-    render_queue_depth_samples: Vec<usize>,
-    render_in_flight_samples: Vec<usize>,
-    encode_queue_depth_samples: Vec<usize>,
-    encode_in_flight_samples: Vec<usize>,
+    pub(crate) render_samples_ms: Vec<f64>,
+    pub(crate) encode_samples_ms: Vec<f64>,
+    pub(crate) blit_samples_ms: Vec<f64>,
+    pub(crate) render_queue_wait_samples_ms: Vec<f64>,
+    pub(crate) encode_queue_wait_samples_ms: Vec<f64>,
+    pub(crate) render_queue_depth_samples: Vec<usize>,
+    pub(crate) render_in_flight_samples: Vec<usize>,
+    pub(crate) encode_queue_depth_samples: Vec<usize>,
+    pub(crate) encode_in_flight_samples: Vec<usize>,
 }
 
-impl PerfStats {
-    #[cfg(any(test, feature = "dev-tools"))]
-    pub fn reset(&mut self) {
-        *self = Self::default();
-    }
+#[cfg(not(any(test, feature = "dev-tools")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PerfStats {}
 
-    #[cfg(any(test, feature = "dev-tools"))]
+#[cfg(any(test, feature = "dev-tools"))]
+impl PerfStats {
     pub fn enable_sample_collection(&mut self) {
         self.collect_samples = true;
     }
 
     pub fn record_render(&mut self, elapsed: Duration) {
-        self.render_ms = elapsed.as_secs_f64() * 1000.0;
-        self.render_samples += 1;
         if self.collect_samples {
-            self.render_samples_ms.push(self.render_ms);
+            self.render_samples_ms.push(elapsed.as_secs_f64() * 1000.0);
         }
     }
 
     pub fn record_convert(&mut self, elapsed: Duration) {
-        self.convert_ms = elapsed.as_secs_f64() * 1000.0;
-        self.convert_samples += 1;
         if self.collect_samples {
-            self.encode_samples_ms.push(self.convert_ms);
+            self.encode_samples_ms.push(elapsed.as_secs_f64() * 1000.0);
         }
     }
 
     pub fn record_blit(&mut self, elapsed: Duration) {
-        self.blit_ms = elapsed.as_secs_f64() * 1000.0;
-        self.blit_samples += 1;
         if self.collect_samples {
-            self.blit_samples_ms.push(self.blit_ms);
+            self.blit_samples_ms.push(elapsed.as_secs_f64() * 1000.0);
         }
     }
 
@@ -131,40 +128,34 @@ impl PerfStats {
     }
 
     pub fn set_queue_depth(&mut self, depth: usize) {
-        self.queue_depth = depth;
         if self.collect_samples {
             self.render_queue_depth_samples.push(depth);
         }
     }
 
     pub fn set_render_in_flight(&mut self, inflight: usize) {
-        self.render_in_flight = inflight;
         if self.collect_samples {
             self.render_in_flight_samples.push(inflight);
         }
     }
 
     pub fn set_encode_queue_depth(&mut self, depth: usize) {
-        self.encode_queue_depth = depth;
         if self.collect_samples {
             self.encode_queue_depth_samples.push(depth);
         }
     }
 
     pub fn set_encode_in_flight(&mut self, inflight: usize) {
-        self.encode_in_flight = inflight;
         if self.collect_samples {
             self.encode_in_flight_samples.push(inflight);
         }
     }
 
-    pub fn add_canceled_tasks(&mut self, canceled: usize) {
-        self.canceled_tasks += canceled;
+    pub fn add_render_canceled(&mut self, canceled: usize) {
         self.render_canceled_tasks += canceled;
     }
 
-    pub fn add_encode_canceled_tasks(&mut self, canceled: usize) {
-        self.canceled_tasks += canceled;
+    pub fn add_encode_canceled(&mut self, canceled: usize) {
         self.encode_canceled_tasks += canceled;
     }
 
@@ -173,95 +164,64 @@ impl PerfStats {
         self.redraw_by_reason.record(reason);
     }
 
-    pub fn absorb_presenter_metrics(&mut self, presenter: &PerfStats) {
-        self.convert_ms = presenter.convert_ms;
-        self.blit_ms = presenter.blit_ms;
-        self.cache_hit_rate_l2 = presenter.cache_hit_rate_l2;
-        self.convert_samples = presenter.convert_samples;
-        self.blit_samples = presenter.blit_samples;
-        self.encode_queue_depth = presenter.encode_queue_depth;
-        self.encode_in_flight = presenter.encode_in_flight;
-        self.encode_canceled_tasks = presenter.encode_canceled_tasks;
-        self.canceled_tasks = self.render_canceled_tasks + self.encode_canceled_tasks;
-        self.encode_samples_ms = presenter.encode_samples_ms.clone();
-        self.blit_samples_ms = presenter.blit_samples_ms.clone();
-        self.encode_queue_wait_samples_ms = presenter.encode_queue_wait_samples_ms.clone();
-        self.encode_queue_depth_samples = presenter.encode_queue_depth_samples.clone();
-        self.encode_in_flight_samples = presenter.encode_in_flight_samples.clone();
+    pub(crate) fn merge_from(&mut self, other: &Self) {
+        self.cache_hit_rate_l1 += other.cache_hit_rate_l1;
+        self.cache_hit_rate_l2 += other.cache_hit_rate_l2;
+        self.render_canceled_tasks += other.render_canceled_tasks;
+        self.encode_canceled_tasks += other.encode_canceled_tasks;
+        self.redraw_requests_total += other.redraw_requests_total;
+        self.redraw_by_reason.merge_from(&other.redraw_by_reason);
+        self.render_samples_ms
+            .extend_from_slice(&other.render_samples_ms);
+        self.encode_samples_ms
+            .extend_from_slice(&other.encode_samples_ms);
+        self.blit_samples_ms
+            .extend_from_slice(&other.blit_samples_ms);
+        self.render_queue_wait_samples_ms
+            .extend_from_slice(&other.render_queue_wait_samples_ms);
+        self.encode_queue_wait_samples_ms
+            .extend_from_slice(&other.encode_queue_wait_samples_ms);
+        self.render_queue_depth_samples
+            .extend_from_slice(&other.render_queue_depth_samples);
+        self.render_in_flight_samples
+            .extend_from_slice(&other.render_in_flight_samples);
+        self.encode_queue_depth_samples
+            .extend_from_slice(&other.encode_queue_depth_samples);
+        self.encode_in_flight_samples
+            .extend_from_slice(&other.encode_in_flight_samples);
     }
 }
 
-#[cfg(any(test, feature = "dev-tools"))]
+#[cfg(not(any(test, feature = "dev-tools")))]
 impl PerfStats {
-    pub(crate) fn render_samples_ms(&self) -> &[f64] {
-        &self.render_samples_ms
-    }
-
-    pub(crate) fn encode_samples_ms(&self) -> &[f64] {
-        &self.encode_samples_ms
-    }
-
-    pub(crate) fn blit_samples_ms(&self) -> &[f64] {
-        &self.blit_samples_ms
-    }
-
-    pub(crate) fn render_queue_wait_samples_ms(&self) -> &[f64] {
-        &self.render_queue_wait_samples_ms
-    }
-
-    pub(crate) fn encode_queue_wait_samples_ms(&self) -> &[f64] {
-        &self.encode_queue_wait_samples_ms
-    }
-
-    pub(crate) fn render_queue_depth_samples(&self) -> &[usize] {
-        &self.render_queue_depth_samples
-    }
-
-    pub(crate) fn render_in_flight_samples(&self) -> &[usize] {
-        &self.render_in_flight_samples
-    }
-
-    pub(crate) fn encode_queue_depth_samples(&self) -> &[usize] {
-        &self.encode_queue_depth_samples
-    }
-
-    pub(crate) fn encode_in_flight_samples(&self) -> &[usize] {
-        &self.encode_in_flight_samples
-    }
-
-    pub(crate) fn extend_render_samples_ms(&mut self, samples: &[f64]) {
-        self.render_samples_ms.extend_from_slice(samples);
-    }
-
-    pub(crate) fn extend_encode_samples_ms(&mut self, samples: &[f64]) {
-        self.encode_samples_ms.extend_from_slice(samples);
-    }
-
-    pub(crate) fn extend_blit_samples_ms(&mut self, samples: &[f64]) {
-        self.blit_samples_ms.extend_from_slice(samples);
-    }
-
-    pub(crate) fn extend_render_queue_wait_samples_ms(&mut self, samples: &[f64]) {
-        self.render_queue_wait_samples_ms.extend_from_slice(samples);
-    }
-
-    pub(crate) fn extend_encode_queue_wait_samples_ms(&mut self, samples: &[f64]) {
-        self.encode_queue_wait_samples_ms.extend_from_slice(samples);
-    }
-
-    pub(crate) fn extend_render_queue_depth_samples(&mut self, samples: &[usize]) {
-        self.render_queue_depth_samples.extend_from_slice(samples);
-    }
-
-    pub(crate) fn extend_render_in_flight_samples(&mut self, samples: &[usize]) {
-        self.render_in_flight_samples.extend_from_slice(samples);
-    }
-
-    pub(crate) fn extend_encode_queue_depth_samples(&mut self, samples: &[usize]) {
-        self.encode_queue_depth_samples.extend_from_slice(samples);
-    }
-
-    pub(crate) fn extend_encode_in_flight_samples(&mut self, samples: &[usize]) {
-        self.encode_in_flight_samples.extend_from_slice(samples);
-    }
+    #[inline]
+    pub fn enable_sample_collection(&mut self) {}
+    #[inline]
+    pub fn record_render(&mut self, _elapsed: Duration) {}
+    #[inline]
+    pub fn record_convert(&mut self, _elapsed: Duration) {}
+    #[inline]
+    pub fn record_blit(&mut self, _elapsed: Duration) {}
+    #[inline]
+    pub fn record_render_queue_wait(&mut self, _elapsed: Duration) {}
+    #[inline]
+    pub fn record_encode_queue_wait(&mut self, _elapsed: Duration) {}
+    #[inline]
+    pub fn set_l1_hit_rate(&mut self, _rate: f64) {}
+    #[inline]
+    pub fn set_l2_hit_rate(&mut self, _rate: f64) {}
+    #[inline]
+    pub fn set_queue_depth(&mut self, _depth: usize) {}
+    #[inline]
+    pub fn set_render_in_flight(&mut self, _inflight: usize) {}
+    #[inline]
+    pub fn set_encode_queue_depth(&mut self, _depth: usize) {}
+    #[inline]
+    pub fn set_encode_in_flight(&mut self, _inflight: usize) {}
+    #[inline]
+    pub fn add_render_canceled(&mut self, _canceled: usize) {}
+    #[inline]
+    pub fn add_encode_canceled(&mut self, _canceled: usize) {}
+    #[inline]
+    pub fn record_redraw(&mut self, _reason: RedrawReason) {}
 }

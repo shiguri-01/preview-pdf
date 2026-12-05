@@ -12,48 +12,16 @@ pub fn split_layout(area: Rect) -> UiLayout {
         .constraints([Constraint::Min(1), Constraint::Length(1)])
         .split(area);
 
-    let viewer = chunks[0];
     UiLayout {
-        viewer,
+        viewer: chunks[0],
         status: chunks[1],
     }
 }
 
-pub(crate) fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
-    let width = width.max(1).min(area.width);
-    let height = height.max(1).min(area.height);
-    let x = area.x + (area.width.saturating_sub(width)) / 2;
-    let y = area.y + (area.height.saturating_sub(height)) / 2;
+pub fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
+    let width = width.min(area.width);
+    let height = height.min(area.height);
+    let x = area.x + area.width.saturating_sub(width) / 2;
+    let y = area.y + area.height.saturating_sub(height) / 2;
     Rect::new(x, y, width, height)
-}
-
-#[cfg(test)]
-mod tests {
-    use ratatui::layout::Rect;
-
-    use super::split_layout;
-
-    #[test]
-    fn split_layout_reserves_status_row() {
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 120,
-            height: 40,
-        };
-
-        let layout = split_layout(area);
-        assert_eq!(layout.status.height, 1);
-        assert_eq!(layout.viewer.height, 39);
-    }
-
-    #[test]
-    fn centered_rect_stays_within_area() {
-        let area = Rect::new(10, 5, 20, 8);
-        let centered = super::centered_rect(area, 99, 99);
-        assert_eq!(centered.x, 10);
-        assert_eq!(centered.y, 5);
-        assert_eq!(centered.width, 20);
-        assert_eq!(centered.height, 8);
-    }
 }

@@ -2,17 +2,17 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use clap::Parser;
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{
-    App, HeadlessConfig, HeadlessFrameSnapshot, HeadlessStep, NoticeLevel, parse_key_sequence,
-};
-use crate::backend::open_default_backend;
-use crate::config::AppOptions;
+use crate::config::AppConfig;
 use crate::error::{AppError, AppResult};
+use crate::pdf::PdfDocument;
 use crate::perf::{PerfScenarioId, PerfSuiteConfig, run_suite, write_report};
+use crate::runtime::{HeadlessConfig, HeadlessFrameSnapshot, HeadlessStep, run_headless};
+use crate::viewer::NoticeLevel;
 
 pub(crate) async fn try_run() -> Option<i32> {
     let mut args = std::env::args_os();
@@ -66,8 +66,7 @@ struct TuiDumpCli {
 
 async fn run_tui_dump(cli: TuiDumpCli) -> AppResult<()> {
     let steps = parse_cli_steps(cli.keys.as_deref())?;
-    let backend = open_default_backend(&cli.pdf)?;
-    let mut app = App::new_with_options(AppOptions::default())?;
+    let doc = Arc::new(PdfDocument::open(&cli.pdf)?);
     let config = HeadlessConfig {
         width: cli.width,
         height: cli.height,
@@ -75,7 +74,7 @@ async fn run_tui_dump(cli: TuiDumpCli) -> AppResult<()> {
         ..HeadlessConfig::default()
     };
 
-    let report = app.run_headless(backend, config, steps).await?;
+    let report = run_headless(doc, AppConfig::default(), config, steps).await?;
     let mut stdout = io::stdout().lock();
     if cli.each_step {
         for (index, frame) in report.frames.iter().enumerate() {
@@ -103,12 +102,7 @@ fn parse_cli_steps(spec: Option<&str>) -> AppResult<Vec<HeadlessStep>> {
         if segment.is_empty() {
             continue;
         }
-        let keys = parse_key_sequence(segment)?;
-        if keys.len() == 1 {
-            steps.push(HeadlessStep::Key(keys[0]));
-        } else {
-            steps.push(HeadlessStep::Keys(keys));
-        }
+        steps.push(HeadlessStep::keys(segment)?);
     }
 
     if steps.is_empty() {

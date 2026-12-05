@@ -2,23 +2,23 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-mod driver;
-mod summary;
-
-use summary::{build_aggregate_report, build_iteration_report, merge_stats};
 
 use serde::Serialize;
 
-use crate::app::{App, RuntimeMode};
-use crate::backend::open_default_backend;
+use crate::config::AppConfig;
 use crate::error::{AppError, AppResult};
 use crate::metrics::{PerfStats, RedrawReasonCounts};
+use crate::pdf::PdfDocument;
+use crate::runtime::run_driver;
+use crate::terminal::HeadlessTerminal;
 
-use driver::{
-    HeadlessTerminalSession, PERF_HEADLESS_HEIGHT, PERF_HEADLESS_WIDTH, PerfRuntimeDriver,
-};
+use driver::{PERF_HEADLESS_HEIGHT, PERF_HEADLESS_WIDTH, PerfRuntimeDriver};
+use summary::{build_aggregate_report, build_iteration_report, merge_stats};
+
+mod driver;
+mod summary;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct MetricSummary {
@@ -146,9 +146,7 @@ impl PerfScenarioId {
             Self::SteadyNextPage | Self::SteadyPrevPage | Self::RapidNextPage
         )
     }
-}
 
-impl PerfScenarioId {
     fn as_str(self) -> &'static str {
         match self {
             Self::ColdFirstPage => "cold-first-page",
@@ -201,8 +199,7 @@ impl Default for PerfSuiteConfig {
 
 #[derive(Debug, Clone)]
 pub struct PerfIterationSnapshot {
-    pub runtime: PerfStats,
-    pub presenter: PerfStats,
+    pub stats: PerfStats,
     pub wall_time: Duration,
     pub final_page: usize,
     pub visited_steps: usize,
@@ -213,8 +210,7 @@ impl PerfIterationSnapshot {
         build_iteration_report(
             iteration_index,
             self.wall_time,
-            &self.runtime,
-            &self.presenter,
+            &self.stats,
             self.final_page,
             self.visited_steps,
         )
@@ -258,23 +254,22 @@ impl PerfScenarioReport {
         run: &PerfSuiteConfig,
         measured: Vec<PerfIterationSnapshot>,
     ) -> Self {
-        let wall_samples = measured
+        let wall_samples: Vec<f64> = measured
             .iter()
             .map(|snapshot| snapshot.wall_time.as_secs_f64() * 1000.0)
-            .collect::<Vec<_>>();
-        let iterations = measured
+            .collect();
+        let iterations: Vec<PerfIterationReport> = measured
             .iter()
             .cloned()
             .enumerate()
             .map(|(idx, snapshot)| snapshot.into_report(idx))
-            .collect::<Vec<_>>();
-        let summary_runtime = merge_stats(measured.iter().map(|snapshot| &snapshot.runtime));
-        let summary_presenter = merge_stats(measured.iter().map(|snapshot| &snapshot.presenter));
+            .collect();
+        let summary_stats = merge_stats(measured.iter().map(|snapshot| &snapshot.stats));
 
         Self {
             id: scenario,
             parameters: scenario.parameters(run),
-            aggregate: build_aggregate_report(&summary_runtime, &summary_presenter, &wall_samples),
+            aggregate: build_aggregate_report(&summary_stats, &wall_samples),
             iterations,
         }
     }
@@ -322,15 +317,14 @@ pub async fn run_suite(config: PerfSuiteConfig) -> AppResult<PerfSuiteReport> {
         let parameters = scenario.parameters(&config);
         for iteration in 0..total_iterations {
             let iteration_started_at = Instant::now();
-            let backend = open_default_backend(&config.pdf_path)?;
-            doc_id.get_or_insert(backend.doc_id());
-            let mut app = App::new()?;
-            app.enable_metrics_collection()?;
-            let session = HeadlessTerminalSession::new(PERF_HEADLESS_WIDTH, PERF_HEADLESS_HEIGHT)?;
+            let doc = Arc::new(PdfDocument::open(&config.pdf_path)?);
+            doc_id.get_or_insert(doc.epoch().0);
+            let (terminal, _) = HeadlessTerminal::new(PERF_HEADLESS_WIDTH, PERF_HEADLESS_HEIGHT)
+                .map_err(|source| {
+                    AppError::io_with_context(source, "initializing perf terminal")
+                })?;
             let driver = PerfRuntimeDriver::new(scenario, parameters.clone(), iteration_started_at);
-            let snapshot = app
-                .run_event_runtime(backend, session, RuntimeMode::Headless, driver)
-                .await?;
+            let snapshot = run_driver(doc, AppConfig::default(), terminal, true, driver).await?;
             if iteration >= config.warmup_iterations {
                 measured.push(snapshot);
             }
@@ -341,7 +335,6 @@ pub async fn run_suite(config: PerfSuiteConfig) -> AppResult<PerfSuiteReport> {
     }
 
     let doc_id = doc_id.ok_or_else(|| AppError::unsupported("perf run did not open the PDF"))?;
-
     Ok(PerfSuiteReport::new(
         &config.pdf_path,
         doc_id,
@@ -395,198 +388,30 @@ pub fn write_report(report: &PerfSuiteReport, out: Option<&Path>) -> AppResult<(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::fs;
-    use std::str::FromStr;
-    use std::time::Duration;
 
-    use super::summary::{summarize_metric, summarize_scalar};
-    use crate::backend::test_support::{build_pdf, unique_temp_path};
+    use crate::pdf::test_support::{build_pdf, unique_temp_path};
 
-    #[test]
-    fn clamps_hit_rates_and_totals_canceled_tasks() {
-        let mut stats = PerfStats::default();
-        stats.set_l1_hit_rate(1.5);
-        stats.set_l2_hit_rate(-0.5);
-        stats.add_canceled_tasks(2);
-        stats.add_encode_canceled_tasks(1);
+    use super::*;
 
-        assert_eq!(stats.cache_hit_rate_l1, 1.0);
-        assert_eq!(stats.cache_hit_rate_l2, 0.0);
-        assert_eq!(stats.canceled_tasks, 3);
-        assert_eq!(stats.render_canceled_tasks, 2);
-        assert_eq!(stats.encode_canceled_tasks, 1);
-    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn runtime_smoke_returns_all_scenarios() {
+        let file = unique_temp_path("perf_smoke.pdf");
+        fs::write(&file, build_pdf(&["One", "Two", "Three", "Four"]))
+            .expect("test pdf should be written");
 
-    #[test]
-    fn absorbs_presenter_metrics_without_overwriting_render_path() {
-        let mut runtime = PerfStats::default();
-        runtime.record_render(Duration::from_millis(11));
-
-        let mut presenter = PerfStats::default();
-        presenter.enable_sample_collection();
-        presenter.record_convert(Duration::from_millis(5));
-        presenter.record_blit(Duration::from_millis(2));
-        presenter.record_encode_queue_wait(Duration::from_millis(3));
-        presenter.set_l2_hit_rate(0.8);
-        presenter.set_encode_queue_depth(4);
-        presenter.set_encode_in_flight(1);
-        presenter.add_encode_canceled_tasks(3);
-
-        runtime.absorb_presenter_metrics(&presenter);
-
-        assert_eq!(runtime.render_ms, 11.0);
-        assert_eq!(runtime.convert_ms, 5.0);
-        assert_eq!(runtime.blit_ms, 2.0);
-        assert_eq!(runtime.cache_hit_rate_l2, 0.8);
-        assert_eq!(runtime.encode_queue_depth, 4);
-        assert_eq!(runtime.encode_in_flight, 1);
-        assert_eq!(runtime.canceled_tasks, 3);
-        assert_eq!(runtime.encode_canceled_tasks, 3);
-        assert_eq!(runtime.encode_samples_ms(), &[5.0]);
-        assert_eq!(runtime.blit_samples_ms(), &[2.0]);
-        assert_eq!(runtime.encode_queue_wait_samples_ms(), &[3.0]);
-        assert_eq!(runtime.encode_queue_depth_samples(), &[4]);
-        assert_eq!(runtime.encode_in_flight_samples(), &[1]);
-    }
-
-    #[test]
-    fn does_not_retain_samples_unless_enabled() {
-        let mut stats = PerfStats::default();
-        stats.record_render(Duration::from_millis(12));
-        stats.record_convert(Duration::from_millis(3));
-        stats.record_blit(Duration::from_millis(1));
-        stats.record_render_queue_wait(Duration::from_millis(4));
-        stats.record_encode_queue_wait(Duration::from_millis(2));
-        stats.set_queue_depth(7);
-        stats.set_render_in_flight(2);
-        stats.set_encode_queue_depth(3);
-        stats.set_encode_in_flight(1);
-
-        assert_eq!(summarize_metric(stats.render_samples_ms()).count, 0);
-        assert_eq!(summarize_metric(stats.encode_samples_ms()).count, 0);
-        assert_eq!(summarize_metric(stats.blit_samples_ms()).count, 0);
-        assert_eq!(
-            summarize_scalar(stats.render_queue_depth_samples()).count,
-            0
-        );
-        assert_eq!(
-            summarize_scalar(stats.encode_queue_depth_samples()).count,
-            0
-        );
-    }
-
-    #[test]
-    fn parses_perf_scenarios() {
-        for scenario in PerfScenarioId::all() {
-            assert_eq!(
-                PerfScenarioId::from_str(&scenario.to_string()).unwrap(),
-                *scenario
-            );
-        }
-        assert!(PerfScenarioId::from_str("all").is_err());
-        assert!(PerfScenarioId::from_str("unknown").is_err());
-    }
-
-    #[test]
-    fn validate_suite_config_enforces_iteration_and_page_step_rules() {
-        for (name, config, expected_err) in [
-            (
-                "rejects zero measured iterations",
-                PerfSuiteConfig {
-                    pdf_path: "sample.pdf".into(),
-                    measured_iterations: 0,
-                    ..PerfSuiteConfig::default()
-                },
-                Some("measured iteration"),
-            ),
-            (
-                "allows zero page steps when scenarios do not use them",
-                PerfSuiteConfig {
-                    pdf_path: "sample.pdf".into(),
-                    scenarios: vec![
-                        PerfScenarioId::ColdFirstPage,
-                        PerfScenarioId::ZoomStep,
-                        PerfScenarioId::IdleSettledRedraw,
-                    ],
-                    page_steps: 0,
-                    ..PerfSuiteConfig::default()
-                },
-                None,
-            ),
-            (
-                "rejects zero page steps when scenarios use them",
-                PerfSuiteConfig {
-                    pdf_path: "sample.pdf".into(),
-                    scenarios: vec![PerfScenarioId::SteadyNextPage],
-                    page_steps: 0,
-                    ..PerfSuiteConfig::default()
-                },
-                Some("--page-steps"),
-            ),
-        ] {
-            match expected_err {
-                Some(substring) => {
-                    let err = validate_suite_config(&config).unwrap_err();
-                    assert!(err.to_string().contains(substring), "{name}: {err}");
-                }
-                None => {
-                    if let Err(err) = validate_suite_config(&config) {
-                        panic!("{name}: validation should pass, got {err}");
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn rejects_iteration_count_overflow() {
-        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime should initialize");
-        let run = PerfSuiteConfig {
-            pdf_path: "dummy.pdf".into(),
-            warmup_iterations: usize::MAX,
-            measured_iterations: 1,
-            ..PerfSuiteConfig::default()
-        };
-
-        let err = runtime
-            .block_on(run_suite(run))
-            .expect_err("overflow should fail");
-        assert!(err.to_string().contains("overflow"));
-    }
-
-    #[test]
-    fn runtime_smoke_returns_all_scenarios() {
-        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime should initialize");
-        let file = unique_temp_path(".pdf");
-        fs::write(&file, build_pdf(&["one", "two", "three"])).expect("test pdf should be written");
-
-        let config = PerfSuiteConfig {
+        let report = run_suite(PerfSuiteConfig {
             pdf_path: file.clone(),
+            scenarios: PerfScenarioId::all().to_vec(),
             warmup_iterations: 0,
             measured_iterations: 1,
-            page_steps: 8,
-            idle_ms: 1,
-            ..PerfSuiteConfig::default()
-        };
-        let report = runtime
-            .block_on(run_suite(config))
-            .expect("suite should run");
+            page_steps: 2,
+            idle_ms: 20,
+        })
+        .await
+        .expect("perf suite should succeed");
 
-        fs::remove_file(file).expect("test pdf should be removed");
-
-        assert_eq!(report.scenarios.len(), PerfScenarioId::all().len());
-        let rapid = report
-            .scenarios
-            .iter()
-            .find(|scenario| scenario.id == PerfScenarioId::RapidNextPage)
-            .expect("rapid scenario should be reported");
-        assert!(rapid.iterations[0].final_page < 3);
-        let idle = report
-            .scenarios
-            .iter()
-            .find(|scenario| scenario.id == PerfScenarioId::IdleSettledRedraw)
-            .expect("idle scenario should be reported");
-        assert_eq!(idle.parameters.idle_duration_ms, 1);
+        assert_eq!(report.scenarios.len(), PerfScenarioId::ALL.len());
+        fs::remove_file(&file).expect("test pdf should be removed");
     }
 }

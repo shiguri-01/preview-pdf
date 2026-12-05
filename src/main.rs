@@ -1,34 +1,32 @@
-mod app;
-mod backend;
 mod cache;
 mod cli;
 mod command;
-mod condition;
 mod config;
 #[cfg(feature = "dev-tools")]
 mod dev_tools;
 mod error;
-mod event;
-mod extension;
-mod highlight;
 mod history;
-mod input;
+mod keymap;
 mod metrics;
 mod outline;
 mod palette;
+mod pdf;
 #[cfg(any(test, feature = "dev-tools"))]
 mod perf;
-mod presenter;
 mod render;
+mod runtime;
 mod search;
+mod terminal;
 #[cfg(test)]
 mod tui_scenarios;
 mod ui;
-mod work;
+mod viewer;
+mod viewport;
 
-use crate::app::AppBuilder;
-use crate::backend::open_default_backend;
+use std::sync::Arc;
+
 use crate::error::AppResult;
+use crate::pdf::PdfDocument;
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() {
@@ -45,11 +43,8 @@ async fn main() {
 
 async fn run() -> AppResult<()> {
     let options = cli::parse();
-
-    let backend = open_default_backend(&options.pdf_path)?;
-    let mut app = AppBuilder::new()
-        .replace_options(options.config.load_options()?)
-        .merge_options(options.options)
-        .build()?;
-    app.run(backend).await
+    let doc = Arc::new(PdfDocument::open(&options.pdf_path)?);
+    let file_config = options.config.load()?;
+    let config = options.overrides.merge_over(file_config).resolve()?;
+    runtime::run_interactive(doc, config).await
 }

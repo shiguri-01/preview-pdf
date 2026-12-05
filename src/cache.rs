@@ -73,10 +73,6 @@ where
         self.entries.peek(key).map(|entry| &entry.value)
     }
 
-    pub(crate) fn peek_mut(&mut self, key: &K) -> Option<&mut V> {
-        self.entries.peek_mut(key).map(|entry| &mut entry.value)
-    }
-
     pub(crate) fn insert(
         &mut self,
         key: K,
@@ -85,6 +81,16 @@ where
         allow_single_oversize: bool,
     ) -> bool {
         self.insert_protected(key, value, cost_bytes, allow_single_oversize, &[])
+    }
+
+    pub(crate) fn can_admit_protected(
+        &self,
+        key: &K,
+        cost_bytes: usize,
+        allow_single_oversize: bool,
+        protected: &[K],
+    ) -> bool {
+        self.can_admit_with_protected(key, cost_bytes.max(1), allow_single_oversize, protected)
     }
 
     pub(crate) fn insert_protected(
@@ -149,35 +155,6 @@ where
         for key in keys {
             self.remove(&key);
         }
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.entries.clear();
-        self.memory_bytes = 0;
-    }
-
-    pub(crate) fn any(&self, predicate: impl FnMut(&V) -> bool) -> bool {
-        self.entries
-            .iter()
-            .map(|(_, entry)| &entry.value)
-            .any(predicate)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub(crate) fn max_entries(&self) -> usize {
-        self.limits.max_entries
-    }
-
-    pub(crate) fn memory_budget_bytes(&self) -> usize {
-        self.limits.memory_budget_bytes
-    }
-
-    pub(crate) fn memory_bytes(&self) -> usize {
-        self.memory_bytes
     }
 
     pub(crate) fn hit_rate(&self) -> f64 {
@@ -320,7 +297,7 @@ mod tests {
 
         assert_eq!(cache.peek(&1), Some(&"one"));
         assert_eq!(cache.peek(&2), None);
-        assert_eq!(cache.memory_bytes(), 2);
+        assert_eq!(cache.memory_bytes, 2);
         assert_eq!(cache.hit_rate(), 0.5);
     }
 
@@ -347,7 +324,7 @@ mod tests {
         assert!(cache.insert(3, "three", 6, false));
 
         assert_eq!(cache.peek(&1), None);
-        assert_eq!(cache.memory_bytes(), 10);
+        assert_eq!(cache.memory_bytes, 10);
     }
 
     #[test]
@@ -357,8 +334,8 @@ mod tests {
 
         assert!(cache.insert(1, "uno", 7, false));
 
-        assert_eq!(cache.len(), 1);
-        assert_eq!(cache.memory_bytes(), 7);
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.memory_bytes, 7);
         assert_eq!(cache.peek(&1), Some(&"uno"));
     }
 
@@ -370,12 +347,12 @@ mod tests {
         assert!(!cache.insert(2, "two", 6, false));
         assert_eq!(cache.peek(&1), Some(&"one"));
         assert_eq!(cache.peek(&2), None);
-        assert_eq!(cache.memory_bytes(), 4);
+        assert_eq!(cache.memory_bytes, 4);
 
         assert!(cache.insert(2, "two", 6, true));
         assert_eq!(cache.peek(&1), None);
         assert_eq!(cache.peek(&2), Some(&"two"));
-        assert_eq!(cache.memory_bytes(), 6);
+        assert_eq!(cache.memory_bytes, 6);
     }
 
     #[test]
@@ -406,7 +383,7 @@ mod tests {
         assert_eq!(cache.peek(&1), Some(&"one"));
         assert_eq!(cache.peek(&2), Some(&"two"));
         assert_eq!(cache.peek(&3), None);
-        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.entries.len(), 2);
     }
 
     #[test]
@@ -419,8 +396,8 @@ mod tests {
         assert_eq!(cache.peek(&1), Some(&"one"));
 
         assert!(cache.try_insert_without_eviction(1, "uno", 5));
-        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.entries.len(), 1);
         assert_eq!(cache.peek(&1), Some(&"uno"));
-        assert_eq!(cache.memory_bytes(), 5);
+        assert_eq!(cache.memory_bytes, 5);
     }
 }

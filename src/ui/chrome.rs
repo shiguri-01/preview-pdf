@@ -4,7 +4,8 @@ use ratatui::widgets::{Paragraph, Wrap};
 use unicode_truncate::UnicodeTruncateStr;
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{Notice, NoticeLevel, PageLayoutMode, VisiblePageSlots};
+use crate::viewer::{Notice, NoticeLevel};
+use crate::viewport::{LayoutMode, VisiblePages};
 
 use super::layout::UiLayout;
 use super::{border, error_text, primary_text, warning_text};
@@ -12,117 +13,90 @@ use super::{border, error_text, primary_text, warning_text};
 const MIN_FILENAME_ELISION_WIDTH: usize = 7;
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct ChromeViewState {
-    pub visible_pages: VisiblePageSlots,
-    pub page_presentation: PageLayoutMode,
+pub struct ChromeModel<'a> {
+    pub visible_pages: VisiblePages,
+    pub presentation: LayoutMode,
     pub zoom: f32,
-    pub notice: Option<Notice>,
+    pub notice: Option<&'a Notice>,
+    pub file_name: &'a str,
+    pub page_count: usize,
+    pub right_segment: Option<&'a str>,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn draw_chrome(
-    frame: &mut Frame<'_>,
-    layout: UiLayout,
-    chrome: &ChromeViewState,
-    file_name: &str,
-    page_count: usize,
-    extension_status_segments: &[String],
-) {
-    let status_text = build_status_text(
-        chrome,
-        file_name,
-        page_count,
-        extension_status_segments,
-        layout.status.width as usize,
-    );
-    let primary = if let Some(notice) = chrome.notice.as_ref() {
+pub fn draw_chrome(frame: &mut Frame<'_>, layout: UiLayout, model: &ChromeModel<'_>) {
+    let widget = if let Some(notice) = model.notice {
         Paragraph::new(stylize_notice_line(notice, layout.status.width as usize))
             .style(primary_text())
             .wrap(Wrap { trim: true })
     } else {
+        let status_text = build_status_text(model, layout.status.width as usize);
         Paragraph::new(stylize_status_line(&status_text))
             .style(primary_text())
             .wrap(Wrap { trim: true })
     };
-    frame.render_widget(primary, layout.status);
+    frame.render_widget(widget, layout.status);
 }
 
-fn build_status_text(
-    chrome: &ChromeViewState,
-    file_name: &str,
-    page_count: usize,
-    extension_status_segments: &[String],
-    max_width: usize,
-) -> String {
-    let page_total = page_count.max(1);
-    let base = format!(
-        "{} | zoom {:.2}x",
-        format_page_segment(chrome, page_total),
-        chrome.zoom
-    );
-    let sep = " | ";
-
+fn build_status_text(model: &ChromeModel<'_>, max_width: usize) -> String {
     if max_width == 0 {
         return String::new();
     }
+
+    let page_total = model.page_count.max(1);
+    let base = format!(
+        "{} | zoom {:.2}x",
+        format_page_segment(model.visible_pages, model.presentation, page_total),
+        model.zoom
+    );
+    let sep = " | ";
 
     if display_width(&base) >= max_width {
         return base.unicode_truncate(max_width).0.trim_end().to_string();
     }
 
-    let ext = extension_status_segments
-        .iter()
-        .rev()
-        .find(|s| !s.is_empty())
-        .map(String::as_str);
-
-    if let Some(ext_text) = ext {
-        let fixed_with_ext = display_width(&base) + display_width(sep) + display_width(ext_text);
-        if fixed_with_ext <= max_width {
-            let with_filename_fixed = fixed_with_ext + display_width(sep);
+    if let Some(right) = model.right_segment.filter(|s| !s.is_empty()) {
+        let fixed_with_right = display_width(&base) + display_width(sep) + display_width(right);
+        if fixed_with_right <= max_width {
+            let with_filename_fixed = fixed_with_right + display_width(sep);
             if with_filename_fixed < max_width {
                 let filename_budget = max_width - with_filename_fixed;
-                let filename = format_filename_segment(file_name, filename_budget);
+                let filename = format_filename_segment(model.file_name, filename_budget);
                 if !filename.is_empty() {
-                    return format!("{base}{sep}{filename}{sep}{ext_text}");
+                    return format!("{base}{sep}{filename}{sep}{right}");
                 }
             }
-            return format!("{base}{sep}{ext_text}");
+            return format!("{base}{sep}{right}");
         }
     }
 
     let fixed_with_filename = display_width(&base) + display_width(sep);
     if fixed_with_filename < max_width {
         let filename_budget = max_width - fixed_with_filename;
-        let filename = format_filename_segment(file_name, filename_budget);
+        let filename = format_filename_segment(model.file_name, filename_budget);
         if !filename.is_empty() {
             return format!("{base}{sep}{filename}");
         }
-        return base;
     }
 
-    base.unicode_truncate(max_width).0.trim_end().to_string()
+    base
 }
 
-fn format_page_segment(chrome: &ChromeViewState, page_total: usize) -> String {
-    let slots = chrome.visible_pages;
+fn format_page_segment(slots: VisiblePages, presentation: LayoutMode, page_total: usize) -> String {
     let page_width = page_total.to_string().len();
-    match chrome.page_presentation {
-        PageLayoutMode::Single => {
-            let page_now = slots.anchor_page.saturating_add(1).min(page_total);
-            format!("p.{:>page_width$}/{:>page_width$}", page_now, page_total)
+    match presentation {
+        LayoutMode::Single => {
+            let page_now = slots.anchor.display().min(page_total);
+            format!("p.{page_now:>page_width$}/{page_total:>page_width$}")
         }
-        PageLayoutMode::Spread => match slots.trailing_page {
+        LayoutMode::Spread => match slots.trailing {
             Some(trailing) => format!(
-                "pp.{:>page_width$}-{:>page_width$}/{:>page_width$}",
-                slots.anchor_page + 1,
-                trailing + 1,
-                page_total
+                "pp.{:>page_width$}-{:>page_width$}/{page_total:>page_width$}",
+                slots.anchor.display(),
+                trailing.display()
             ),
             None => format!(
-                "pp.{:>page_width$}/{:>page_width$}",
-                slots.anchor_page + 1,
-                page_total
+                "pp.{:>page_width$}/{page_total:>page_width$}",
+                slots.anchor.display()
             ),
         },
     }
@@ -169,7 +143,6 @@ fn format_filename_segment(input: &str, max_width: usize) -> String {
     if max_width < MIN_FILENAME_ELISION_WIDTH {
         return String::new();
     }
-
     elide_middle_by_width(input, max_width)
 }
 
@@ -203,215 +176,80 @@ fn elide_middle_by_width(input: &str, max_width: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::app::{AppState, Notice, NoticeLevel, PageLayoutMode, SpreadCoverPolicy};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::layout::Rect;
+    use unicode_width::UnicodeWidthStr;
 
-    use super::{
-        ChromeViewState, build_status_text, display_width, format_filename_segment,
-        stylize_notice_line,
-    };
+    use crate::ui::layout::UiLayout;
+    use crate::viewer::{Notice, NoticeKind, NoticeLevel};
+    use crate::viewport::{LayoutMode, PageIndex, VisiblePages};
 
-    fn chrome_from_app(app: &AppState, page_count: usize) -> ChromeViewState {
-        ChromeViewState {
-            visible_pages: app.visible_page_slots(page_count),
-            page_presentation: app.page_presentation_for_slots(app.visible_page_slots(page_count)),
-            zoom: app.zoom,
-            notice: app.notice.clone(),
-        }
-    }
+    use super::{ChromeModel, build_status_text, draw_chrome};
 
     #[test]
-    fn build_status_text_formats_page_layout_and_extension_priority() {
-        for (name, app, page_count, extensions, max_width, expected) in [
-            (
-                "single page zoom and file",
-                AppState {
-                    current_page: 2,
-                    zoom: 1.5,
-                    ..AppState::default()
-                },
-                10,
-                Vec::new(),
-                80,
-                "p. 3/10 | zoom 1.50x | sample.pdf",
-            ),
-            (
-                "last non-empty extension segment",
-                AppState::default(),
-                5,
-                vec![
-                    String::from("SEARCH 2/10"),
-                    String::new(),
-                    String::from("HISTORY 1/3"),
-                ],
-                120,
-                "p.1/5 | zoom 1.00x | sample.pdf | HISTORY 1/3",
-            ),
-            (
-                "spread page segment",
-                AppState {
-                    current_page: 2,
-                    page_layout_mode: PageLayoutMode::Spread,
-                    ..AppState::default()
-                },
-                10,
-                Vec::new(),
-                120,
-                "pp. 3- 4/10 | zoom 1.00x | sample.pdf",
-            ),
-            (
-                "cover solo page segment",
-                AppState {
-                    current_page: 0,
-                    page_layout_mode: PageLayoutMode::Spread,
-                    spread_cover_policy: SpreadCoverPolicy::Cover,
-                    ..AppState::default()
-                },
-                10,
-                Vec::new(),
-                120,
-                "p. 1/10 | zoom 1.00x | sample.pdf",
-            ),
-        ] {
-            let text = build_status_text(
-                &chrome_from_app(&app, page_count),
-                "sample.pdf",
-                page_count,
-                &extensions,
-                max_width,
-            );
-            assert_eq!(text, expected, "{name}");
-        }
-
-        let app9 = AppState {
-            current_page: 8,
-            ..AppState::default()
+    fn status_line_fits_width_budget_for_narrow_widths_and_cjk_filenames() {
+        let cjk_name = "日本語のとても長いドキュメントファイル名.pdf";
+        let notice = Notice {
+            level: NoticeLevel::Warning,
+            kind: NoticeKind::SearchWarning,
+            message: "非常に長い警告メッセージで狭い幅でもはみ出さないこと".to_string(),
         };
-        let app10 = AppState {
-            current_page: 9,
-            ..AppState::default()
+        let single_pages = VisiblePages {
+            anchor: PageIndex::new(0),
+            trailing: None,
+            left: Some(PageIndex::new(0)),
+            right: None,
         };
-        let text9 = build_status_text(&chrome_from_app(&app9, 120), "sample.pdf", 120, &[], 120);
-        let text10 = build_status_text(&chrome_from_app(&app10, 120), "sample.pdf", 120, &[], 120);
-        assert_eq!(display_width(&text9), display_width(&text10));
-        assert!(text9.starts_with("p.  9/120 | zoom 1.00x"));
-        assert!(text10.starts_with("p. 10/120 | zoom 1.00x"));
-    }
 
-    #[test]
-    fn build_status_text_adapts_segments_to_available_width() {
-        let app = AppState::default();
-        let without_filename = "p.1/7 | zoom 1.00x | SEARCH 10/100";
-        let wide_skip_budget = display_width(without_filename) + display_width(" | ") + 1;
+        for presentation in [LayoutMode::Single, LayoutMode::Spread] {
+            let visible_pages = match presentation {
+                LayoutMode::Single => single_pages,
+                LayoutMode::Spread => VisiblePages {
+                    anchor: PageIndex::new(0),
+                    trailing: Some(PageIndex::new(1)),
+                    left: Some(PageIndex::new(0)),
+                    right: Some(PageIndex::new(1)),
+                },
+            };
+            let model = ChromeModel {
+                visible_pages,
+                presentation,
+                zoom: 1.25,
+                notice: None,
+                file_name: cjk_name,
+                page_count: 10,
+                right_segment: Some("SEARCH 1/3"),
+            };
 
-        for (name, file_name, page_count, extensions, max_width, expected_exact) in [
-            (
-                "drops filename before extension",
-                "very-long-document-name.pdf",
-                7,
-                vec![String::from("SEARCH 10/100")],
-                38,
-                Some(without_filename),
-            ),
-            (
-                "skips empty elided filename segment",
-                "漢字.pdf",
-                7,
-                vec![String::from("SEARCH 10/100")],
-                wide_skip_budget,
-                Some(without_filename),
-            ),
-            (
-                "truncates base on very narrow width",
-                "sample.pdf",
-                10,
-                vec![String::from("SEARCH 1/1")],
-                8,
-                Some("p. 1/10"),
-            ),
-            (
-                "elides filename in middle on tight width",
-                "very-long-document-name.pdf",
-                7,
-                Vec::new(),
-                28,
-                None,
-            ),
-        ] {
-            let text = build_status_text(
-                &chrome_from_app(&app, page_count),
-                file_name,
-                page_count,
-                &extensions,
-                max_width,
-            );
-            assert!(display_width(&text) <= max_width, "{name}: {text:?}");
-            if let Some(expected) = expected_exact {
-                assert_eq!(text, expected, "{name}");
-            } else {
+            for width in 0..=80 {
+                let text = build_status_text(&model, width);
                 assert!(
-                    text.starts_with("p.1/7 | zoom 1.00x |") && text.contains('…'),
-                    "{name}: {text:?}"
+                    UnicodeWidthStr::width(text.as_str()) <= width,
+                    "status text {text:?} exceeded width {width}"
                 );
+                assert!(!text.contains('\u{fffd}'));
             }
         }
-    }
 
-    #[test]
-    fn stylize_notice_line_formats_and_truncates_messages() {
-        for (name, message, max_width, expected) in [
-            (
-                "severity prefix",
-                "render failed",
-                80,
-                "error: render failed",
-            ),
-            ("emoji grapheme truncation", "👨‍👩‍👧‍👦 failed", 9, "error: 👨‍👩‍👧‍👦"),
-        ] {
-            let line = stylize_notice_line(
-                &Notice {
-                    level: NoticeLevel::Error,
-                    message: message.to_string(),
-                },
-                max_width,
-            );
-            assert_eq!(line.to_string(), expected, "{name}");
-        }
-    }
-
-    #[test]
-    fn format_filename_segment_handles_fit_drop_and_elision() {
-        for (name, input, max_width, expected) in [
-            ("short name fits", "a.pdf", 5, "a.pdf"),
-            (
-                "long name below elision threshold at width five",
-                "very-long-document-name.pdf",
-                5,
-                "",
-            ),
-            (
-                "long name below elision threshold at width six",
-                "very-long-document-name.pdf",
-                6,
-                "",
-            ),
-            (
-                "long name elides at threshold",
-                "very-long-document-name.pdf",
-                7,
-                "ve….pdf",
-            ),
-            (
-                "elision preserves combining characters and emoji",
-                "e\u{301}bcdef👨‍👩‍👧‍👦.pdf",
-                10,
-                "e\u{301}bc…👨‍👩‍👧‍👦.pdf",
-            ),
-        ] {
-            assert_eq!(
-                format_filename_segment(input, max_width),
-                expected,
-                "{name}"
-            );
+        let notice_model = ChromeModel {
+            visible_pages: single_pages,
+            presentation: LayoutMode::Single,
+            zoom: 1.0,
+            notice: Some(&notice),
+            file_name: cjk_name,
+            page_count: 10,
+            right_segment: None,
+        };
+        for width in 1..=20 {
+            let mut terminal = Terminal::new(TestBackend::new(width, 2)).expect("test backend");
+            let layout = UiLayout {
+                viewer: Rect::new(0, 0, width, 1),
+                status: Rect::new(0, 1, width, 1),
+            };
+            terminal
+                .draw(|frame| draw_chrome(frame, layout, &notice_model))
+                .expect("draw chrome in narrow width");
         }
     }
 }

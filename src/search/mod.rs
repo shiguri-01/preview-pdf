@@ -1,10 +1,15 @@
-pub mod engine;
+pub mod highlight;
 pub mod matcher;
-pub mod palette;
 pub mod state;
-pub(crate) mod worker;
+mod worker;
 
-pub use engine::SearchEvent;
-pub use palette::SearchPaletteProvider;
-pub use palette::SearchResultsPaletteProvider;
-pub use state::{SearchRuntime, SearchUiSnapshot};
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchMatcherKind {
+    #[default]
+    ContainsInsensitive,
+    ContainsSensitive,
+}
+
+pub use highlight::PageHighlight;
+pub use state::{Search, SearchEvent, SearchNotice, SearchState};
+pub use worker::SearchEventSink;

@@ -29,8 +29,6 @@ image = { version = "0.25.9", default-features = false }
 fast_image_resize = "6.0.0"
 lru = "0.18.0"
 tokio = { version = "1.48.0", features = ["rt-multi-thread", "macros", "sync", "time"] }
-flume = "0.12.0"
-figment = "0.10.19"
 notify-debouncer-full = "0.7.0"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { version = "1.0.145", optional = true }
@@ -38,7 +36,6 @@ toml = "1.1.2"
 thiserror = "2.0.17"
 futures-util = "0.3.31"
 unicode-width = "0.2.2"
-unicode-segmentation = "1.12.0"
 unicode-truncate = "2.0.1"
 
 [lints.rust]

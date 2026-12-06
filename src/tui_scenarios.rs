@@ -322,7 +322,12 @@ async fn help_overlay_displays_and_closes_on_escape() {
         HeadlessStep::snapshot("help-closed"),
     ];
 
-    let report = run_scenario(pdf.open_backend(), HeadlessConfig::default(), steps).await;
+    let config = HeadlessConfig {
+        width: 101,
+        height: 32,
+        ..HeadlessConfig::default()
+    };
+    let report = run_scenario(pdf.open_backend(), config, steps).await;
 
     let opened = snapshot(&report, "help-open");
     assert_eq!(opened.mode, Mode::Help);
@@ -331,6 +336,22 @@ async fn help_overlay_displays_and_closes_on_escape() {
         "expected help overlay content, got:\n{}",
         opened.screen
     );
+    let (top, left) = opened
+        .screen
+        .lines()
+        .enumerate()
+        .find_map(|(y, row)| row.chars().position(|ch| ch == '╭').map(|x| (y, x)))
+        .expect("help has a top-left corner");
+    let (bottom, right) = opened
+        .screen
+        .lines()
+        .enumerate()
+        .find_map(|(y, row)| row.chars().position(|ch| ch == '╯').map(|x| (y, x)))
+        .expect("help has a bottom-right corner");
+    let right_margin = usize::from(opened.width) - 1 - right;
+    let bottom_margin = usize::from(opened.height) - 2 - bottom; // Exclude the status row.
+    assert_eq!(left.abs_diff(right_margin), 1);
+    assert_eq!(top.abs_diff(bottom_margin), 1);
 
     let closed = snapshot(&report, "help-closed");
     assert_eq!(closed.mode, Mode::Normal);
@@ -672,8 +693,10 @@ async fn tiny_terminal_dimensions_render_normal_palette_and_help_without_panicki
     let pdf = TempPdf::text("tiny_term", &["Page One", "Page Two"]);
     let steps = vec![
         HeadlessStep::keys(":").expect("open palette"),
+        HeadlessStep::snapshot("tiny-palette"),
         HeadlessStep::keys("<esc>").expect("close palette"),
         HeadlessStep::keys("?").expect("open help"),
+        HeadlessStep::snapshot("tiny-help"),
         HeadlessStep::keys("<esc>").expect("close help"),
         HeadlessStep::resize(8, 4),
         HeadlessStep::snapshot("tiny-final"),
@@ -685,6 +708,14 @@ async fn tiny_terminal_dimensions_render_normal_palette_and_help_without_panicki
         ..HeadlessConfig::default()
     };
     let report = run_scenario(pdf.open_backend(), config, steps).await;
+
+    for label in ["tiny-palette", "tiny-help"] {
+        let frame = snapshot(&report, label);
+        let rows: Vec<_> = frame.screen.lines().collect();
+        assert!(rows[0].starts_with('╭') && rows[0].ends_with('╮'));
+        let viewer_bottom = rows[usize::from(frame.height) - 2];
+        assert!(viewer_bottom.starts_with('╰') && viewer_bottom.ends_with('╯'));
+    }
 
     let final_tiny = snapshot(&report, "tiny-final");
     assert_eq!((final_tiny.width, final_tiny.height), (8, 4));

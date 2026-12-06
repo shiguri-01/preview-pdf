@@ -1,5 +1,5 @@
 use ratatui::Frame;
-use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use unicode_width::UnicodeWidthStr;
@@ -7,7 +7,6 @@ use unicode_width::UnicodeWidthStr;
 use crate::command::{COMMAND_SPECS, CommandId, HelpSection};
 use crate::keymap::{Keymap, format_shortcut_key, format_shortcut_sequence};
 
-use super::layout::centered_rect;
 use super::{border, heading_text, primary_text, secondary_text};
 
 pub fn draw_help_overlay(
@@ -20,9 +19,7 @@ pub fn draw_help_overlay(
         return 0;
     }
 
-    let popup_width = area.width.min(72);
-    let popup_height = area.height.clamp(10, 28);
-    let popup = centered_rect(area, popup_width, popup_height);
+    let popup = area.centered(Constraint::Length(72), Constraint::Length(28));
     frame.render_widget(Clear, popup);
 
     let block = Block::default()
@@ -37,14 +34,11 @@ pub fn draw_help_overlay(
         return 0;
     }
 
-    let content_area = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Min(1),
-            Constraint::Length(1),
-        ])
-        .split(inner)[1];
+    let [_, content_area, _] = inner.layout(&Layout::horizontal([
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ]));
     if content_area.width == 0 || content_area.height == 0 {
         return 0;
     }

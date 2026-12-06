@@ -1,5 +1,5 @@
 use ratatui::Frame;
-use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
@@ -8,7 +8,6 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::palette::{PaletteCandidate, PaletteTextPart, PaletteTextTone, PaletteView};
 
-use super::layout::centered_rect;
 use super::{border, error_text, hit_highlight_text, primary_text, secondary_text};
 
 const PALETTE_ITEM_DECORATION_WIDTH: usize = 3;
@@ -20,9 +19,7 @@ pub fn draw_loading_overlay(frame: &mut Frame<'_>, area: Rect, label: &str) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let popup_width = area.width.min(28);
-    let popup_height = area.height.min(3);
-    let popup = centered_rect(area, popup_width, popup_height);
+    let popup = area.centered(Constraint::Length(28), Constraint::Length(3));
     frame.render_widget(Clear, popup);
     if popup.width == 0 || popup.height == 0 {
         return;
@@ -30,14 +27,11 @@ pub fn draw_loading_overlay(frame: &mut Frame<'_>, area: Rect, label: &str) {
 
     let message = format!("Loading {label}…");
     let text = truncate_with_ellipsis(&message, popup.width as usize);
-    let message_area = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Fill(1),
-            Constraint::Length(1),
-            Constraint::Fill(1),
-        ])
-        .split(popup)[1];
+    let [_, message_area, _] = popup.layout(&Layout::vertical([
+        Constraint::Fill(1),
+        Constraint::Length(1),
+        Constraint::Fill(1),
+    ]));
     frame.render_widget(
         Paragraph::new(text)
             .alignment(Alignment::Center)
@@ -50,9 +44,7 @@ pub fn draw_error_overlay(frame: &mut Frame<'_>, area: Rect, message: &str) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let popup_width = area.width.min(52);
-    let popup_height = area.height.min(6);
-    let popup = centered_rect(area, popup_width, popup_height);
+    let popup = area.centered(Constraint::Length(52), Constraint::Length(6));
     frame.render_widget(Clear, popup);
 
     let block = Block::default()
@@ -78,9 +70,7 @@ pub fn draw_palette_overlay(frame: &mut Frame<'_>, area: Rect, view: &PaletteVie
         return;
     }
 
-    let popup_width = area.width.min(72);
-    let popup_height = area.height.clamp(7, 24);
-    let popup = centered_rect(area, popup_width, popup_height);
+    let popup = area.centered(Constraint::Length(72), Constraint::Length(24));
     frame.render_widget(Clear, popup);
 
     let block = Block::default()
@@ -95,26 +85,22 @@ pub fn draw_palette_overlay(frame: &mut Frame<'_>, area: Rect, view: &PaletteVie
         return;
     }
 
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Min(1),
-        ])
-        .split(inner);
+    let [input_area, separator_area, list_area] = inner.layout(&Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(1),
+    ]));
 
     let input_layout =
-        build_palette_input_line(view.input, view.cursor_chars, chunks[0].width as usize);
-    frame.render_widget(Paragraph::new(input_layout.line), chunks[0]);
-    frame.set_cursor_position((chunks[0].x + input_layout.cursor_col, chunks[0].y));
+        build_palette_input_line(view.input, view.cursor_chars, input_area.width as usize);
+    frame.render_widget(Paragraph::new(input_layout.line), input_area);
+    frame.set_cursor_position((input_area.x + input_layout.cursor_col, input_area.y));
 
     frame.render_widget(
         Paragraph::new("─".repeat(inner.width as usize)).style(secondary_text()),
-        chunks[1],
+        separator_area,
     );
 
-    let list_area = chunks[2];
     let mut lines = Vec::new();
     let mut overhead_lines = 0;
 

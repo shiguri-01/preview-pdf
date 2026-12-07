@@ -79,13 +79,15 @@ pub struct Search {
 }
 
 impl Search {
-    pub fn new(doc: Arc<PdfDocument>, sink: Arc<dyn SearchEventSink>) -> Self {
-        let mut worker = SearchWorker::spawn(sink);
-        worker.prewarm(doc);
+    pub fn new(sink: Arc<dyn SearchEventSink>) -> Self {
         Self {
             state: SearchState::default(),
-            worker,
+            worker: SearchWorker::spawn(sink),
         }
+    }
+
+    pub fn prewarm(&mut self, doc: Arc<PdfDocument>) {
+        self.worker.prewarm(doc);
     }
 
     pub fn state(&self) -> &SearchState {
@@ -130,7 +132,6 @@ impl Search {
             self.cancel();
         }
         self.worker.evict_doc(old_epoch);
-        self.worker.prewarm(new_doc);
     }
 
     pub fn handle_event(&mut self, event: SearchEvent) -> (bool, SearchNotice) {
@@ -375,7 +376,7 @@ mod tests {
     fn search_reports_hits_and_highlights_and_reruns_on_reload() {
         let events = Arc::new(Mutex::new(Vec::new()));
         let doc1 = doc_from_text_pages(&["alpha target", "filler", "omega target"]);
-        let mut search = Search::new(Arc::clone(&doc1), Arc::new(VecSink(Arc::clone(&events))));
+        let mut search = Search::new(Arc::new(VecSink(Arc::clone(&events))));
 
         search.submit(
             Arc::clone(&doc1),

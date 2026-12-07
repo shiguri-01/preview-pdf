@@ -136,9 +136,13 @@ impl PartialConfig {
             keymap.apply_patch(patch);
         }
 
+        let worker_threads = std::thread::available_parallelism()
+            .map(|n| (n.get() / 2).clamp(2, 4))
+            .unwrap_or(3);
+
         Ok(AppConfig {
             graphics_protocol: self.render.graphics_protocol,
-            worker_threads: 3,
+            worker_threads,
             initial_page,
             initial_zoom,
             initial_layout: self.view.initial_layout.unwrap_or(LayoutMode::Single),

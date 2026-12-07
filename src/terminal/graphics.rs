@@ -83,6 +83,10 @@ impl GraphicsContext {
         }
     }
 
+    pub fn protocol_type(&self) -> ProtocolType {
+        self.protocol_type
+    }
+
     pub fn cell_px(&self) -> (u16, u16) {
         self.cell_px
     }

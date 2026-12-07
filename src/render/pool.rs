@@ -324,10 +324,12 @@ pub struct EncodePool {
 }
 
 impl EncodePool {
-    pub fn spawn(sink: Arc<dyn RenderWorkerSink>) -> Self {
+    pub fn spawn(bg_workers: usize, sink: Arc<dyn RenderWorkerSink>) -> Self {
+        let bg_count = bg_workers.max(1);
         let current_q = Arc::new((Mutex::new(UpsertQueue::new()), Condvar::new()));
         let bg_q = Arc::new((Mutex::new(UpsertQueue::new()), Condvar::new()));
 
+        let mut threads = Vec::with_capacity(1 + bg_count);
         let t_cur = thread::Builder::new()
             .name("pvf-encode-current".to_string())
             .spawn({
@@ -336,19 +338,24 @@ impl EncodePool {
                 move || encode_worker_loop(q, s)
             })
             .expect("encode current thread should spawn");
-        let t_bg = thread::Builder::new()
-            .name("pvf-encode-bg".to_string())
-            .spawn({
-                let q = Arc::clone(&bg_q);
-                let s = Arc::clone(&sink);
-                move || encode_worker_loop(q, s)
-            })
-            .expect("encode bg thread should spawn");
+        threads.push(t_cur);
+
+        for idx in 0..bg_count {
+            let t_bg = thread::Builder::new()
+                .name(format!("pvf-encode-bg-{idx}"))
+                .spawn({
+                    let q = Arc::clone(&bg_q);
+                    let s = Arc::clone(&sink);
+                    move || encode_worker_loop(q, s)
+                })
+                .expect("encode bg thread should spawn");
+            threads.push(t_bg);
+        }
 
         Self {
             current_q,
             bg_q,
-            threads: vec![t_cur, t_bg],
+            threads,
         }
     }
 
@@ -781,10 +788,13 @@ mod tests {
 
         let (tx, rx) = mpsc::channel();
         let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
-        let pool = EncodePool::spawn(Arc::new(PausedEncodeSink {
-            tx,
-            gate: Arc::clone(&gate),
-        }));
+        let pool = EncodePool::spawn(
+            1,
+            Arc::new(PausedEncodeSink {
+                tx,
+                gate: Arc::clone(&gate),
+            }),
+        );
         let picker = GraphicsContext::headless_for_protocol(ProtocolType::Halfblocks)
             .picker_for_quality(false);
         let frame = Arc::new(RgbaFrame {

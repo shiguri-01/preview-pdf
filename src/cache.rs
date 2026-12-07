@@ -52,12 +52,16 @@ where
     }
 
     pub(crate) fn get(&mut self, key: &K) -> Option<&V> {
-        if self.entries.peek(key).is_some() {
-            self.hits += 1;
-            return self.entries.get(key).map(|entry| &entry.value);
+        match self.entries.get(key) {
+            Some(entry) => {
+                self.hits += 1;
+                Some(&entry.value)
+            }
+            None => {
+                self.misses += 1;
+                None
+            }
         }
-        self.misses += 1;
-        None
     }
 
     pub(crate) fn peek(&self, key: &K) -> Option<&V> {
@@ -157,8 +161,9 @@ where
     }
 
     fn eviction_required_for_insert(&self, key: &K, cost_bytes: usize) -> bool {
-        let replaced_bytes = self.entries.peek(key).map_or(0, |entry| entry.cost_bytes);
-        let projected_len = if self.entries.peek(key).is_some() {
+        let existing = self.entries.peek(key);
+        let replaced_bytes = existing.map_or(0, |entry| entry.cost_bytes);
+        let projected_len = if existing.is_some() {
             self.entries.len()
         } else {
             self.entries.len() + 1
@@ -178,8 +183,9 @@ where
         allow_single_oversize: bool,
         protected: &[K],
     ) -> bool {
-        let replaced_bytes = self.entries.peek(key).map_or(0, |entry| entry.cost_bytes);
-        let mut projected_len = if self.entries.peek(key).is_some() {
+        let existing = self.entries.peek(key);
+        let replaced_bytes = existing.map_or(0, |entry| entry.cost_bytes);
+        let mut projected_len = if existing.is_some() {
             self.entries.len()
         } else {
             self.entries.len() + 1

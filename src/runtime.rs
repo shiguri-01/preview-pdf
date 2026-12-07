@@ -382,7 +382,7 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
     let (tx, mut rx) = unbounded_channel::<RuntimeEvent>();
     let sink = Arc::new(RuntimeSink { tx: tx.clone() });
 
-    let search = Search::new(Arc::clone(&doc), sink.clone());
+    let search = Search::new(sink.clone());
     let mut viewer = Viewer::new(Arc::clone(&doc), &config, search);
     let mut resolver = SequenceResolver::new(config.keymap.clone(), config.sequence_timeout);
     let mut render = RenderEngine::new(config.worker_threads, graphics, sink, &viewer);
@@ -470,6 +470,9 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
 
             if let Some(max_scroll) = clamped_help_max {
                 viewer.clamp_help_scroll(max_scroll);
+            }
+            if render.has_ever_drawn_image {
+                viewer.maybe_start_search_prewarm();
             }
             dirty = false;
         }
@@ -636,13 +639,15 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
                     }
                 }
                 RuntimeEvent::RasterComplete(res) => {
-                    if render.on_raster_complete(res, viewer.doc.epoch()) {
+                    let visible = viewer.viewport.visible_pages(viewer.doc.page_count());
+                    if render.on_raster_complete(res, viewer.doc.epoch(), visible) {
                         dirty = true;
                         render.perf.record_redraw(RedrawReason::RenderComplete);
                     }
                 }
                 RuntimeEvent::EncodeComplete(res) => {
-                    if render.on_encode_complete(res, viewer.doc.epoch()) {
+                    let visible = viewer.viewport.visible_pages(viewer.doc.page_count());
+                    if render.on_encode_complete(res, viewer.doc.epoch(), visible) {
                         dirty = true;
                         render.perf.record_redraw(RedrawReason::RenderComplete);
                     }

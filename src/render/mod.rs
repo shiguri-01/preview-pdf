@@ -10,12 +10,14 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::widgets::Clear;
 
+use ratatui_image::picker::ProtocolType;
+
 use crate::metrics::PerfStats;
 use crate::pdf::DocEpoch;
 use crate::terminal::{DrawSlotParams, GraphicsBlitter, GraphicsContext, ImageOcclusion};
 use crate::ui::{draw_error_overlay, draw_loading_overlay};
 use crate::viewer::Viewer;
-use crate::viewport::{PageIndex, PanOffset};
+use crate::viewport::{PageIndex, PanOffset, VisiblePages};
 
 use cache::{L1RasterCache, L2EncodeCache, L2Entry, RasterEntry, RasterKey, SlotEncodeKey};
 use pool::{
@@ -129,11 +131,12 @@ impl RenderEngine {
         sink: Arc<dyn RenderWorkerSink>,
         viewer: &Viewer,
     ) -> Self {
+        let encode_bg_workers = (worker_threads / 2).clamp(1, 3);
         Self {
             l1: L1RasterCache::default(),
             l2: L2EncodeCache::default(),
             raster_pool: RasterPool::spawn(worker_threads, Arc::clone(&sink)),
-            encode_pool: EncodePool::spawn(sink),
+            encode_pool: EncodePool::spawn(encode_bg_workers, sink),
             raster_in_flight: HashMap::new(),
             encode_in_flight: HashMap::new(),
             blitter: GraphicsBlitter::default(),
@@ -184,7 +187,12 @@ impl RenderEngine {
         self.rebuild_prefetch_plan(viewer);
     }
 
-    pub fn on_raster_complete(&mut self, event: RasterComplete, current_epoch: DocEpoch) -> bool {
+    pub fn on_raster_complete(
+        &mut self,
+        event: RasterComplete,
+        current_epoch: DocEpoch,
+        visible: VisiblePages,
+    ) -> bool {
         self.raster_in_flight.remove(&event.key);
         self.perf.record_render(event.elapsed);
         self.perf.record_render_queue_wait(event.queue_wait);
@@ -194,7 +202,7 @@ impl RenderEngine {
         if event.key.epoch != current_epoch {
             return false;
         }
-        match event.result {
+        let needs_redraw = match event.result {
             Ok(frame) => {
                 self.l1.insert_ready(event.key, frame);
                 if self
@@ -204,16 +212,23 @@ impl RenderEngine {
                 {
                     self.prefetch_due = true;
                 }
+                false
             }
             Err(err) => {
                 self.l1.insert_failed(event.key, err.to_string());
+                visible.contains(event.key.page)
             }
-        }
+        };
         self.perf.set_l1_hit_rate(self.l1.hit_rate());
-        true
+        needs_redraw
     }
 
-    pub fn on_encode_complete(&mut self, event: EncodeComplete, current_epoch: DocEpoch) -> bool {
+    pub fn on_encode_complete(
+        &mut self,
+        event: EncodeComplete,
+        current_epoch: DocEpoch,
+        visible: VisiblePages,
+    ) -> bool {
         self.encode_in_flight.remove(&event.key);
         self.perf.record_convert(event.elapsed);
         self.perf.record_encode_queue_wait(event.queue_wait);
@@ -234,7 +249,7 @@ impl RenderEngine {
             }
         }
         self.perf.set_l2_hit_rate(self.l2.hit_rate());
-        true
+        visible.contains(event.key.page)
     }
 
     pub fn prepare_and_dispatch(
@@ -324,7 +339,9 @@ impl RenderEngine {
                 }
                 None => {
                     any_pending = true;
-                    if !self.has_ever_drawn_image {
+                    if !self.has_ever_drawn_image
+                        && self.graphics.protocol_type() != ProtocolType::Halfblocks
+                    {
                         self.ensure_preview_enqueued(viewer, slot);
                     }
                     if claim_in_flight(&mut self.raster_in_flight, rkey, WorkClass::CriticalCurrent)
@@ -753,7 +770,7 @@ mod tests {
     }
 
     fn viewer_for_render(doc: &Arc<PdfDocument>, config: &AppConfig) -> Viewer {
-        let search = Search::new(Arc::clone(doc), Arc::new(IgnoreSearchEvents));
+        let search = Search::new(Arc::new(IgnoreSearchEvents));
         Viewer::new(Arc::clone(doc), config, search)
     }
 
@@ -850,6 +867,7 @@ mod tests {
         rx: &mpsc::Receiver<WorkerMsg>,
     ) -> PreparedScene {
         let doc_epoch = viewer.doc.epoch();
+        let visible = viewer.viewport.visible_pages(viewer.doc.page_count());
         loop {
             let prepared = engine.prepare_and_dispatch(viewer, viewer_area, false);
             if prepared.all_ready {
@@ -860,10 +878,10 @@ mod tests {
                 .expect("render worker result")
             {
                 WorkerMsg::Raster(ev) => {
-                    engine.on_raster_complete(ev, doc_epoch);
+                    engine.on_raster_complete(ev, doc_epoch, visible);
                 }
                 WorkerMsg::Encode(ev) => {
-                    engine.on_encode_complete(ev, doc_epoch);
+                    engine.on_encode_complete(ev, doc_epoch, visible);
                 }
             }
         }
@@ -1137,13 +1155,14 @@ mod tests {
             cv.notify_all();
         }
         let drain_deadline = Instant::now() + Duration::from_secs(2);
+        let visible = viewer.viewport.visible_pages(doc.page_count());
         while engine.is_busy() && Instant::now() < drain_deadline {
             match rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(WorkerMsg::Raster(ev)) => {
-                    engine.on_raster_complete(ev, doc_epoch);
+                    engine.on_raster_complete(ev, doc_epoch, visible);
                 }
                 Ok(WorkerMsg::Encode(ev)) => {
-                    engine.on_encode_complete(ev, doc_epoch);
+                    engine.on_encode_complete(ev, doc_epoch, visible);
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,

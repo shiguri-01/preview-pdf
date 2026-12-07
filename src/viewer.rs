@@ -101,6 +101,7 @@ pub struct Viewer {
     pub viewport: ViewportState,
     pub overlay: Overlay,
     search: Search,
+    search_prewarmed: bool,
     pub history: JumpHistory,
     pub outline: OutlineCache,
     pub notice: Option<Notice>,
@@ -126,6 +127,7 @@ impl Viewer {
             viewport,
             overlay: Overlay::None,
             search,
+            search_prewarmed: false,
             history: JumpHistory::default(),
             outline: OutlineCache::default(),
             notice: None,
@@ -137,6 +139,13 @@ impl Viewer {
 
     pub fn search_state(&self) -> &SearchState {
         self.search.state()
+    }
+
+    pub fn maybe_start_search_prewarm(&mut self) {
+        if !self.search_prewarmed {
+            self.search_prewarmed = true;
+            self.search.prewarm(Arc::clone(&self.doc));
+        }
     }
 
     #[cfg(any(test, feature = "dev-tools"))]
@@ -388,6 +397,7 @@ impl Viewer {
         self.outline.clear();
         self.clear_notice();
         self.search.on_document_reloaded(old_epoch, new_doc);
+        self.search_prewarmed = false;
         self.view_revision += 1;
         self.palette_data_revision += 1;
         self.sync_overlay(keymap);

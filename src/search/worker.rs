@@ -284,37 +284,47 @@ fn run_prewarm(
     }
 
     let total_pages = doc.page_count();
-    for page in 0..total_pages {
-        match drain_requests(
-            request_rx,
-            pending,
-            page_cache,
-            prewarm_finished,
-            evicted_epochs,
-        ) {
-            Control::Shutdown => return Control::Shutdown,
-            Control::Continue => {
-                if evicted_epochs.contains(&epoch) || pending.prewarm.is_some() {
-                    return Control::Continue;
+    let prewarm_completed = {
+        let mut text_ctx = doc.text_extract_context();
+        let mut completed = true;
+        for page in 0..total_pages {
+            match drain_requests(
+                request_rx,
+                pending,
+                page_cache,
+                prewarm_finished,
+                evicted_epochs,
+            ) {
+                Control::Shutdown => return Control::Shutdown,
+                Control::Continue => {
+                    if evicted_epochs.contains(&epoch) || pending.prewarm.is_some() {
+                        return Control::Continue;
+                    }
+                    if pending.query.is_some() {
+                        completed = false;
+                        break;
+                    }
                 }
-                if pending.query.is_some() {
-                    pending.prewarm = Some(doc);
+            }
+
+            if page_cache.get(epoch, page).is_some() {
+                continue;
+            }
+
+            if let Ok(text_page) = text_ctx.extract_text_page(page) {
+                let text_page = Arc::new(text_page);
+                if !page_cache.try_insert_without_eviction(epoch, page, text_page) {
+                    prewarm_finished.insert(epoch);
                     return Control::Continue;
                 }
             }
         }
+        completed
+    };
 
-        if page_cache.get(epoch, page).is_some() {
-            continue;
-        }
-
-        if let Ok(text_page) = doc.extract_text_page(page) {
-            let text_page = Arc::new(text_page);
-            if !page_cache.try_insert_without_eviction(epoch, page, text_page) {
-                prewarm_finished.insert(epoch);
-                return Control::Continue;
-            }
-        }
+    if !prewarm_completed {
+        pending.prewarm = Some(doc);
+        return Control::Continue;
     }
 
     prewarm_finished.insert(epoch);
@@ -348,6 +358,7 @@ fn run_query(
     }
 
     let total_pages = job.doc.page_count();
+    let mut text_ctx = job.doc.text_extract_context();
     let mut hits = Vec::new();
     let mut highlight_unavailable = false;
 
@@ -376,7 +387,7 @@ fn run_query(
 
         let text_page = match page_cache.get(doc_epoch, page) {
             Some(page_data) => Ok(page_data),
-            None => job.doc.extract_text_page(page).map(|extracted| {
+            None => text_ctx.extract_text_page(page).map(|extracted| {
                 let page_data = Arc::new(extracted);
                 page_cache.try_insert_without_eviction(doc_epoch, page, Arc::clone(&page_data));
                 page_data

@@ -16,7 +16,7 @@ use kurbo::Affine;
 use crate::error::{AppError, AppResult};
 
 use super::outline::extract_outline_nodes;
-use super::text::extract_text_page_with_device;
+use super::text::{TextExtractCaches, extract_text_page_with_caches};
 use super::{OutlineNode, RgbaFrame, TextPage};
 
 static NEXT_DOC_EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -43,6 +43,18 @@ pub struct PdfRenderContext<'a> {
     render_cache: RenderCache<'a>,
     vello_ctx: Option<RenderContext>,
     vello_resources: Resources,
+}
+
+pub struct PdfTextExtractContext<'a> {
+    document: &'a PdfDocument,
+    caches: TextExtractCaches<'a>,
+}
+
+impl PdfTextExtractContext<'_> {
+    pub fn extract_text_page(&mut self, page: usize) -> AppResult<TextPage> {
+        self.document
+            .extract_text_page_with_caches(page, &mut self.caches)
+    }
 }
 
 impl PdfRenderContext<'_> {
@@ -140,6 +152,13 @@ impl PdfDocument {
         }
     }
 
+    pub fn text_extract_context(&self) -> PdfTextExtractContext<'_> {
+        PdfTextExtractContext {
+            document: self,
+            caches: TextExtractCaches::new(),
+        }
+    }
+
     fn render_page_with_cache<'a>(
         &'a self,
         page: usize,
@@ -211,13 +230,22 @@ impl PdfDocument {
         })
     }
 
+    #[cfg(test)]
     pub fn extract_text_page(&self, page: usize) -> AppResult<TextPage> {
+        self.text_extract_context().extract_text_page(page)
+    }
+
+    fn extract_text_page_with_caches<'a>(
+        &'a self,
+        page: usize,
+        caches: &mut TextExtractCaches<'a>,
+    ) -> AppResult<TextPage> {
         let page_ref = self
             .pdf
             .pages()
             .get(page)
             .ok_or(AppError::invalid_argument("page index is out of range"))?;
-        Ok(extract_text_page_with_device(page_ref))
+        Ok(extract_text_page_with_caches(page_ref, caches))
     }
 
     pub fn extract_outline(&self) -> AppResult<Vec<OutlineNode>> {

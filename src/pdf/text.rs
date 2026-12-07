@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use hayro::hayro_interpret::font::{Glyph, GlyphRun};
 use hayro::hayro_interpret::hayro_cmap::BfString;
 use hayro::hayro_interpret::util::{RectExt, TransformExt};
@@ -6,30 +8,61 @@ use hayro::hayro_interpret::{
     InterpreterCache, InterpreterSettings, SoftMask, interpret_page,
 };
 use hayro::hayro_syntax::page::Page;
-use kurbo::{Affine, BezPath, Shape};
+use kurbo::{Affine, BezPath, Rect, Shape};
 
 use crate::pdf::{PdfRect, TextGlyph, TextPage};
 
-pub(super) fn extract_text_page_with_device(page: &Page<'_>) -> TextPage {
-    let cache = InterpreterCache::new();
+pub(super) struct TextExtractCaches<'a> {
+    interpreter_cache: InterpreterCache<'a>,
+    outline_bbox_cache: HashMap<u128, Option<Rect>>,
+    outline_path_cache: HashMap<u128, BezPath>,
+}
+
+impl<'a> TextExtractCaches<'a> {
+    pub(super) fn new() -> Self {
+        Self {
+            interpreter_cache: InterpreterCache::new(),
+            outline_bbox_cache: HashMap::new(),
+            outline_path_cache: HashMap::new(),
+        }
+    }
+}
+
+pub(super) fn extract_text_page_with_caches<'a>(
+    page: &'a Page<'a>,
+    caches: &mut TextExtractCaches<'a>,
+) -> TextPage {
     let mut context = Context::new(
         page.initial_transform(true).to_kurbo(),
         page.intersected_crop_box().to_kurbo(),
-        &cache,
+        &caches.interpreter_cache,
         page.xref(),
         InterpreterSettings::default(),
     );
     let (width_pt, height_pt) = page.render_dimensions();
-    let mut device = TextPageExtractDevice::default();
+    let mut device = TextPageExtractDevice {
+        pending_fill_run: None,
+        glyphs: Vec::new(),
+        dropped_glyphs: 0,
+        outline_bbox_cache: &mut caches.outline_bbox_cache,
+        outline_path_cache: &mut caches.outline_path_cache,
+    };
     interpret_page(page, &mut context, &mut device);
     device.finish(width_pt, height_pt)
 }
 
-#[derive(Default)]
-struct TextPageExtractDevice {
+#[cfg(test)]
+pub(super) fn extract_text_page_with_device(page: &Page<'_>) -> TextPage {
+    let mut caches = TextExtractCaches::new();
+    extract_text_page_with_caches(page, &mut caches)
+}
+
+struct TextPageExtractDevice<'c> {
     pending_fill_run: Option<GlyphRunSignature>,
     glyphs: Vec<TextGlyph>,
     dropped_glyphs: usize,
+    outline_bbox_cache: &'c mut HashMap<u128, Option<Rect>>,
+    outline_path_cache: &'c mut HashMap<u128, BezPath>,
 }
 
 #[derive(PartialEq)]
@@ -39,14 +72,20 @@ struct GlyphRunSignature {
 }
 
 #[derive(PartialEq)]
+enum GlyphText {
+    Char(char),
+    String(String),
+}
+
+#[derive(PartialEq)]
 struct GlyphSignature {
     char_code: u32,
-    text: Option<String>,
+    text: Option<GlyphText>,
     transform: Affine,
     bbox: Option<PdfRect>,
 }
 
-impl TextPageExtractDevice {
+impl TextPageExtractDevice<'_> {
     fn finish(self, width_pt: f32, height_pt: f32) -> TextPage {
         TextPage {
             width_pt,
@@ -56,16 +95,65 @@ impl TextPageExtractDevice {
         }
     }
 
-    fn push_glyph_text(&mut self, text: &str, bbox: Option<PdfRect>) {
-        if bbox.is_none() {
-            self.dropped_glyphs += text.chars().count();
+    fn push_glyph_text(&mut self, text: &GlyphText, bbox: Option<PdfRect>) {
+        match text {
+            GlyphText::Char(ch) => {
+                if bbox.is_none() {
+                    self.dropped_glyphs += 1;
+                }
+                self.glyphs.push(TextGlyph { ch: *ch, bbox });
+            }
+            GlyphText::String(text) => {
+                if bbox.is_none() {
+                    self.dropped_glyphs += text.chars().count();
+                }
+                self.glyphs
+                    .extend(text.chars().map(|ch| TextGlyph { ch, bbox }));
+            }
         }
-        self.glyphs
-            .extend(text.chars().map(|ch| TextGlyph { ch, bbox }));
+    }
+
+    fn glyph_bbox(
+        &mut self,
+        glyph: &Glyph<'_>,
+        transform: Affine,
+        glyph_transform: Affine,
+    ) -> Option<PdfRect> {
+        let outline = match glyph {
+            Glyph::Outline(outline) => outline,
+            Glyph::Type3(_) => return None,
+        };
+        let combined = transform * glyph_transform;
+        let coeffs = combined.as_coeffs();
+        let id = outline.identifier().cache_key();
+        let bbox = if coeffs[1] == 0.0 && coeffs[2] == 0.0 {
+            let local_bbox = *self.outline_bbox_cache.entry(id).or_insert_with(|| {
+                let b = outline.outline().bounding_box();
+                (!b.is_zero_area()).then_some(b)
+            });
+            let local_bbox = local_bbox?;
+            combined.transform_rect_bbox(local_bbox)
+        } else {
+            let path = self
+                .outline_path_cache
+                .entry(id)
+                .or_insert_with(|| outline.outline());
+            (combined * &*path).bounding_box()
+        };
+        if bbox.is_zero_area() {
+            return None;
+        }
+
+        Some(PdfRect {
+            x0: bbox.x0 as f32,
+            y0: bbox.y0 as f32,
+            x1: bbox.x1 as f32,
+            y1: bbox.y1 as f32,
+        })
     }
 }
 
-impl<'a> Device<'a> for TextPageExtractDevice {
+impl<'a> Device<'a> for TextPageExtractDevice<'_> {
     fn draw_path(&mut self, _path: &BezPath, _props: DrawProps<'a>, _draw_mode: &DrawMode) {
         self.pending_fill_run = None;
     }
@@ -89,20 +177,38 @@ impl<'a> Device<'a> for TextPageExtractDevice {
         props: DrawProps<'a>,
         draw_mode: &DrawMode,
     ) {
+        let previous_fill = self.pending_fill_run.take();
+        let need_signature = matches!(draw_mode, DrawMode::Fill(_))
+            || (matches!(draw_mode, DrawMode::Stroke(_)) && previous_fill.is_some());
+
+        if !need_signature {
+            for glyph in glyph_run.glyphs() {
+                let Some(text) = glyph.as_unicode().map(glyph_text) else {
+                    continue;
+                };
+                let bbox = self.glyph_bbox(glyph, props.transform, glyph.transform());
+                self.push_glyph_text(&text, bbox);
+            }
+            return;
+        }
+
         let run = GlyphRunSignature {
             transform: props.transform,
             glyphs: glyph_run
                 .glyphs()
                 .iter()
-                .map(|glyph| GlyphSignature {
-                    char_code: glyph.char_code(),
-                    text: glyph.as_unicode().map(bf_string_text),
-                    transform: glyph.transform(),
-                    bbox: glyph_bbox(glyph, props.transform, glyph.transform()),
+                .map(|glyph| {
+                    let transform = glyph.transform();
+                    let bbox = self.glyph_bbox(glyph, props.transform, transform);
+                    GlyphSignature {
+                        char_code: glyph.char_code(),
+                        text: glyph.as_unicode().map(glyph_text),
+                        transform,
+                        bbox,
+                    }
                 })
                 .collect(),
         };
-        let previous_fill = self.pending_fill_run.take();
         if matches!(draw_mode, DrawMode::Stroke(_)) && previous_fill.as_ref() == Some(&run) {
             return;
         }
@@ -130,28 +236,10 @@ impl<'a> Device<'a> for TextPageExtractDevice {
     }
 }
 
-fn glyph_bbox(glyph: &Glyph<'_>, transform: Affine, glyph_transform: Affine) -> Option<PdfRect> {
-    let outline = match glyph {
-        Glyph::Outline(outline) => outline.outline(),
-        Glyph::Type3(_) => return None,
-    };
-    let bbox = (transform * glyph_transform * outline).bounding_box();
-    if bbox.is_zero_area() {
-        return None;
-    }
-
-    Some(PdfRect {
-        x0: bbox.x0 as f32,
-        y0: bbox.y0 as f32,
-        x1: bbox.x1 as f32,
-        y1: bbox.y1 as f32,
-    })
-}
-
-fn bf_string_text(value: BfString) -> String {
+fn glyph_text(value: BfString) -> GlyphText {
     match value {
-        BfString::Char(ch) => ch.to_string(),
-        BfString::String(text) => text,
+        BfString::Char(ch) => GlyphText::Char(ch),
+        BfString::String(text) => GlyphText::String(text),
     }
 }
 

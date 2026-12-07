@@ -5,6 +5,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use ratatui_image::picker::ProtocolType;
 use serde::Serialize;
 
 use crate::config::AppConfig;
@@ -12,7 +13,7 @@ use crate::error::{AppError, AppResult};
 use crate::metrics::{PerfStats, RedrawReasonCounts};
 use crate::pdf::PdfDocument;
 use crate::runtime::run_driver;
-use crate::terminal::HeadlessTerminal;
+use crate::terminal::{GraphicsContext, HeadlessTerminal};
 
 use driver::{PERF_HEADLESS_HEIGHT, PERF_HEADLESS_WIDTH, PerfRuntimeDriver};
 use summary::{build_aggregate_report, build_iteration_report, merge_stats};
@@ -101,6 +102,27 @@ pub struct PerfScenarioParameters {
     pub idle_duration_ms: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum PerfProtocol {
+    #[default]
+    Halfblocks,
+    Sixel,
+    Kitty,
+    Iterm2,
+}
+
+impl From<PerfProtocol> for ProtocolType {
+    fn from(value: PerfProtocol) -> Self {
+        match value {
+            PerfProtocol::Halfblocks => Self::Halfblocks,
+            PerfProtocol::Sixel => Self::Sixel,
+            PerfProtocol::Kitty => Self::Kitty,
+            PerfProtocol::Iterm2 => Self::Iterm2,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum PerfScenarioId {
@@ -110,16 +132,18 @@ pub enum PerfScenarioId {
     RapidNextPage,
     ZoomStep,
     IdleSettledRedraw,
+    SearchDocument,
 }
 
 impl PerfScenarioId {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::ColdFirstPage,
         Self::SteadyNextPage,
         Self::SteadyPrevPage,
         Self::RapidNextPage,
         Self::ZoomStep,
         Self::IdleSettledRedraw,
+        Self::SearchDocument,
     ];
 
     pub fn all() -> &'static [Self] {
@@ -129,7 +153,7 @@ impl PerfScenarioId {
     pub fn parameters(self, run: &PerfSuiteConfig) -> PerfScenarioParameters {
         PerfScenarioParameters {
             page_steps: match self {
-                Self::ColdFirstPage | Self::IdleSettledRedraw => 0,
+                Self::ColdFirstPage | Self::IdleSettledRedraw | Self::SearchDocument => 0,
                 Self::ZoomStep => 2,
                 Self::SteadyNextPage | Self::SteadyPrevPage | Self::RapidNextPage => run.page_steps,
             },
@@ -155,6 +179,7 @@ impl PerfScenarioId {
             Self::RapidNextPage => "rapid-next-page",
             Self::ZoomStep => "zoom-step",
             Self::IdleSettledRedraw => "idle-settled-redraw",
+            Self::SearchDocument => "search-document",
         }
     }
 }
@@ -178,6 +203,7 @@ impl std::fmt::Display for PerfScenarioId {
 pub struct PerfSuiteConfig {
     pub pdf_path: PathBuf,
     pub scenarios: Vec<PerfScenarioId>,
+    pub protocol: PerfProtocol,
     pub warmup_iterations: usize,
     pub measured_iterations: usize,
     pub page_steps: usize,
@@ -189,6 +215,7 @@ impl Default for PerfSuiteConfig {
         Self {
             pdf_path: PathBuf::new(),
             scenarios: PerfScenarioId::all().to_vec(),
+            protocol: PerfProtocol::Halfblocks,
             warmup_iterations: 1,
             measured_iterations: 5,
             page_steps: 8,
@@ -324,7 +351,9 @@ pub async fn run_suite(config: PerfSuiteConfig) -> AppResult<PerfSuiteReport> {
                     AppError::io_with_context(source, "initializing perf terminal")
                 })?;
             let driver = PerfRuntimeDriver::new(scenario, parameters.clone(), iteration_started_at);
-            let snapshot = run_driver(doc, AppConfig::default(), terminal, true, driver).await?;
+            let graphics = GraphicsContext::headless_for_protocol(config.protocol.into());
+            let snapshot =
+                run_driver(doc, AppConfig::default(), terminal, graphics, true, driver).await?;
             if iteration >= config.warmup_iterations {
                 measured.push(snapshot);
             }
@@ -399,6 +428,7 @@ mod tests {
         let report = run_suite(PerfSuiteConfig {
             pdf_path: file.to_path_buf(),
             scenarios: PerfScenarioId::all().to_vec(),
+            protocol: PerfProtocol::Halfblocks,
             warmup_iterations: 0,
             measured_iterations: 1,
             page_steps: 2,

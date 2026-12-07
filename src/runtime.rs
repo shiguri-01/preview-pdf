@@ -278,10 +278,10 @@ pub async fn run_driver<D: RuntimeDriver>(
     doc: Arc<PdfDocument>,
     config: AppConfig,
     terminal: HeadlessTerminal,
+    graphics: GraphicsContext,
     collect_metrics: bool,
     driver: D,
 ) -> AppResult<D::Output> {
-    let graphics = GraphicsContext::headless_halfblocks();
     run_with_surface(
         doc,
         config,

@@ -56,7 +56,7 @@ impl GraphicsContext {
         Self::from_picker(Picker::halfblocks())
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "dev-tools"))]
     pub fn headless_for_protocol(protocol_type: ProtocolType) -> Self {
         let mut picker = Picker::halfblocks();
         picker.set_protocol_type(protocol_type);

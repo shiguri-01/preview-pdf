@@ -10,7 +10,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::config::AppConfig;
 use crate::error::{AppError, AppResult};
 use crate::pdf::PdfDocument;
-use crate::perf::{PerfScenarioId, PerfSuiteConfig, run_suite, write_report};
+use crate::perf::{PerfProtocol, PerfScenarioId, PerfSuiteConfig, run_suite, write_report};
 use crate::runtime::{HeadlessConfig, HeadlessFrameSnapshot, HeadlessStep, run_headless};
 use crate::viewer::NoticeLevel;
 
@@ -164,6 +164,9 @@ struct PerfCli {
     #[arg(long, value_name = "ID|all")]
     scenario: Vec<String>,
 
+    #[arg(long, value_enum, default_value_t = PerfProtocol::Halfblocks)]
+    protocol: PerfProtocol,
+
     #[arg(long, default_value_t = 1)]
     warmup: usize,
 
@@ -186,6 +189,7 @@ impl PerfCli {
         Ok(PerfSuiteConfig {
             pdf_path: self.pdf_path.clone(),
             scenarios,
+            protocol: self.protocol,
             warmup_iterations: self.warmup,
             measured_iterations: self.iterations,
             page_steps: self.page_steps,

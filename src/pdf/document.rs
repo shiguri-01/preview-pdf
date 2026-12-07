@@ -4,10 +4,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use hayro::hayro_interpret::InterpreterSettings;
+use hayro::hayro_interpret::util::TransformExt;
 use hayro::hayro_syntax::Pdf;
 use hayro::vello_cpu::color::palette::css::WHITE;
-use hayro::vello_cpu::{Pixmap, peniko::ImageAlphaType};
-use hayro::{PixmapSettings, RenderCache, RenderSettings, render};
+use hayro::vello_cpu::{
+    Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit, peniko::ImageAlphaType,
+};
+use hayro::{RenderCache, RenderSettings, render_into};
+use kurbo::Affine;
 
 use crate::error::{AppError, AppResult};
 
@@ -37,12 +41,19 @@ pub struct PdfDocument {
 pub struct PdfRenderContext<'a> {
     document: &'a PdfDocument,
     render_cache: RenderCache<'a>,
+    vello_ctx: Option<RenderContext>,
+    vello_resources: Resources,
 }
 
 impl PdfRenderContext<'_> {
     pub fn render_page(&mut self, page: usize, scale: f32) -> AppResult<RgbaFrame> {
-        self.document
-            .render_page_with_cache(page, scale, &self.render_cache)
+        self.document.render_page_with_cache(
+            page,
+            scale,
+            &self.render_cache,
+            &mut self.vello_ctx,
+            &mut self.vello_resources,
+        )
     }
 }
 
@@ -124,6 +135,8 @@ impl PdfDocument {
         PdfRenderContext {
             document: self,
             render_cache: RenderCache::new(),
+            vello_ctx: None,
+            vello_resources: Resources::new(),
         }
     }
 
@@ -132,6 +145,8 @@ impl PdfDocument {
         page: usize,
         scale: f32,
         render_cache: &RenderCache<'a>,
+        vello_ctx: &mut Option<RenderContext>,
+        vello_resources: &mut Resources,
     ) -> AppResult<RgbaFrame> {
         if page >= self.page_count() {
             return Err(AppError::invalid_argument("page index is out of range"));
@@ -148,21 +163,45 @@ impl PdfDocument {
             .get(page)
             .ok_or(AppError::invalid_argument("page index is out of range"))?;
 
-        let effective_scale =
-            super::clamp_scale_to_pixel_budget(scale, page_ref.render_dimensions());
-        let pixmap_settings = PixmapSettings {
-            x_scale: effective_scale,
-            y_scale: effective_scale,
-            bg_color: WHITE,
+        let dims = page_ref.render_dimensions();
+        let effective_scale = super::clamp_scale_to_pixel_budget(scale, dims);
+        let width = ((dims.0 * effective_scale) as u16).max(1);
+        let height = ((dims.1 * effective_scale) as u16).max(1);
+        let ctx = match vello_ctx {
+            Some(ctx) => {
+                if (ctx.width(), ctx.height()) == (width, height) {
+                    ctx.reset();
+                } else {
+                    ctx.reset_and_resize(width, height);
+                }
+                ctx
+            }
+            None => vello_ctx.insert(RenderContext::new(width, height)),
         };
+
+        let transform =
+            Affine::scale_non_uniform(f64::from(effective_scale), f64::from(effective_scale))
+                * page_ref.initial_transform(true).to_kurbo();
         let render_settings = RenderSettings::default();
         let interpreter_settings = InterpreterSettings::default();
-        let pixmap = render(
+        render_into(
             page_ref,
             render_cache,
             &interpreter_settings,
             &render_settings,
-            &pixmap_settings,
+            ctx,
+            transform,
+        );
+        ctx.flush();
+
+        let mut pixmap = Pixmap::new(ctx.width(), ctx.height());
+        ctx.render_with(
+            &mut pixmap,
+            vello_resources,
+            RasterizerSettings {
+                target_init: TargetInit::Clear(WHITE),
+                ..Default::default()
+            },
         );
 
         Ok(RgbaFrame {

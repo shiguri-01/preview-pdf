@@ -60,15 +60,6 @@ where
         None
     }
 
-    pub(crate) fn get_mut(&mut self, key: &K) -> Option<&mut V> {
-        if self.entries.peek(key).is_some() {
-            self.hits += 1;
-            return self.entries.get_mut(key).map(|entry| &mut entry.value);
-        }
-        self.misses += 1;
-        None
-    }
-
     pub(crate) fn peek(&self, key: &K) -> Option<&V> {
         self.entries.peek(key).map(|entry| &entry.value)
     }

@@ -448,7 +448,7 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
                         presentation,
                         zoom: viewer.viewport.zoom,
                         notice: viewer.notice.as_ref(),
-                        file_name: &file_name,
+                        file_name,
                         page_count,
                         right_segment: right_seg.as_deref(),
                     };

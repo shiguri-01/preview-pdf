@@ -10,7 +10,7 @@ use ratatui_image::picker::Picker;
 use crate::error::AppResult;
 use crate::pdf::{DocEpoch, PdfDocument, PdfRect, RgbaFrame};
 use crate::search::PageHighlight;
-use crate::terminal::{EncodedSlot, HorizontalAlign, encode_slot_protocol};
+use crate::terminal::{EncodedSlot, HorizontalAlign, PixelSource, encode_slot_protocol};
 
 use super::cache::{RasterKey, SlotEncodeKey};
 use super::scene::CropRect;
@@ -301,7 +301,7 @@ pub struct EncodeTask {
     pub frame: Arc<RgbaFrame>,
     pub page_pt: (f32, f32),
     pub highlights: Option<Arc<PageHighlight>>,
-    pub picker: Picker,
+    pub picker: Arc<Picker>,
     pub cell_px: (u16, u16),
     pub align: HorizontalAlign,
     pub allow_upscale: bool,
@@ -437,22 +437,53 @@ fn encode_worker_loop(
 }
 
 fn process_encode_task(task: &EncodeTask) -> AppResult<EncodedSlot> {
-    let decorated = match &task.highlights {
-        Some(hl) => apply_highlight_overlay(&task.frame, hl, task.page_pt),
-        None => (*task.frame).clone(),
-    };
-    let cropped = match task.key.source_crop {
-        CropRect::Full => decorated,
+    let active_highlights = task
+        .highlights
+        .as_deref()
+        .filter(|hl| !hl.spans.is_empty() && task.page_pt.0 > 0.0 && task.page_pt.1 > 0.0);
+
+    let frame = &task.frame;
+    let source = match task.key.source_crop {
         CropRect::Region {
             x,
             y,
             width,
             height,
-        } => crop_frame_region(&decorated, x, y, width, height),
+        } => {
+            let origin_x = x.min(frame.width);
+            let origin_y = y.min(frame.height);
+            let copy_w = width.min(frame.width.saturating_sub(origin_x));
+            let copy_h = height.min(frame.height.saturating_sub(origin_y));
+            let out_w = copy_w.max(1);
+            let out_h = copy_h.max(1);
+
+            if origin_x == 0 && origin_y == 0 && out_w == frame.width && out_h == frame.height {
+                full_frame_pixel_source(frame, active_highlights, task.page_pt)
+            } else {
+                let mut pixels = crop_frame_pixels(frame, origin_x, origin_y, copy_w, copy_h, out_w, out_h);
+                if let Some(hl) = active_highlights {
+                    draw_highlights_into(
+                        &mut pixels,
+                        (out_w, out_h),
+                        (origin_x, origin_y),
+                        (frame.width, frame.height),
+                        hl,
+                        task.page_pt,
+                    );
+                }
+                PixelSource::Owned {
+                    width: out_w,
+                    height: out_h,
+                    pixels,
+                }
+            }
+        }
+        CropRect::Full => full_frame_pixel_source(frame, active_highlights, task.page_pt),
     };
+
     encode_slot_protocol(
         &task.picker,
-        cropped,
+        source,
         task.key.target_rect,
         task.cell_px,
         task.align,
@@ -460,87 +491,108 @@ fn process_encode_task(task: &EncodeTask) -> AppResult<EncodedSlot> {
     )
 }
 
-fn apply_highlight_overlay(
-    frame: &RgbaFrame,
+fn full_frame_pixel_source<'a>(
+    frame: &'a RgbaFrame,
+    highlights: Option<&PageHighlight>,
+    page_pt: (f32, f32),
+) -> PixelSource<'a> {
+    match highlights {
+        Some(hl) => {
+            let mut pixels = frame.pixels.clone();
+            draw_highlights_into(
+                &mut pixels,
+                (frame.width, frame.height),
+                (0, 0),
+                (frame.width, frame.height),
+                hl,
+                page_pt,
+            );
+            PixelSource::Owned {
+                width: frame.width,
+                height: frame.height,
+                pixels,
+            }
+        }
+        None => PixelSource::Borrowed {
+            width: frame.width,
+            height: frame.height,
+            pixels: &frame.pixels,
+        },
+    }
+}
+
+fn draw_highlights_into(
+    pixels: &mut [u8],
+    out_dims: (u32, u32),
+    origin: (u32, u32),
+    full_dims: (u32, u32),
     highlights: &PageHighlight,
     page_pt: (f32, f32),
-) -> RgbaFrame {
-    if highlights.spans.is_empty() || page_pt.0 <= 0.0 || page_pt.1 <= 0.0 {
-        return frame.clone();
-    }
-    let mut pixels = frame.to_pixels_vec();
+) {
     for span in &highlights.spans {
         for rect in &span.rects {
             draw_highlight_rect(
-                &mut pixels,
-                frame.width,
-                frame.height,
+                pixels,
+                out_dims,
+                origin,
+                full_dims,
                 *rect,
                 page_pt,
                 span.style.fill_rgba,
             );
         }
     }
-    RgbaFrame {
-        width: frame.width,
-        height: frame.height,
-        pixels: Arc::from(pixels),
-    }
 }
 
 fn draw_highlight_rect(
     pixels: &mut [u8],
-    frame_w: u32,
-    frame_h: u32,
+    (out_w, out_h): (u32, u32),
+    (origin_x, origin_y): (u32, u32),
+    (frame_w, frame_h): (u32, u32),
     rect: PdfRect,
     page_pt: (f32, f32),
     fill: [u8; 4],
 ) {
     let sx = frame_w as f32 / page_pt.0;
     let sy = frame_h as f32 / page_pt.1;
-    let x0 = (rect.x0 * sx).floor().clamp(0.0, frame_w as f32) as usize;
-    let y0 = (rect.y0 * sy).floor().clamp(0.0, frame_h as f32) as usize;
-    let x1 = (rect.x1 * sx).ceil().clamp(0.0, frame_w as f32) as usize;
-    let y1 = (rect.y1 * sy).ceil().clamp(0.0, frame_h as f32) as usize;
+    let x0 = ((rect.x0 * sx).floor() - origin_x as f32).clamp(0.0, out_w as f32) as usize;
+    let y0 = ((rect.y0 * sy).floor() - origin_y as f32).clamp(0.0, out_h as f32) as usize;
+    let x1 = ((rect.x1 * sx).ceil() - origin_x as f32).clamp(0.0, out_w as f32) as usize;
+    let y1 = ((rect.y1 * sy).ceil() - origin_y as f32).clamp(0.0, out_h as f32) as usize;
     if x1 <= x0 || y1 <= y0 {
         return;
     }
 
     let alpha = u16::from(fill[3]);
     let inv_alpha = 255 - alpha;
-    let stride = frame_w as usize * 4;
+    let pre_r = u16::from(fill[0]) * alpha;
+    let pre_g = u16::from(fill[1]) * alpha;
+    let pre_b = u16::from(fill[2]) * alpha;
+    let stride = out_w as usize * 4;
+    let row_bytes = (x1 - x0) * 4;
     for y in y0..y1 {
-        let row_start = y * stride;
-        for x in x0..x1 {
-            let idx = row_start + x * 4;
-            pixels[idx] =
-                ((u16::from(pixels[idx]) * inv_alpha + u16::from(fill[0]) * alpha) / 255) as u8;
-            pixels[idx + 1] =
-                ((u16::from(pixels[idx + 1]) * inv_alpha + u16::from(fill[1]) * alpha) / 255) as u8;
-            pixels[idx + 2] =
-                ((u16::from(pixels[idx + 2]) * inv_alpha + u16::from(fill[2]) * alpha) / 255) as u8;
-            pixels[idx + 3] = 255;
+        let row_start = y * stride + x0 * 4;
+        for px in pixels[row_start..row_start + row_bytes]
+            .as_chunks_mut::<4>()
+            .0
+        {
+            px[0] = ((u16::from(px[0]) * inv_alpha + pre_r) / 255) as u8;
+            px[1] = ((u16::from(px[1]) * inv_alpha + pre_g) / 255) as u8;
+            px[2] = ((u16::from(px[2]) * inv_alpha + pre_b) / 255) as u8;
+            px[3] = 255;
         }
     }
 }
 
-fn crop_frame_region(
+fn crop_frame_pixels(
     frame: &RgbaFrame,
     origin_x: u32,
     origin_y: u32,
-    width: u32,
-    height: u32,
-) -> RgbaFrame {
-    let origin_x = origin_x.min(frame.width);
-    let origin_y = origin_y.min(frame.height);
-    let copy_w = width.min(frame.width.saturating_sub(origin_x));
-    let copy_h = height.min(frame.height.saturating_sub(origin_y));
-    let out_w = copy_w.max(1);
-    let out_h = copy_h.max(1);
-    if origin_x == 0 && origin_y == 0 && out_w == frame.width && out_h == frame.height {
-        return frame.clone();
-    }
-
+    copy_w: u32,
+    copy_h: u32,
+    out_w: u32,
+    out_h: u32,
+) -> Vec<u8> {
     let mut pixels = vec![255u8; out_w as usize * out_h as usize * 4];
     if copy_w > 0 && copy_h > 0 {
         let src_stride = frame.width as usize * 4;
@@ -553,11 +605,7 @@ fn crop_frame_region(
                 .copy_from_slice(&frame.pixels[src_start..src_start + row_bytes]);
         }
     }
-    RgbaFrame {
-        width: out_w,
-        height: out_h,
-        pixels: Arc::from(pixels),
-    }
+    pixels
 }
 
 #[cfg(test)]
@@ -742,7 +790,7 @@ mod tests {
         let frame = Arc::new(RgbaFrame {
             width: 4,
             height: 4,
-            pixels: Arc::from(vec![255u8; 4 * 4 * 4]),
+            pixels: vec![255u8; 4 * 4 * 4],
         });
         let key_for = |page| SlotEncodeKey {
             epoch: crate::pdf::DocEpoch(1),

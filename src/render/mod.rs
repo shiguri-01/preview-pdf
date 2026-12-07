@@ -483,7 +483,7 @@ impl RenderEngine {
         key: SlotEncodeKey,
         force_redraw: bool,
     ) -> bool {
-        let Some(L2Entry::Ready(encoded)) = self.l2.get_mut(&key) else {
+        let Some(L2Entry::Ready(encoded)) = self.l2.get(&key) else {
             return false;
         };
         let blit_start = Instant::now();

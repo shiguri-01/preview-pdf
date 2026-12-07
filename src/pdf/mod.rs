@@ -5,8 +5,6 @@ mod outline;
 pub(crate) mod test_support;
 mod text;
 
-use std::sync::Arc;
-
 pub use document::{DocEpoch, PdfDocument};
 
 pub const MAX_RENDER_PIXELS: f32 = 16_000_000.0;
@@ -29,16 +27,12 @@ pub fn clamp_scale_to_pixel_budget(scale: f32, page_pt: (f32, f32)) -> f32 {
 pub struct RgbaFrame {
     pub width: u32,
     pub height: u32,
-    pub pixels: Arc<[u8]>,
+    pub pixels: Vec<u8>,
 }
 
 impl RgbaFrame {
     pub fn byte_len(&self) -> usize {
         self.pixels.len()
-    }
-
-    pub fn to_pixels_vec(&self) -> Vec<u8> {
-        self.pixels.to_vec()
     }
 }
 

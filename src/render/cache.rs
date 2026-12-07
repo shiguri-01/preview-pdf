@@ -99,8 +99,8 @@ impl Default for L2EncodeCache {
 }
 
 impl L2EncodeCache {
-    pub fn get_mut(&mut self, key: &SlotEncodeKey) -> Option<&mut L2Entry> {
-        self.inner.get_mut(key)
+    pub fn get(&mut self, key: &SlotEncodeKey) -> Option<&L2Entry> {
+        self.inner.get(key)
     }
 
     pub fn peek(&self, key: &SlotEncodeKey) -> Option<&L2Entry> {
@@ -147,7 +147,8 @@ impl L2EncodeCache {
 #[cfg(test)]
 mod tests {
     use image::{DynamicImage, RgbaImage};
-    use ratatui::layout::Rect;
+    use ratatui::layout::{Rect, Size};
+    use ratatui_image::Resize;
     use ratatui_image::picker::ProtocolType;
 
     use crate::pdf::DocEpoch;
@@ -160,9 +161,15 @@ mod tests {
     fn dummy_slot(cost_bytes: usize) -> EncodedSlot {
         let picker = GraphicsContext::headless_for_protocol(ProtocolType::Halfblocks)
             .picker_for_quality(false);
-        let protocol = picker.new_resize_protocol(DynamicImage::ImageRgba8(RgbaImage::new(1, 1)));
+        let protocol = picker
+            .new_protocol(
+                DynamicImage::ImageRgba8(RgbaImage::new(1, 1)),
+                Size::new(10, 10),
+                Resize::Fit(None),
+            )
+            .expect("dummy protocol should encode");
         EncodedSlot {
-            protocol: Box::new(protocol),
+            protocol,
             fit_area: Rect::new(0, 0, 10, 10),
             cost_bytes,
         }

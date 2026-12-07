@@ -1,19 +1,20 @@
 use std::cell::RefCell;
+use std::sync::Arc;
 
 use crossterm::terminal;
 use fast_image_resize as fr;
 use image::{DynamicImage, RgbaImage};
 use ratatui::Frame;
 use ratatui::buffer::CellDiffOption;
-use ratatui::layout::Rect;
+use ratatui::layout::{Rect, Size};
 use ratatui::widgets::Clear;
 use ratatui_image::picker::{Capability, Picker, ProtocolType};
-use ratatui_image::protocol::StatefulProtocol;
-use ratatui_image::{FilterType, Resize, ResizeEncodeRender, StatefulImage};
+use ratatui_image::protocol::Protocol;
+use ratatui_image::protocol::halfblocks::{HalfBlock, Halfblocks};
+use ratatui_image::{FilterType, Image, Resize};
 
 use crate::config::GraphicsProtocol;
 use crate::error::{AppError, AppResult};
-use crate::pdf::RgbaFrame;
 
 const SIMD_FILTER: fr::FilterType = fr::FilterType::CatmullRom;
 const ENCODE_RESIZE_FILTER: FilterType = FilterType::Nearest;
@@ -31,7 +32,8 @@ pub enum HorizontalAlign {
 
 #[derive(Debug, Clone)]
 pub struct GraphicsContext {
-    picker: Picker,
+    picker: Arc<Picker>,
+    preview_picker: Arc<Picker>,
     protocol_type: ProtocolType,
     cell_px: (u16, u16),
 }
@@ -40,8 +42,18 @@ impl GraphicsContext {
     fn from_picker(picker: Picker) -> Self {
         let protocol_type = picker.protocol_type();
         let cell_px = (picker.font_size().width, picker.font_size().height);
+        let preview_picker = if protocol_type == ProtocolType::Halfblocks {
+            None
+        } else {
+            let mut p = picker.clone();
+            p.set_protocol_type(ProtocolType::Halfblocks);
+            Some(Arc::new(p))
+        };
+        let picker = Arc::new(picker);
+        let preview_picker = preview_picker.unwrap_or_else(|| Arc::clone(&picker));
         Self {
             picker,
+            preview_picker,
             protocol_type,
             cell_px,
         }
@@ -63,13 +75,12 @@ impl GraphicsContext {
         Self::from_picker(picker)
     }
 
-    pub fn picker_for_quality(&self, preview: bool) -> Picker {
-        if !preview || self.protocol_type == ProtocolType::Halfblocks {
-            return self.picker.clone();
+    pub fn picker_for_quality(&self, preview: bool) -> Arc<Picker> {
+        if preview {
+            Arc::clone(&self.preview_picker)
+        } else {
+            Arc::clone(&self.picker)
         }
-        let mut preview_picker = self.picker.clone();
-        preview_picker.set_protocol_type(ProtocolType::Halfblocks);
-        preview_picker
     }
 
     pub fn cell_px(&self) -> (u16, u16) {
@@ -85,44 +96,123 @@ impl GraphicsContext {
     }
 }
 
+pub enum PixelSource<'a> {
+    Borrowed {
+        width: u32,
+        height: u32,
+        pixels: &'a [u8],
+    },
+    Owned {
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+    },
+}
+
+impl PixelSource<'_> {
+    fn dimensions(&self) -> (u32, u32) {
+        match self {
+            Self::Borrowed { width, height, .. } | Self::Owned { width, height, .. } => {
+                (*width, *height)
+            }
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Borrowed { pixels, .. } => pixels,
+            Self::Owned { pixels, .. } => pixels,
+        }
+    }
+
+    fn into_vec(self) -> Vec<u8> {
+        match self {
+            Self::Borrowed { pixels, .. } => pixels.to_vec(),
+            Self::Owned { pixels, .. } => pixels,
+        }
+    }
+}
+
 pub struct EncodedSlot {
-    pub protocol: Box<StatefulProtocol>,
+    pub protocol: Protocol,
     pub fit_area: Rect,
     pub cost_bytes: usize,
 }
 
 pub fn encode_slot_protocol(
     picker: &Picker,
-    frame: RgbaFrame,
+    frame: PixelSource<'_>,
     target_rect: Rect,
     cell_px: (u16, u16),
     align: HorizontalAlign,
     allow_upscale: bool,
 ) -> AppResult<EncodedSlot> {
-    let fit_area = aligned_fit_area(
-        frame.width,
-        frame.height,
-        cell_px,
-        target_rect,
-        align,
-        allow_upscale,
-    );
-    let resized = resize_frame_for_area(frame, fit_area, cell_px, allow_upscale)?;
-    let image_bytes = resized.byte_len();
-    let image = RgbaImage::from_raw(resized.width, resized.height, resized.to_pixels_vec()).ok_or(
-        AppError::invalid_argument("rgba frame pixels length does not match dimensions"),
-    )?;
-    let mut protocol = picker.new_resize_protocol(DynamicImage::ImageRgba8(image));
-    protocol.resize_encode(&Resize::Fit(Some(ENCODE_RESIZE_FILTER)), fit_area.into());
-    if let Some(Err(_)) = protocol.last_encoding_result() {
-        return Err(AppError::unsupported(
-            "failed to encode image for terminal graphics protocol",
-        ));
+    let (src_w, src_h) = frame.dimensions();
+    let fit_area = aligned_fit_area(src_w, src_h, cell_px, target_rect, align, allow_upscale);
+
+    if picker.protocol_type() == ProtocolType::Halfblocks {
+        let dst_w = u32::from(fit_area.width.max(1));
+        let dst_h = u32::from(fit_area.height.max(1)).saturating_mul(2);
+        let (out_w, out_h, pixels) =
+            resize_rgba_to(src_w, src_h, frame, dst_w, dst_h)?;
+        let image = RgbaImage::from_raw(out_w, out_h, pixels).ok_or(
+            AppError::invalid_argument("rgba frame pixels length does not match dimensions"),
+        )?;
+        let hb = Halfblocks::new(
+            DynamicImage::ImageRgba8(image),
+            Size::new(fit_area.width.max(1), fit_area.height.max(1)),
+        )
+        .map_err(|_| AppError::unsupported("failed to encode image for halfblocks protocol"))?;
+        let cost_bytes = usize::from(fit_area.width)
+            .saturating_mul(usize::from(fit_area.height))
+            .saturating_mul(std::mem::size_of::<HalfBlock>())
+            .max(1024);
+        return Ok(EncodedSlot {
+            protocol: Protocol::Halfblocks(hb),
+            fit_area,
+            cost_bytes,
+        });
     }
-    let cost_bytes = image_bytes.max(1024);
+
+    let max_w = u32::from(fit_area.width.max(1)).saturating_mul(u32::from(cell_px.0.max(1)));
+    let max_h = u32::from(fit_area.height.max(1)).saturating_mul(u32::from(cell_px.1.max(1)));
+    let (out_w, out_h, pixels) =
+        if let Some((dst_w, dst_h)) = fit_resize_dimensions(src_w, src_h, max_w, max_h, allow_upscale)
+        {
+            resize_rgba_to(src_w, src_h, frame, dst_w, dst_h)?
+        } else {
+            (src_w, src_h, frame.into_vec())
+        };
+    let image_bytes = pixels.len();
+    let image = RgbaImage::from_raw(out_w, out_h, pixels).ok_or(AppError::invalid_argument(
+        "rgba frame pixels length does not match dimensions",
+    ))?;
+    let protocol = picker
+        .new_protocol(
+            DynamicImage::ImageRgba8(image),
+            fit_area.into(),
+            Resize::Fit(Some(ENCODE_RESIZE_FILTER)),
+        )
+        .map_err(|_| AppError::unsupported("failed to encode image for terminal graphics protocol"))?;
+    let proto_size = protocol.size();
+    let final_fit_area = if proto_size.width == fit_area.width && proto_size.height == fit_area.height
+    {
+        fit_area
+    } else {
+        align_rect_within(fit_area, proto_size.width, proto_size.height, align)
+    };
+    let cost_bytes = match &protocol {
+        Protocol::Halfblocks(_) => usize::from(proto_size.width)
+            .saturating_mul(usize::from(proto_size.height))
+            .saturating_mul(std::mem::size_of::<HalfBlock>()),
+        Protocol::Sixel(s) => s.data.len(),
+        Protocol::ITerm2(i) => i.data.len(),
+        Protocol::Kitty(_) => image_bytes.saturating_mul(4) / 3,
+    }
+    .max(1024);
     Ok(EncodedSlot {
-        protocol: Box::new(protocol),
-        fit_area,
+        protocol,
+        fit_area: final_fit_area,
         cost_bytes,
     })
 }
@@ -221,7 +311,7 @@ impl<K: Copy + Eq> GraphicsBlitter<K> {
     pub fn draw_slot(
         &mut self,
         frame: &mut Frame<'_>,
-        encoded: &mut EncodedSlot,
+        encoded: &EncodedSlot,
         params: DrawSlotParams<K>,
     ) -> AppResult<()> {
         let DrawSlotParams {
@@ -238,17 +328,7 @@ impl<K: Copy + Eq> GraphicsBlitter<K> {
             return Ok(());
         }
 
-        frame.render_stateful_widget(
-            StatefulImage::<StatefulProtocol>::default()
-                .resize(Resize::Fit(Some(ENCODE_RESIZE_FILTER))),
-            render_area,
-            encoded.protocol.as_mut(),
-        );
-        if let Some(Err(_)) = encoded.protocol.last_encoding_result() {
-            return Err(AppError::unsupported(
-                "failed to encode image for terminal graphics protocol",
-            ));
-        }
+        frame.render_widget(Image::new(&encoded.protocol), render_area);
 
         if slot_index < 2 {
             self.last_drawn_keys[slot_index] = Some(key);
@@ -358,29 +438,21 @@ pub fn fit_resize_dimensions(
     }
 }
 
-fn resize_frame_for_area(
-    frame: RgbaFrame,
-    area: Rect,
-    cell_px: (u16, u16),
-    allow_upscale: bool,
-) -> AppResult<RgbaFrame> {
-    let max_w = u32::from(area.width.max(1)).saturating_mul(u32::from(cell_px.0.max(1)));
-    let max_h = u32::from(area.height.max(1)).saturating_mul(u32::from(cell_px.1.max(1)));
-    let Some((dst_w, dst_h)) =
-        fit_resize_dimensions(frame.width, frame.height, max_w, max_h, allow_upscale)
-    else {
-        return Ok(frame);
-    };
+fn resize_rgba_to(
+    src_w: u32,
+    src_h: u32,
+    frame: PixelSource<'_>,
+    dst_w: u32,
+    dst_h: u32,
+) -> AppResult<(u32, u32, Vec<u8>)> {
+    if src_w == dst_w && src_h == dst_h {
+        return Ok((dst_w, dst_h, frame.into_vec()));
+    }
 
-    let src = fr::images::ImageRef::new(
-        frame.width,
-        frame.height,
-        &frame.pixels,
-        fr::PixelType::U8x4,
-    )
-    .map_err(|_| {
-        AppError::invalid_argument("rgba frame pixels length does not match dimensions")
-    })?;
+    let src = fr::images::ImageRef::new(src_w, src_h, frame.as_slice(), fr::PixelType::U8x4)
+        .map_err(|_| {
+            AppError::invalid_argument("rgba frame pixels length does not match dimensions")
+        })?;
     let mut dst = fr::images::Image::new(dst_w, dst_h, fr::PixelType::U8x4);
     let options = fr::ResizeOptions::new().resize_alg(fr::ResizeAlg::Convolution(SIMD_FILTER));
     SIMD_RESIZER.with_borrow_mut(|resizer| {
@@ -388,11 +460,7 @@ fn resize_frame_for_area(
             .resize(&src, &mut dst, &options)
             .map_err(|_| AppError::unsupported("failed to resize frame with SIMD"))
     })?;
-    Ok(RgbaFrame {
-        width: dst_w,
-        height: dst_h,
-        pixels: dst.into_vec().into(),
-    })
+    Ok((dst_w, dst_h, dst.into_vec()))
 }
 
 fn resolve_picker(requested: Option<GraphicsProtocol>) -> Picker {

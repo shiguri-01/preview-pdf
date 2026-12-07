@@ -28,6 +28,7 @@ impl DocEpoch {
 
 pub struct PdfDocument {
     path: PathBuf,
+    file_name: String,
     epoch: DocEpoch,
     page_count: NonZeroUsize,
     pdf: Pdf,
@@ -79,8 +80,15 @@ impl PdfDocument {
         let page_count = NonZeroUsize::new(pdf.pages().len())
             .ok_or_else(|| AppError::invalid_argument("pdf has no pages"))?;
 
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| path.display().to_string());
+
         Ok(Self {
             path,
+            file_name,
             epoch: DocEpoch::next(),
             page_count,
             pdf,
@@ -91,12 +99,8 @@ impl PdfDocument {
         &self.path
     }
 
-    pub fn file_name(&self) -> String {
-        self.path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| self.path.display().to_string())
+    pub fn file_name(&self) -> &str {
+        &self.file_name
     }
 
     pub fn epoch(&self) -> DocEpoch {
@@ -164,7 +168,7 @@ impl PdfDocument {
         Ok(RgbaFrame {
             width: pixmap.width() as u32,
             height: pixmap.height() as u32,
-            pixels: Arc::from(pixel_buffer_from_pixmap(pixmap)),
+            pixels: pixel_buffer_from_pixmap(pixmap),
         })
     }
 

@@ -467,7 +467,8 @@ fn process_encode_task(task: &EncodeTask) -> AppResult<EncodedSlot> {
             if origin_x == 0 && origin_y == 0 && out_w == frame.width && out_h == frame.height {
                 full_frame_pixel_source(frame, active_highlights, task.page_pt)
             } else {
-                let mut pixels = crop_frame_pixels(frame, origin_x, origin_y, copy_w, copy_h, out_w, out_h);
+                let mut pixels =
+                    crop_frame_pixels(frame, origin_x, origin_y, copy_w, copy_h, out_w, out_h);
                 if let Some(hl) = active_highlights {
                     draw_highlights_into(
                         &mut pixels,

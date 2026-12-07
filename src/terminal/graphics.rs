@@ -157,11 +157,10 @@ pub fn encode_slot_protocol(
     if picker.protocol_type() == ProtocolType::Halfblocks {
         let dst_w = u32::from(fit_area.width.max(1));
         let dst_h = u32::from(fit_area.height.max(1)).saturating_mul(2);
-        let (out_w, out_h, pixels) =
-            resize_rgba_to(src_w, src_h, frame, dst_w, dst_h)?;
-        let image = RgbaImage::from_raw(out_w, out_h, pixels).ok_or(
-            AppError::invalid_argument("rgba frame pixels length does not match dimensions"),
-        )?;
+        let (out_w, out_h, pixels) = resize_rgba_to(src_w, src_h, frame, dst_w, dst_h)?;
+        let image = RgbaImage::from_raw(out_w, out_h, pixels).ok_or(AppError::invalid_argument(
+            "rgba frame pixels length does not match dimensions",
+        ))?;
         let hb = Halfblocks::new(
             DynamicImage::ImageRgba8(image),
             Size::new(fit_area.width.max(1), fit_area.height.max(1)),
@@ -180,13 +179,13 @@ pub fn encode_slot_protocol(
 
     let max_w = u32::from(fit_area.width.max(1)).saturating_mul(u32::from(cell_px.0.max(1)));
     let max_h = u32::from(fit_area.height.max(1)).saturating_mul(u32::from(cell_px.1.max(1)));
-    let (out_w, out_h, pixels) =
-        if let Some((dst_w, dst_h)) = fit_resize_dimensions(src_w, src_h, max_w, max_h, allow_upscale)
-        {
-            resize_rgba_to(src_w, src_h, frame, dst_w, dst_h)?
-        } else {
-            (src_w, src_h, frame.into_vec())
-        };
+    let (out_w, out_h, pixels) = if let Some((dst_w, dst_h)) =
+        fit_resize_dimensions(src_w, src_h, max_w, max_h, allow_upscale)
+    {
+        resize_rgba_to(src_w, src_h, frame, dst_w, dst_h)?
+    } else {
+        (src_w, src_h, frame.into_vec())
+    };
     let image_bytes = pixels.len();
     let image = RgbaImage::from_raw(out_w, out_h, pixels).ok_or(AppError::invalid_argument(
         "rgba frame pixels length does not match dimensions",
@@ -197,14 +196,16 @@ pub fn encode_slot_protocol(
             fit_area.into(),
             Resize::Fit(Some(ENCODE_RESIZE_FILTER)),
         )
-        .map_err(|_| AppError::unsupported("failed to encode image for terminal graphics protocol"))?;
+        .map_err(|_| {
+            AppError::unsupported("failed to encode image for terminal graphics protocol")
+        })?;
     let proto_size = protocol.size();
-    let final_fit_area = if proto_size.width == fit_area.width && proto_size.height == fit_area.height
-    {
-        fit_area
-    } else {
-        align_rect_within(fit_area, proto_size.width, proto_size.height, align)
-    };
+    let final_fit_area =
+        if proto_size.width == fit_area.width && proto_size.height == fit_area.height {
+            fit_area
+        } else {
+            align_rect_within(fit_area, proto_size.width, proto_size.height, align)
+        };
     let cost_bytes = match &protocol {
         Protocol::Halfblocks(_) => usize::from(proto_size.width)
             .saturating_mul(usize::from(proto_size.height))

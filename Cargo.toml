@@ -51,3 +51,7 @@ unwrap_used = "deny"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

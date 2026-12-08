@@ -472,7 +472,7 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
                 viewer.clamp_help_scroll(max_scroll);
             }
             if render.has_ever_drawn_image {
-                viewer.maybe_start_search_prewarm();
+                viewer.ensure_search_prewarmed();
             }
             dirty = false;
         }

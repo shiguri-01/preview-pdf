@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::sync::Arc;
 
@@ -42,15 +43,14 @@ impl GraphicsContext {
     fn from_picker(picker: Picker) -> Self {
         let protocol_type = picker.protocol_type();
         let cell_px = (picker.font_size().width, picker.font_size().height);
-        let preview_picker = if protocol_type == ProtocolType::Halfblocks {
-            None
-        } else {
-            let mut p = picker.clone();
-            p.set_protocol_type(ProtocolType::Halfblocks);
-            Some(Arc::new(p))
-        };
         let picker = Arc::new(picker);
-        let preview_picker = preview_picker.unwrap_or_else(|| Arc::clone(&picker));
+        let preview_picker = if protocol_type == ProtocolType::Halfblocks {
+            Arc::clone(&picker)
+        } else {
+            let mut preview = (*picker).clone();
+            preview.set_protocol_type(ProtocolType::Halfblocks);
+            Arc::new(preview)
+        };
         Self {
             picker,
             preview_picker,
@@ -65,7 +65,7 @@ impl GraphicsContext {
 
     #[cfg(any(test, feature = "dev-tools"))]
     pub fn headless_halfblocks() -> Self {
-        Self::from_picker(Picker::halfblocks())
+        Self::headless_for_protocol(ProtocolType::Halfblocks)
     }
 
     #[cfg(any(test, feature = "dev-tools"))]
@@ -83,8 +83,8 @@ impl GraphicsContext {
         }
     }
 
-    pub fn protocol_type(&self) -> ProtocolType {
-        self.protocol_type
+    pub fn uses_preview(&self) -> bool {
+        self.protocol_type != ProtocolType::Halfblocks
     }
 
     pub fn cell_px(&self) -> (u16, u16) {
@@ -100,39 +100,26 @@ impl GraphicsContext {
     }
 }
 
-pub enum PixelSource<'a> {
-    Borrowed {
-        width: u32,
-        height: u32,
-        pixels: &'a [u8],
-    },
-    Owned {
-        width: u32,
-        height: u32,
-        pixels: Vec<u8>,
-    },
+pub struct RgbaPixels<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Cow<'a, [u8]>,
 }
 
-impl PixelSource<'_> {
-    fn dimensions(&self) -> (u32, u32) {
-        match self {
-            Self::Borrowed { width, height, .. } | Self::Owned { width, height, .. } => {
-                (*width, *height)
-            }
+impl<'a> RgbaPixels<'a> {
+    pub fn borrowed(width: u32, height: u32, pixels: &'a [u8]) -> Self {
+        Self {
+            width,
+            height,
+            pixels: Cow::Borrowed(pixels),
         }
     }
 
-    fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Borrowed { pixels, .. } => pixels,
-            Self::Owned { pixels, .. } => pixels,
-        }
-    }
-
-    fn into_vec(self) -> Vec<u8> {
-        match self {
-            Self::Borrowed { pixels, .. } => pixels.to_vec(),
-            Self::Owned { pixels, .. } => pixels,
+    pub fn owned(width: u32, height: u32, pixels: Vec<u8>) -> Self {
+        Self {
+            width,
+            height,
+            pixels: Cow::Owned(pixels),
         }
     }
 }
@@ -145,51 +132,73 @@ pub struct EncodedSlot {
 
 pub fn encode_slot_protocol(
     picker: &Picker,
-    frame: PixelSource<'_>,
+    frame: RgbaPixels<'_>,
     target_rect: Rect,
     cell_px: (u16, u16),
     align: HorizontalAlign,
     allow_upscale: bool,
 ) -> AppResult<EncodedSlot> {
-    let (src_w, src_h) = frame.dimensions();
-    let fit_area = aligned_fit_area(src_w, src_h, cell_px, target_rect, align, allow_upscale);
+    let fit_area = aligned_fit_area(
+        frame.width,
+        frame.height,
+        cell_px,
+        target_rect,
+        align,
+        allow_upscale,
+    );
 
     if picker.protocol_type() == ProtocolType::Halfblocks {
-        let dst_w = u32::from(fit_area.width.max(1));
-        let dst_h = u32::from(fit_area.height.max(1)).saturating_mul(2);
-        let (out_w, out_h, pixels) = resize_rgba_to(src_w, src_h, frame, dst_w, dst_h)?;
-        let image = RgbaImage::from_raw(out_w, out_h, pixels).ok_or(AppError::invalid_argument(
-            "rgba frame pixels length does not match dimensions",
-        ))?;
-        let hb = Halfblocks::new(
-            DynamicImage::ImageRgba8(image),
-            Size::new(fit_area.width.max(1), fit_area.height.max(1)),
-        )
-        .map_err(|_| AppError::unsupported("failed to encode image for halfblocks protocol"))?;
-        let cost_bytes = usize::from(fit_area.width)
-            .saturating_mul(usize::from(fit_area.height))
-            .saturating_mul(std::mem::size_of::<HalfBlock>())
-            .max(1024);
-        return Ok(EncodedSlot {
-            protocol: Protocol::Halfblocks(hb),
-            fit_area,
-            cost_bytes,
-        });
+        return encode_halfblocks(frame, fit_area);
     }
+    encode_raster_protocol(picker, frame, fit_area, cell_px, align, allow_upscale)
+}
 
+fn rgba_image_from_vec(width: u32, height: u32, pixels: Vec<u8>) -> AppResult<RgbaImage> {
+    RgbaImage::from_raw(width, height, pixels).ok_or(AppError::invalid_argument(
+        "rgba frame pixels length does not match dimensions",
+    ))
+}
+
+fn encode_halfblocks(frame: RgbaPixels<'_>, fit_area: Rect) -> AppResult<EncodedSlot> {
+    let dst_w = u32::from(fit_area.width.max(1));
+    let dst_h = u32::from(fit_area.height.max(1)).saturating_mul(2);
+    let (out_w, out_h, pixels) = resize_rgba_to(frame, dst_w, dst_h)?;
+    let image_bytes = pixels.len();
+    let image = rgba_image_from_vec(out_w, out_h, pixels)?;
+    let hb = Halfblocks::new(
+        DynamicImage::ImageRgba8(image),
+        Size::new(fit_area.width.max(1), fit_area.height.max(1)),
+    )
+    .map_err(|_| AppError::unsupported("failed to encode image for halfblocks protocol"))?;
+    let protocol = Protocol::Halfblocks(hb);
+    let cost_bytes = estimate_protocol_cost(&protocol, image_bytes);
+    Ok(EncodedSlot {
+        protocol,
+        fit_area,
+        cost_bytes,
+    })
+}
+
+fn encode_raster_protocol(
+    picker: &Picker,
+    frame: RgbaPixels<'_>,
+    fit_area: Rect,
+    cell_px: (u16, u16),
+    align: HorizontalAlign,
+    allow_upscale: bool,
+) -> AppResult<EncodedSlot> {
+    let (src_w, src_h) = (frame.width, frame.height);
     let max_w = u32::from(fit_area.width.max(1)).saturating_mul(u32::from(cell_px.0.max(1)));
     let max_h = u32::from(fit_area.height.max(1)).saturating_mul(u32::from(cell_px.1.max(1)));
     let (out_w, out_h, pixels) = if let Some((dst_w, dst_h)) =
         fit_resize_dimensions(src_w, src_h, max_w, max_h, allow_upscale)
     {
-        resize_rgba_to(src_w, src_h, frame, dst_w, dst_h)?
+        resize_rgba_to(frame, dst_w, dst_h)?
     } else {
-        (src_w, src_h, frame.into_vec())
+        (src_w, src_h, frame.pixels.into_owned())
     };
     let image_bytes = pixels.len();
-    let image = RgbaImage::from_raw(out_w, out_h, pixels).ok_or(AppError::invalid_argument(
-        "rgba frame pixels length does not match dimensions",
-    ))?;
+    let image = rgba_image_from_vec(out_w, out_h, pixels)?;
     let protocol = picker
         .new_protocol(
             DynamicImage::ImageRgba8(image),
@@ -206,20 +215,27 @@ pub fn encode_slot_protocol(
         } else {
             align_rect_within(fit_area, proto_size.width, proto_size.height, align)
         };
-    let cost_bytes = match &protocol {
-        Protocol::Halfblocks(_) => usize::from(proto_size.width)
-            .saturating_mul(usize::from(proto_size.height))
-            .saturating_mul(std::mem::size_of::<HalfBlock>()),
-        Protocol::Sixel(s) => s.data.len(),
-        Protocol::ITerm2(i) => i.data.len(),
-        Protocol::Kitty(_) => image_bytes.saturating_mul(4) / 3,
-    }
-    .max(1024);
+    let cost_bytes = estimate_protocol_cost(&protocol, image_bytes);
     Ok(EncodedSlot {
         protocol,
         fit_area: final_fit_area,
         cost_bytes,
     })
+}
+
+fn estimate_protocol_cost(protocol: &Protocol, image_bytes: usize) -> usize {
+    match protocol {
+        Protocol::Halfblocks(_) => {
+            let size = protocol.size();
+            usize::from(size.width)
+                .saturating_mul(usize::from(size.height))
+                .saturating_mul(std::mem::size_of::<HalfBlock>())
+        }
+        Protocol::Sixel(s) => s.data.len(),
+        Protocol::ITerm2(i) => i.data.len(),
+        Protocol::Kitty(_) => image_bytes.saturating_mul(4) / 3,
+    }
+    .max(1024)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -318,7 +334,7 @@ impl<K: Copy + Eq> GraphicsBlitter<K> {
         frame: &mut Frame<'_>,
         encoded: &EncodedSlot,
         params: DrawSlotParams<K>,
-    ) -> AppResult<()> {
+    ) {
         let DrawSlotParams {
             slot_index,
             key,
@@ -330,7 +346,7 @@ impl<K: Copy + Eq> GraphicsBlitter<K> {
             && self.last_drawn_areas.get(slot_index).copied().flatten() == Some(render_area)
         {
             preserve_terminal_area(frame, render_area);
-            return Ok(());
+            return;
         }
 
         frame.render_widget(Image::new(&encoded.protocol), render_area);
@@ -339,7 +355,6 @@ impl<K: Copy + Eq> GraphicsBlitter<K> {
             self.last_drawn_keys[slot_index] = Some(key);
             self.last_drawn_areas[slot_index] = Some(render_area);
         }
-        Ok(())
     }
 }
 
@@ -443,21 +458,20 @@ pub fn fit_resize_dimensions(
     }
 }
 
-fn resize_rgba_to(
-    src_w: u32,
-    src_h: u32,
-    frame: PixelSource<'_>,
-    dst_w: u32,
-    dst_h: u32,
-) -> AppResult<(u32, u32, Vec<u8>)> {
-    if src_w == dst_w && src_h == dst_h {
-        return Ok((dst_w, dst_h, frame.into_vec()));
+fn resize_rgba_to(frame: RgbaPixels<'_>, dst_w: u32, dst_h: u32) -> AppResult<(u32, u32, Vec<u8>)> {
+    if frame.width == dst_w && frame.height == dst_h {
+        return Ok((dst_w, dst_h, frame.pixels.into_owned()));
     }
 
-    let src = fr::images::ImageRef::new(src_w, src_h, frame.as_slice(), fr::PixelType::U8x4)
-        .map_err(|_| {
-            AppError::invalid_argument("rgba frame pixels length does not match dimensions")
-        })?;
+    let src = fr::images::ImageRef::new(
+        frame.width,
+        frame.height,
+        frame.pixels.as_ref(),
+        fr::PixelType::U8x4,
+    )
+    .map_err(|_| {
+        AppError::invalid_argument("rgba frame pixels length does not match dimensions")
+    })?;
     let mut dst = fr::images::Image::new(dst_w, dst_h, fr::PixelType::U8x4);
     let options = fr::ResizeOptions::new().resize_alg(fr::ResizeAlg::Convolution(SIMD_FILTER));
     SIMD_RESIZER.with_borrow_mut(|resizer| {

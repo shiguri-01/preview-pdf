@@ -10,10 +10,8 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::widgets::Clear;
 
-use ratatui_image::picker::ProtocolType;
-
 use crate::metrics::PerfStats;
-use crate::pdf::DocEpoch;
+use crate::pdf::{DocEpoch, PdfDocument, RgbaFrame};
 use crate::terminal::{DrawSlotParams, GraphicsBlitter, GraphicsContext, ImageOcclusion};
 use crate::ui::{draw_error_overlay, draw_loading_overlay};
 use crate::viewer::Viewer;
@@ -86,7 +84,7 @@ impl NavState {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct PrefetchStep {
     page: PageIndex,
     class: WorkClass,
@@ -307,25 +305,13 @@ impl RenderEngine {
             match self.l1.get(&rkey).cloned() {
                 Some(RasterEntry::Ready(frame)) => {
                     any_pending = true;
-                    if claim_in_flight(
-                        &mut self.encode_in_flight,
+                    self.enqueue_encode(
                         enc_key,
+                        frame,
+                        slot,
+                        RenderQuality::Full,
                         WorkClass::CriticalCurrent,
-                    ) {
-                        self.encode_pool.enqueue(EncodeTask {
-                            key: enc_key,
-                            frame,
-                            page_pt: slot.page_pt,
-                            highlights: slot.highlights.clone(),
-                            picker: self.graphics.picker_for_quality(false),
-                            cell_px,
-                            align: slot.align,
-                            allow_upscale: false,
-                            class: WorkClass::CriticalCurrent,
-                            generation: self.nav.generation,
-                            enqueued_at: Instant::now(),
-                        });
-                    }
+                    );
                 }
                 Some(RasterEntry::Failed(msg)) => {
                     any_failed = true;
@@ -339,21 +325,10 @@ impl RenderEngine {
                 }
                 None => {
                     any_pending = true;
-                    if !self.has_ever_drawn_image
-                        && self.graphics.protocol_type() != ProtocolType::Halfblocks
-                    {
+                    if !self.has_ever_drawn_image && self.graphics.uses_preview() {
                         self.ensure_preview_enqueued(viewer, slot);
                     }
-                    if claim_in_flight(&mut self.raster_in_flight, rkey, WorkClass::CriticalCurrent)
-                    {
-                        self.raster_pool.enqueue(RasterTask {
-                            doc: Arc::clone(&viewer.doc),
-                            key: rkey,
-                            class: WorkClass::CriticalCurrent,
-                            generation: self.nav.generation,
-                            enqueued_at: Instant::now(),
-                        });
-                    }
+                    self.enqueue_raster(&viewer.doc, rkey, WorkClass::CriticalCurrent);
                 }
             }
         }
@@ -504,35 +479,75 @@ impl RenderEngine {
             return false;
         };
         let blit_start = Instant::now();
-        let ok = self
-            .blitter
-            .draw_slot(
-                frame,
-                encoded,
-                DrawSlotParams {
-                    slot_index: slot_idx,
-                    key,
-                    force_redraw,
-                },
-            )
-            .is_ok();
-        if ok {
-            self.perf.record_blit(blit_start.elapsed());
-        }
-        ok
+        self.blitter.draw_slot(
+            frame,
+            encoded,
+            DrawSlotParams {
+                slot_index: slot_idx,
+                key,
+                force_redraw,
+            },
+        );
+        self.perf.record_blit(blit_start.elapsed());
+        true
     }
 
-    fn find_preview_key(&self, epoch: DocEpoch, slot: &PageSlotSpec) -> Option<SlotEncodeKey> {
-        let preview_scale = scene_preview_scale(slot.scale);
-        let key = SlotEncodeKey {
+    fn enqueue_raster(&mut self, doc: &Arc<PdfDocument>, key: RasterKey, class: WorkClass) -> bool {
+        if !claim_in_flight(&mut self.raster_in_flight, key, class) {
+            return false;
+        }
+        self.raster_pool.enqueue(RasterTask {
+            doc: Arc::clone(doc),
+            key,
+            class,
+            generation: self.nav.generation,
+            enqueued_at: Instant::now(),
+        });
+        true
+    }
+
+    fn enqueue_encode(
+        &mut self,
+        key: SlotEncodeKey,
+        frame: Arc<RgbaFrame>,
+        slot: &PageSlotSpec,
+        quality: RenderQuality,
+        class: WorkClass,
+    ) -> bool {
+        if !claim_in_flight(&mut self.encode_in_flight, key, class) {
+            return false;
+        }
+        let is_preview = quality == RenderQuality::Preview;
+        self.encode_pool.enqueue(EncodeTask {
+            key,
+            frame,
+            page_pt: slot.page_pt,
+            highlights: (!is_preview).then(|| slot.highlights.clone()).flatten(),
+            picker: self.graphics.picker_for_quality(is_preview),
+            cell_px: self.graphics.cell_px(),
+            align: slot.align,
+            allow_upscale: is_preview,
+            class,
+            generation: self.nav.generation,
+            enqueued_at: Instant::now(),
+        });
+        true
+    }
+
+    fn preview_encode_key(epoch: DocEpoch, slot: &PageSlotSpec) -> SlotEncodeKey {
+        SlotEncodeKey {
             epoch,
             page: slot.page,
-            scale: preview_scale,
+            scale: scene_preview_scale(slot.scale),
             quality: RenderQuality::Preview,
             target_rect: slot.target_rect,
             source_crop: CropRect::Full,
             highlight_stamp: None,
-        };
+        }
+    }
+
+    fn find_preview_key(&self, epoch: DocEpoch, slot: &PageSlotSpec) -> Option<SlotEncodeKey> {
+        let key = Self::preview_encode_key(epoch, slot);
         matches!(self.l2.peek(&key), Some(L2Entry::Ready(_))).then_some(key)
     }
 
@@ -543,46 +558,20 @@ impl RenderEngine {
             page: full_slot.page,
             scale: preview_scale,
         };
-        let enc_key = SlotEncodeKey {
-            epoch: viewer.doc.epoch(),
-            page: full_slot.page,
-            scale: preview_scale,
-            quality: RenderQuality::Preview,
-            target_rect: full_slot.target_rect,
-            source_crop: CropRect::Full,
-            highlight_stamp: None,
-        };
+        let enc_key = Self::preview_encode_key(viewer.doc.epoch(), full_slot);
         if self.l2.peek(&enc_key).is_some() {
             return;
         }
         if let Some(RasterEntry::Ready(frame)) = self.l1.peek(&rkey).cloned() {
-            if claim_in_flight(
-                &mut self.encode_in_flight,
+            self.enqueue_encode(
                 enc_key,
+                frame,
+                full_slot,
+                RenderQuality::Preview,
                 WorkClass::CriticalCurrent,
-            ) {
-                self.encode_pool.enqueue(EncodeTask {
-                    key: enc_key,
-                    frame,
-                    page_pt: full_slot.page_pt,
-                    highlights: None,
-                    picker: self.graphics.picker_for_quality(true),
-                    cell_px: self.graphics.cell_px(),
-                    align: full_slot.align,
-                    allow_upscale: true,
-                    class: WorkClass::CriticalCurrent,
-                    generation: self.nav.generation,
-                    enqueued_at: Instant::now(),
-                });
-            }
-        } else if claim_in_flight(&mut self.raster_in_flight, rkey, WorkClass::CriticalCurrent) {
-            self.raster_pool.enqueue(RasterTask {
-                doc: Arc::clone(&viewer.doc),
-                key: rkey,
-                class: WorkClass::CriticalCurrent,
-                generation: self.nav.generation,
-                enqueued_at: Instant::now(),
-            });
+            );
+        } else {
+            self.enqueue_raster(&viewer.doc, rkey, WorkClass::CriticalCurrent);
         }
     }
 
@@ -649,10 +638,11 @@ impl RenderEngine {
         let max_scale = self.graphics.max_base_render_scale();
         let mut dispatched = 0usize;
 
-        for step in &self.prefetch_plan {
+        for idx in 0..self.prefetch_plan.len() {
             if dispatched >= PREFETCH_DISPATCH_BUDGET {
                 break;
             }
+            let step = self.prefetch_plan[idx];
             let scene = compute_scene(
                 &SceneRequest {
                     doc: &viewer.doc,
@@ -680,32 +670,12 @@ impl RenderEngine {
                 }
                 let rkey = slot.raster_key(&viewer.doc);
                 if let Some(RasterEntry::Ready(frame)) = self.l1.peek(&rkey).cloned() {
-                    if claim_in_flight(&mut self.encode_in_flight, enc_key, step.class) {
-                        self.encode_pool.enqueue(EncodeTask {
-                            key: enc_key,
-                            frame,
-                            page_pt: slot.page_pt,
-                            highlights: slot.highlights.clone(),
-                            picker: self.graphics.picker_for_quality(false),
-                            cell_px,
-                            align: slot.align,
-                            allow_upscale: false,
-                            class: step.class,
-                            generation: self.nav.generation,
-                            enqueued_at: Instant::now(),
-                        });
+                    if self.enqueue_encode(enc_key, frame, slot, RenderQuality::Full, step.class) {
                         dispatched += 1;
                     }
                 } else if self.l1.peek(&rkey).is_none()
-                    && claim_in_flight(&mut self.raster_in_flight, rkey, step.class)
+                    && self.enqueue_raster(&viewer.doc, rkey, step.class)
                 {
-                    self.raster_pool.enqueue(RasterTask {
-                        doc: Arc::clone(&viewer.doc),
-                        key: rkey,
-                        class: step.class,
-                        generation: self.nav.generation,
-                        enqueued_at: Instant::now(),
-                    });
                     dispatched += 1;
                 }
             }

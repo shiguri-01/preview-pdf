@@ -171,11 +171,13 @@ impl RuntimeDriver for PerfRuntimeDriver {
                 if !self.search_submitted {
                     self.search_submitted = true;
                     self.start_measured_window();
-                    tx.send(RuntimeEvent::Action(Action::SubmitSearch {
-                        query: "latency".to_string(),
-                        matcher: SearchMatcherKind::ContainsInsensitive,
-                    }))
-                    .map_err(|_| AppError::unsupported("runtime event channel closed"))?;
+                    send_action(
+                        tx,
+                        Action::SubmitSearch {
+                            query: "latency".to_string(),
+                            matcher: SearchMatcherKind::ContainsInsensitive,
+                        },
+                    )?;
                     self.command_count += 1;
                     return Ok(DriverDecision::Continue);
                 }
@@ -207,7 +209,11 @@ impl RuntimeDriver for PerfRuntimeDriver {
     }
 }
 
-fn send_cmd(tx: &UnboundedSender<RuntimeEvent>, cmd: BoundCommand) -> AppResult<()> {
-    tx.send(RuntimeEvent::Action(Action::Command(cmd)))
+fn send_action(tx: &UnboundedSender<RuntimeEvent>, action: Action) -> AppResult<()> {
+    tx.send(RuntimeEvent::Action(action))
         .map_err(|_| AppError::unsupported("runtime event channel closed"))
+}
+
+fn send_cmd(tx: &UnboundedSender<RuntimeEvent>, cmd: BoundCommand) -> AppResult<()> {
+    send_action(tx, Action::Command(cmd))
 }

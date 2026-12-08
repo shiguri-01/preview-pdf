@@ -26,35 +26,26 @@ impl<'a> TextExtractCaches<'a> {
             outline_path_cache: HashMap::new(),
         }
     }
-}
 
-pub(super) fn extract_text_page_with_caches<'a>(
-    page: &'a Page<'a>,
-    caches: &mut TextExtractCaches<'a>,
-) -> TextPage {
-    let mut context = Context::new(
-        page.initial_transform(true).to_kurbo(),
-        page.intersected_crop_box().to_kurbo(),
-        &caches.interpreter_cache,
-        page.xref(),
-        InterpreterSettings::default(),
-    );
-    let (width_pt, height_pt) = page.render_dimensions();
-    let mut device = TextPageExtractDevice {
-        pending_fill_run: None,
-        glyphs: Vec::new(),
-        dropped_glyphs: 0,
-        outline_bbox_cache: &mut caches.outline_bbox_cache,
-        outline_path_cache: &mut caches.outline_path_cache,
-    };
-    interpret_page(page, &mut context, &mut device);
-    device.finish(width_pt, height_pt)
-}
-
-#[cfg(test)]
-pub(super) fn extract_text_page_with_device(page: &Page<'_>) -> TextPage {
-    let mut caches = TextExtractCaches::new();
-    extract_text_page_with_caches(page, &mut caches)
+    pub(super) fn extract_page(&mut self, page: &'a Page<'a>) -> TextPage {
+        let mut context = Context::new(
+            page.initial_transform(true).to_kurbo(),
+            page.intersected_crop_box().to_kurbo(),
+            &self.interpreter_cache,
+            page.xref(),
+            InterpreterSettings::default(),
+        );
+        let (width_pt, height_pt) = page.render_dimensions();
+        let mut device = TextPageExtractDevice {
+            pending_fill_run: None,
+            glyphs: Vec::new(),
+            dropped_glyphs: 0,
+            outline_bbox_cache: &mut self.outline_bbox_cache,
+            outline_path_cache: &mut self.outline_path_cache,
+        };
+        interpret_page(page, &mut context, &mut device);
+        device.finish(width_pt, height_pt)
+    }
 }
 
 struct TextPageExtractDevice<'c> {
@@ -252,7 +243,7 @@ mod tests {
         build_pdf_from_objects, build_pdf_with_raw_streams, plain_text,
     };
 
-    use super::extract_text_page_with_device;
+    use super::TextExtractCaches;
 
     fn extract_stream(stream: &str) -> TextPage {
         extract_pdf(build_pdf_with_raw_streams(&[stream]))
@@ -260,7 +251,7 @@ mod tests {
 
     fn extract_pdf(bytes: Vec<u8>) -> TextPage {
         let pdf = Pdf::new(bytes).expect("fixture PDF should parse");
-        extract_text_page_with_device(&pdf.pages()[0])
+        TextExtractCaches::new().extract_page(&pdf.pages()[0])
     }
 
     #[test]

@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_interpret::util::TransformExt;
 use hayro::hayro_syntax::Pdf;
+use hayro::hayro_syntax::page::Page;
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::vello_cpu::{
     Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit, peniko::ImageAlphaType,
@@ -16,7 +17,7 @@ use kurbo::Affine;
 use crate::error::{AppError, AppResult};
 
 use super::outline::extract_outline_nodes;
-use super::text::{TextExtractCaches, extract_text_page_with_caches};
+use super::text::TextExtractCaches;
 use super::{OutlineNode, RgbaFrame, TextPage};
 
 static NEXT_DOC_EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -36,37 +37,6 @@ pub struct PdfDocument {
     epoch: DocEpoch,
     page_count: NonZeroUsize,
     pdf: Pdf,
-}
-
-pub struct PdfRenderContext<'a> {
-    document: &'a PdfDocument,
-    render_cache: RenderCache<'a>,
-    vello_ctx: Option<RenderContext>,
-    vello_resources: Resources,
-}
-
-pub struct PdfTextExtractContext<'a> {
-    document: &'a PdfDocument,
-    caches: TextExtractCaches<'a>,
-}
-
-impl PdfTextExtractContext<'_> {
-    pub fn extract_text_page(&mut self, page: usize) -> AppResult<TextPage> {
-        self.document
-            .extract_text_page_with_caches(page, &mut self.caches)
-    }
-}
-
-impl PdfRenderContext<'_> {
-    pub fn render_page(&mut self, page: usize, scale: f32) -> AppResult<RgbaFrame> {
-        self.document.render_page_with_cache(
-            page,
-            scale,
-            &self.render_cache,
-            &mut self.vello_ctx,
-            &mut self.vello_resources,
-        )
-    }
 }
 
 impl PdfDocument {
@@ -134,13 +104,15 @@ impl PdfDocument {
         self.page_count.get()
     }
 
-    pub fn page_dimensions(&self, page: usize) -> AppResult<(f32, f32)> {
-        let page_ref = self
-            .pdf
+    fn page(&self, page: usize) -> AppResult<&Page<'_>> {
+        self.pdf
             .pages()
             .get(page)
-            .ok_or(AppError::invalid_argument("page index is out of range"))?;
-        Ok(page_ref.render_dimensions())
+            .ok_or(AppError::invalid_argument("page index is out of range"))
+    }
+
+    pub fn page_dimensions(&self, page: usize) -> AppResult<(f32, f32)> {
+        Ok(self.page(page)?.render_dimensions())
     }
 
     pub fn render_context(&self) -> PdfRenderContext<'_> {
@@ -159,34 +131,37 @@ impl PdfDocument {
         }
     }
 
-    fn render_page_with_cache<'a>(
-        &'a self,
-        page: usize,
-        scale: f32,
-        render_cache: &RenderCache<'a>,
-        vello_ctx: &mut Option<RenderContext>,
-        vello_resources: &mut Resources,
-    ) -> AppResult<RgbaFrame> {
-        if page >= self.page_count() {
-            return Err(AppError::invalid_argument("page index is out of range"));
-        }
+    #[cfg(test)]
+    pub fn extract_text_page(&self, page: usize) -> AppResult<TextPage> {
+        self.text_extract_context().extract_text_page(page)
+    }
+
+    pub fn extract_outline(&self) -> AppResult<Vec<OutlineNode>> {
+        extract_outline_nodes(&self.pdf)
+    }
+}
+
+pub struct PdfRenderContext<'a> {
+    document: &'a PdfDocument,
+    render_cache: RenderCache<'a>,
+    vello_ctx: Option<RenderContext>,
+    vello_resources: Resources,
+}
+
+impl PdfRenderContext<'_> {
+    pub fn render_page(&mut self, page: usize, scale: f32) -> AppResult<RgbaFrame> {
         if !scale.is_finite() || scale <= 0.0 {
             return Err(AppError::invalid_argument(
                 "scale must be a positive finite value",
             ));
         }
 
-        let page_ref = self
-            .pdf
-            .pages()
-            .get(page)
-            .ok_or(AppError::invalid_argument("page index is out of range"))?;
-
+        let page_ref = self.document.page(page)?;
         let dims = page_ref.render_dimensions();
         let effective_scale = super::clamp_scale_to_pixel_budget(scale, dims);
         let width = ((dims.0 * effective_scale) as u16).max(1);
         let height = ((dims.1 * effective_scale) as u16).max(1);
-        let ctx = match vello_ctx {
+        let ctx = match &mut self.vello_ctx {
             Some(ctx) => {
                 if (ctx.width(), ctx.height()) == (width, height) {
                     ctx.reset();
@@ -195,7 +170,7 @@ impl PdfDocument {
                 }
                 ctx
             }
-            None => vello_ctx.insert(RenderContext::new(width, height)),
+            None => self.vello_ctx.insert(RenderContext::new(width, height)),
         };
 
         let transform =
@@ -205,7 +180,7 @@ impl PdfDocument {
         let interpreter_settings = InterpreterSettings::default();
         render_into(
             page_ref,
-            render_cache,
+            &self.render_cache,
             &interpreter_settings,
             &render_settings,
             ctx,
@@ -216,7 +191,7 @@ impl PdfDocument {
         let mut pixmap = Pixmap::new(ctx.width(), ctx.height());
         ctx.render_with(
             &mut pixmap,
-            vello_resources,
+            &mut self.vello_resources,
             RasterizerSettings {
                 target_init: TargetInit::Clear(WHITE),
                 ..Default::default()
@@ -229,27 +204,17 @@ impl PdfDocument {
             pixels: pixel_buffer_from_pixmap(pixmap),
         })
     }
+}
 
-    #[cfg(test)]
-    pub fn extract_text_page(&self, page: usize) -> AppResult<TextPage> {
-        self.text_extract_context().extract_text_page(page)
-    }
+pub struct PdfTextExtractContext<'a> {
+    document: &'a PdfDocument,
+    caches: TextExtractCaches<'a>,
+}
 
-    fn extract_text_page_with_caches<'a>(
-        &'a self,
-        page: usize,
-        caches: &mut TextExtractCaches<'a>,
-    ) -> AppResult<TextPage> {
-        let page_ref = self
-            .pdf
-            .pages()
-            .get(page)
-            .ok_or(AppError::invalid_argument("page index is out of range"))?;
-        Ok(extract_text_page_with_caches(page_ref, caches))
-    }
-
-    pub fn extract_outline(&self) -> AppResult<Vec<OutlineNode>> {
-        extract_outline_nodes(&self.pdf)
+impl PdfTextExtractContext<'_> {
+    pub fn extract_text_page(&mut self, page: usize) -> AppResult<TextPage> {
+        let page_ref = self.document.page(page)?;
+        Ok(self.caches.extract_page(page_ref))
     }
 }
 

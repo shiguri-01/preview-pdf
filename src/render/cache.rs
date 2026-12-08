@@ -114,25 +114,37 @@ impl L2EncodeCache {
         protected: &[SlotEncodeKey],
     ) {
         let cost = slot.cost_bytes.max(1);
-        let effective_protected = if self.inner.can_admit_protected(&key, cost, true, protected) {
-            protected
-        } else {
-            &[]
-        };
-        let _ =
-            self.inner
-                .insert_protected(key, L2Entry::Ready(slot), cost, true, effective_protected);
+        self.insert_with_fallback(key, L2Entry::Ready(slot), cost, true, protected);
     }
 
     pub fn insert_failed(&mut self, key: SlotEncodeKey, protected: &[SlotEncodeKey]) {
-        let effective_protected = if self.inner.can_admit_protected(&key, 64, false, protected) {
-            protected
-        } else {
-            &[]
-        };
-        let _ = self
-            .inner
-            .insert_protected(key, L2Entry::Failed, 64, false, effective_protected);
+        self.insert_with_fallback(key, L2Entry::Failed, 64, false, protected);
+    }
+
+    fn insert_with_fallback(
+        &mut self,
+        key: SlotEncodeKey,
+        entry: L2Entry,
+        cost: usize,
+        allow_single_oversize: bool,
+        protected: &[SlotEncodeKey],
+    ) {
+        let effective_protected =
+            if self
+                .inner
+                .can_admit_protected(&key, cost, allow_single_oversize, protected)
+            {
+                protected
+            } else {
+                &[]
+            };
+        let _ = self.inner.insert_protected(
+            key,
+            entry,
+            cost,
+            allow_single_oversize,
+            effective_protected,
+        );
     }
 
     pub fn remove_epoch(&mut self, epoch: DocEpoch) {
@@ -149,7 +161,6 @@ mod tests {
     use image::{DynamicImage, RgbaImage};
     use ratatui::layout::{Rect, Size};
     use ratatui_image::Resize;
-    use ratatui_image::picker::ProtocolType;
 
     use crate::pdf::DocEpoch;
     use crate::render::scene::{CropRect, RenderQuality};
@@ -159,8 +170,7 @@ mod tests {
     use super::{L2_MEMORY_BUDGET_BYTES, L2EncodeCache, L2Entry, SlotEncodeKey};
 
     fn dummy_slot(cost_bytes: usize) -> EncodedSlot {
-        let picker = GraphicsContext::headless_for_protocol(ProtocolType::Halfblocks)
-            .picker_for_quality(false);
+        let picker = GraphicsContext::headless_halfblocks().picker_for_quality(false);
         let protocol = picker
             .new_protocol(
                 DynamicImage::ImageRgba8(RgbaImage::new(1, 1)),

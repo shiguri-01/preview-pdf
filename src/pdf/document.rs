@@ -48,7 +48,7 @@ impl PdfDocument {
             Ok(meta) => meta,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 return Err(AppError::io_with_context(
-                    std::io::Error::new(std::io::ErrorKind::NotFound, "missing file"),
+                    err,
                     format!("pdf file not found: {}", path.display()),
                 ));
             }

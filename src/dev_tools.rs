@@ -11,7 +11,9 @@ use crate::config::AppConfig;
 use crate::error::{AppError, AppResult};
 use crate::pdf::PdfDocument;
 use crate::perf::{PerfProtocol, PerfScenarioId, PerfSuiteConfig, run_suite, write_report};
-use crate::runtime::{HeadlessConfig, HeadlessFrameSnapshot, HeadlessStep, run_headless};
+use crate::runtime::{
+    HeadlessConfig, HeadlessFrameSnapshot, HeadlessStep, block_on_current_thread, run_headless,
+};
 use crate::viewer::NoticeLevel;
 
 pub(crate) fn try_run() -> Option<i32> {
@@ -74,12 +76,7 @@ fn run_tui_dump(cli: TuiDumpCli) -> AppResult<()> {
         ..HeadlessConfig::default()
     };
 
-    let report = crate::runtime::block_on_current_thread(run_headless(
-        doc,
-        AppConfig::default(),
-        config,
-        steps,
-    ))??;
+    let report = block_on_current_thread(run_headless(doc, AppConfig::default(), config, steps))?;
     let mut stdout = io::stdout().lock();
     if cli.each_step {
         for (index, frame) in report.frames.iter().enumerate() {
@@ -212,8 +209,7 @@ fn run_perf(args: PerfCli) -> i32 {
         }
     };
 
-    match crate::runtime::block_on_current_thread(run_suite(config))
-        .and_then(|res| res)
+    match block_on_current_thread(run_suite(config))
         .and_then(|report| write_report(&report, args.out.as_deref()))
     {
         Ok(()) => 0,

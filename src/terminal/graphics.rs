@@ -504,6 +504,13 @@ fn explicit_protocol_type(protocol: GraphicsProtocol) -> Option<ProtocolType> {
     }
 }
 
+fn picker_with_cell_size(cell_px: (u16, u16), protocol_type: ProtocolType) -> Picker {
+    #[allow(deprecated)]
+    let mut picker = Picker::from_fontsize(cell_px.into());
+    picker.set_protocol_type(protocol_type);
+    picker
+}
+
 fn resolve_picker(requested: Option<GraphicsProtocol>) -> Picker {
     let window_cell_px = cell_size_from_window_size();
     let mut picker = match requested.and_then(explicit_protocol_type) {
@@ -511,10 +518,7 @@ fn resolve_picker(requested: Option<GraphicsProtocol>) -> Picker {
         Some(ProtocolType::Halfblocks) => Picker::halfblocks(),
         Some(protocol_type) => {
             if let Some(cell_px) = window_cell_px {
-                #[allow(deprecated)]
-                let mut rebuilt = Picker::from_fontsize(cell_px.into());
-                rebuilt.set_protocol_type(protocol_type);
-                return rebuilt;
+                return picker_with_cell_size(cell_px, protocol_type);
             }
             let mut queried = query_stdio_picker(vec![ProtocolType::Kitty, ProtocolType::Sixel]);
             queried.set_protocol_type(protocol_type);
@@ -528,10 +532,7 @@ fn resolve_picker(requested: Option<GraphicsProtocol>) -> Picker {
     if let Some(cell_px) = resolved
         && cell_px != current_font
     {
-        #[allow(deprecated)]
-        let mut rebuilt = Picker::from_fontsize(cell_px.into());
-        rebuilt.set_protocol_type(protocol_type);
-        picker = rebuilt;
+        picker = picker_with_cell_size(cell_px, protocol_type);
     }
     picker
 }

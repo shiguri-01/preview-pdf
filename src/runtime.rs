@@ -143,21 +143,37 @@ impl RuntimeDriver for InteractiveDriver {
     }
 }
 
-pub fn block_on_current_thread<F: std::future::Future>(future: F) -> AppResult<F::Output> {
+pub(crate) fn block_on_current_thread<T, F>(future: F) -> AppResult<T>
+where
+    F: std::future::Future<Output = AppResult<T>>,
+{
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
         .map_err(|source| AppError::io_with_context(source, "initializing async runtime"))?;
-    Ok(rt.block_on(future))
+    rt.block_on(future)
 }
 
-pub async fn run_interactive(
-    doc: Arc<PdfDocument>,
-    config: AppConfig,
-    terminal: InteractiveTerminal,
-    graphics: GraphicsContext,
-) -> AppResult<()> {
-    run_with_surface(
+pub fn run_interactive(pdf_path: &Path, config: AppConfig) -> AppResult<()> {
+    let open_path = pdf_path.to_path_buf();
+    let doc_handle = std::thread::Builder::new()
+        .name("pvf-open".to_string())
+        .spawn(move || PdfDocument::open(&open_path).map(Arc::new))
+        .ok();
+
+    let terminal = InteractiveTerminal::enter().map_err(|source| {
+        AppError::io_with_context(source, "entering interactive terminal session")
+    })?;
+    let graphics = GraphicsContext::probe_interactive(config.graphics_protocol);
+
+    let doc = match doc_handle {
+        Some(handle) => handle
+            .join()
+            .map_err(|_| AppError::unsupported("PDF loader thread panicked"))??,
+        None => Arc::new(PdfDocument::open(pdf_path)?),
+    };
+
+    block_on_current_thread(run_with_surface(
         doc,
         config,
         terminal,
@@ -165,8 +181,7 @@ pub async fn run_interactive(
         true,
         false,
         InteractiveDriver,
-    )
-    .await
+    ))
 }
 
 #[cfg(any(test, feature = "dev-tools"))]

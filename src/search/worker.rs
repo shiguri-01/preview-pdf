@@ -53,24 +53,22 @@ impl SearchWorker {
     }
 
     fn ensure_started(&mut self) -> &Sender<WorkerRequest> {
-        if self.running.is_none() {
+        let sink = &self.sink;
+        let active_job_id = &self.active_job_id;
+        let running = self.running.get_or_insert_with(|| {
             let (request_tx, request_rx) = mpsc::channel();
-            let sink = Arc::clone(&self.sink);
-            let job_counter = Arc::clone(&self.active_job_id);
+            let sink = Arc::clone(sink);
+            let job_counter = Arc::clone(active_job_id);
             let thread = thread::Builder::new()
                 .name("pvf-search".to_string())
                 .spawn(move || worker_main(request_rx, sink, job_counter))
                 .expect("search worker thread should spawn");
-            self.running = Some(RunningSearchWorker {
+            RunningSearchWorker {
                 request_tx,
                 thread: Some(thread),
-            });
-        }
-        &self
-            .running
-            .as_ref()
-            .expect("search worker should be running")
-            .request_tx
+            }
+        });
+        &running.request_tx
     }
 
     pub fn submit(

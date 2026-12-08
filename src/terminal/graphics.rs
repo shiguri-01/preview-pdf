@@ -1,10 +1,9 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::env;
-use std::io::{self, IsTerminal, Read, Write};
-use std::sync::{Arc, mpsc};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::io::{self, IsTerminal};
+use std::sync::Arc;
+use std::time::Duration;
 
 use crossterm::terminal;
 use fast_image_resize as fr;
@@ -13,7 +12,7 @@ use ratatui::Frame;
 use ratatui::buffer::CellDiffOption;
 use ratatui::layout::{Rect, Size};
 use ratatui::widgets::Clear;
-use ratatui_image::picker::cap_parser::{Parser, QueryStdioOptions, Response};
+use ratatui_image::picker::cap_parser::QueryStdioOptions;
 use ratatui_image::picker::{Capability, Picker, ProtocolType};
 use ratatui_image::protocol::Protocol;
 use ratatui_image::protocol::halfblocks::{HalfBlock, Halfblocks};
@@ -453,17 +452,6 @@ fn resize_rgba_to(frame: RgbaPixels<'_>, dst_w: u32, dst_h: u32) -> AppResult<(u
     Ok((dst_w, dst_h, dst.into_vec()))
 }
 
-fn query_picker(
-    blacklist_protocols: Vec<ProtocolType>,
-    window_cell_px: Option<(u16, u16)>,
-) -> Picker {
-    if io::stdin().is_terminal() {
-        query_stdio_picker(blacklist_protocols)
-    } else {
-        query_tty_picker(blacklist_protocols, window_cell_px)
-    }
-}
-
 fn query_stdio_picker(blacklist_protocols: Vec<ProtocolType>) -> Picker {
     let options = QueryStdioOptions {
         timeout: STDIO_PROBE_TIMEOUT,
@@ -473,167 +461,46 @@ fn query_stdio_picker(blacklist_protocols: Vec<ProtocolType>) -> Picker {
     Picker::from_query_stdio_with_options(options).unwrap_or_else(|_| Picker::halfblocks())
 }
 
-enum TtyProbeMessage {
-    Busy,
-    Done(Vec<Response>),
-}
-
-fn open_controlling_tty() -> io::Result<std::fs::File> {
-    #[cfg(unix)]
-    {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("/dev/tty")
-    }
-    #[cfg(windows)]
-    {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("CONIN$")
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "controlling TTY probing is unsupported on this platform",
-        ))
-    }
-}
-
-fn read_tty_probe_responses(
-    mut reader: impl Read,
-    mut on_chunk: impl FnMut() -> bool,
-) -> Vec<Response> {
-    let mut parser = Parser::new();
-    let mut responses = Vec::new();
-    let mut buf = [0_u8; 64];
-    'read_loop: loop {
-        match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(read) => {
-                if !on_chunk() {
-                    return Vec::new();
-                }
-                for &byte in &buf[..read] {
-                    let more = parser.push(char::from(byte));
-                    if more.iter().any(|resp| matches!(resp, Response::Status)) {
-                        responses.extend(
-                            more.into_iter()
-                                .filter(|resp| !matches!(resp, Response::Status)),
-                        );
-                        break 'read_loop;
-                    }
-                    responses.extend(more);
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
-    }
-    responses
-}
-
-fn query_tty_picker(
-    blacklist_protocols: Vec<ProtocolType>,
-    window_cell_px: Option<(u16, u16)>,
-) -> Picker {
-    let fallback_cell_px = window_cell_px.unwrap_or((10, 20));
-    #[allow(deprecated)]
-    let mut picker = Picker::from_fontsize(fallback_cell_px.into());
+fn non_tty_stdin_picker(window_cell_px: Option<(u16, u16)>) -> Picker {
+    // Never probe stdio or spawn a blocking TTY reader when stdin is redirected:
+    // ratatui-image's stdio probe reads from stdin, and a detached TTY reader
+    // would race with crossterm's EventStream on timeout.
     if !io::stdout().is_terminal() {
-        return picker;
+        return Picker::halfblocks();
     }
-
-    // Open the controlling TTY before writing query sequences so non-TTY runs never leak escapes.
-    let Ok(tty_file) = open_controlling_tty() else {
-        return picker;
+    let Some(cell_px) = window_cell_px else {
+        return Picker::halfblocks();
     };
-
-    let is_tmux = env::var("TERM").is_ok_and(|term| term.starts_with("tmux"))
-        || env::var("TERM_PROGRAM").is_ok_and(|term_program| term_program == "tmux");
-    let is_wezterm = env::var("WEZTERM_EXECUTABLE").is_ok_and(|s| !s.is_empty());
-    let is_konsole = env::var("KONSOLE_VERSION").is_ok_and(|s| !s.is_empty());
-    let effective_blacklist = if is_wezterm || is_konsole {
-        vec![ProtocolType::Kitty, ProtocolType::Sixel]
-    } else {
-        blacklist_protocols
-    };
-
-    let query = Parser::query(
-        is_tmux,
-        QueryStdioOptions {
-            timeout: STDIO_PROBE_TIMEOUT,
-            blacklist_protocols: effective_blacklist,
-            ..QueryStdioOptions::default()
-        },
-    );
-
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let mut stdout = io::stdout();
-        if stdout.write_all(query.as_bytes()).is_err() || stdout.flush().is_err() {
-            return;
-        }
-        let responses =
-            read_tty_probe_responses(tty_file, || tx.send(TtyProbeMessage::Busy).is_ok());
-        let _ = tx.send(TtyProbeMessage::Done(responses));
-    });
-
-    let deadline = Instant::now() + STDIO_PROBE_TIMEOUT;
-    let responses = loop {
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return picker;
-        };
-        if remaining.is_zero() {
-            return picker;
-        }
-        match rx.recv_timeout(remaining) {
-            Ok(TtyProbeMessage::Busy) => continue,
-            Ok(TtyProbeMessage::Done(responses)) => break responses,
-            Err(_) => return picker,
-        }
-    };
-
-    let (probed_proto, probed_cell_px) = interpret_tty_probe_responses(&responses);
-    if window_cell_px.is_none()
-        && let Some(cell_px) = probed_cell_px
-        && cell_px != fallback_cell_px
+    #[allow(deprecated)]
+    let mut picker = Picker::from_fontsize(cell_px.into());
+    if picker.protocol_type() == ProtocolType::Halfblocks
+        && let Some(protocol) = kitty_protocol_from_env()
     {
-        #[allow(deprecated)]
-        {
-            picker = Picker::from_fontsize(cell_px.into());
-        }
-    }
-    if let Some(proto) = probed_proto {
-        picker.set_protocol_type(proto);
+        picker.set_protocol_type(protocol);
     }
     picker
 }
 
-fn interpret_tty_probe_responses(
-    responses: &[Response],
-) -> (Option<ProtocolType>, Option<(u16, u16)>) {
-    let mut proto = None;
-    let mut cell_px = None;
-    for response in responses {
-        match response {
-            Response::Kitty => {
-                proto = Some(ProtocolType::Kitty);
-            }
-            Response::Sixel => {
-                if proto.is_none() {
-                    proto = Some(ProtocolType::Sixel);
-                }
-            }
-            Response::CellSize(Some((w, h))) if *w > 0 && *h > 0 => {
-                cell_px = Some((*w, *h));
-            }
-            _ => {}
-        }
+fn kitty_protocol_from_env() -> Option<ProtocolType> {
+    kitty_protocol_from_env_vars(
+        env::var("TERM").ok().as_deref(),
+        env::var("TERM_PROGRAM").ok().as_deref(),
+    )
+}
+
+fn kitty_protocol_from_env_vars(
+    term: Option<&str>,
+    term_program: Option<&str>,
+) -> Option<ProtocolType> {
+    if term.is_some_and(|t| t.starts_with("tmux")) || term_program == Some("tmux") {
+        return None;
     }
-    (proto, cell_px)
+    if matches!(term, Some("xterm-kitty" | "xterm-ghostty"))
+        || matches!(term_program, Some("kitty" | "ghostty"))
+    {
+        return Some(ProtocolType::Kitty);
+    }
+    None
 }
 
 fn explicit_protocol_type(protocol: GraphicsProtocol) -> Option<ProtocolType> {
@@ -655,17 +522,25 @@ fn picker_with_cell_size(cell_px: (u16, u16), protocol_type: ProtocolType) -> Pi
 
 fn resolve_picker(requested: Option<GraphicsProtocol>) -> Picker {
     let window_cell_px = cell_size_from_window_size();
+    let stdin_is_tty = io::stdin().is_terminal();
     let mut picker = match requested.and_then(explicit_protocol_type) {
-        None => query_picker(Vec::new(), window_cell_px),
+        None => {
+            if stdin_is_tty {
+                query_stdio_picker(Vec::new())
+            } else {
+                non_tty_stdin_picker(window_cell_px)
+            }
+        }
         Some(ProtocolType::Halfblocks) => Picker::halfblocks(),
         Some(protocol_type) => {
             if let Some(cell_px) = window_cell_px {
                 return picker_with_cell_size(cell_px, protocol_type);
             }
-            let mut queried = query_picker(
-                vec![ProtocolType::Kitty, ProtocolType::Sixel],
-                window_cell_px,
-            );
+            let mut queried = if stdin_is_tty {
+                query_stdio_picker(vec![ProtocolType::Kitty, ProtocolType::Sixel])
+            } else {
+                Picker::halfblocks()
+            };
             queried.set_protocol_type(protocol_type);
             queried
         }
@@ -702,47 +577,44 @@ fn cell_size_from_caps(picker: &Picker) -> Option<(u16, u16)> {
 #[cfg(test)]
 mod tests {
     use ratatui_image::picker::ProtocolType;
-    use ratatui_image::picker::cap_parser::Response;
 
-    use super::{interpret_tty_probe_responses, read_tty_probe_responses};
+    use super::{kitty_protocol_from_env_vars, non_tty_stdin_picker};
 
     #[test]
-    fn read_tty_probe_responses_parses_stream_and_stops_at_status() {
-        let stream = b"\x1b_Gi=31;OK\x1b\\\x1b[?62;4c\x1b[6;18;9t\x1b[0n\x1b[6;99;99t";
-        let responses = read_tty_probe_responses(&stream[..], || true);
-        assert_eq!(
-            interpret_tty_probe_responses(&responses),
-            (Some(ProtocolType::Kitty), Some((9, 18)))
-        );
-
-        assert!(read_tty_probe_responses(&b""[..], || true).is_empty());
+    fn non_tty_stdin_picker_falls_back_to_halfblocks_without_cell_size() {
+        let picker = non_tty_stdin_picker(None);
+        assert_eq!(picker.protocol_type(), ProtocolType::Halfblocks);
     }
 
     #[test]
-    fn interpret_tty_probe_responses_prefers_kitty_and_ignores_invalid_cell_sizes() {
-        assert_eq!(interpret_tty_probe_responses(&[]), (None, None));
-
+    fn kitty_protocol_from_env_vars_detects_kitty_and_ghostty_outside_tmux() {
         assert_eq!(
-            interpret_tty_probe_responses(&[
-                Response::Sixel,
-                Response::CellSize(Some((9, 18))),
-                Response::Kitty,
-                Response::Status,
-            ]),
-            (Some(ProtocolType::Kitty), Some((9, 18)))
+            kitty_protocol_from_env_vars(Some("xterm-kitty"), None),
+            Some(ProtocolType::Kitty)
         );
-
         assert_eq!(
-            interpret_tty_probe_responses(&[Response::Sixel, Response::CellSize(Some((8, 16))),]),
-            (Some(ProtocolType::Sixel), Some((8, 16)))
+            kitty_protocol_from_env_vars(Some("xterm-ghostty"), None),
+            Some(ProtocolType::Kitty)
         );
-
         assert_eq!(
-            interpret_tty_probe_responses(&[
-                Response::CellSize(Some((0, 16))),
-                Response::CellSize(None),
-            ]),
-            (None, None)
+            kitty_protocol_from_env_vars(Some("xterm-256color"), Some("kitty")),
+            Some(ProtocolType::Kitty)
+        );
+        assert_eq!(
+            kitty_protocol_from_env_vars(Some("xterm-256color"), Some("ghostty")),
+            Some(ProtocolType::Kitty)
+        );
+        assert_eq!(
+            kitty_protocol_from_env_vars(Some("tmux-256color"), Some("kitty")),
+            None
+        );
+        assert_eq!(
+            kitty_protocol_from_env_vars(Some("xterm-kitty"), Some("tmux")),
+            None
+        );
+        assert_eq!(
+            kitty_protocol_from_env_vars(Some("xterm-256color"), Some("Apple_Terminal")),
+            None
         );
     }
 }

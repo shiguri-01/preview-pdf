@@ -221,3 +221,37 @@ fn missing_config_with_stdin_is_rejected_cleanly() {
         "expected missing-config diagnostic on stderr, got:\n{stderr}"
     );
 }
+
+#[cfg(feature = "dev-tools")]
+#[test]
+fn tui_dump_reads_piped_pdf_from_stdin_and_renders_status() {
+    let output = run_pvf_with_stdin(
+        &[
+            "tui-dump",
+            "--pdf",
+            "-",
+            "--keys",
+            ":reload<enter>",
+            "--each-step",
+        ],
+        &minimal_pdf_bytes(),
+    );
+    assert!(
+        output.status.success(),
+        "expected tui-dump --pdf - to succeed, stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("p.1/1 | zoom 1.00x | <stdin>"),
+        "expected <stdin> status line in stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("image=true"),
+        "expected rendered image flag in stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("notice: cannot reload a document read from stdin"),
+        "expected stdin reload warning in stdout:\n{stdout}"
+    );
+}

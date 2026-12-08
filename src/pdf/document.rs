@@ -148,11 +148,6 @@ impl PdfDocument {
         Self::parse_bytes(DocumentOrigin::Stdin, Arc::new(bytes))
     }
 
-    #[cfg(test)]
-    pub(crate) fn from_stdin_bytes(bytes: Arc<Vec<u8>>) -> AppResult<Self> {
-        Self::parse_bytes(DocumentOrigin::Stdin, bytes)
-    }
-
     fn parse_bytes(origin: DocumentOrigin, bytes: Arc<Vec<u8>>) -> AppResult<Self> {
         if !bytes.as_slice().starts_with(b"%PDF-") {
             return Err(AppError::invalid_argument(

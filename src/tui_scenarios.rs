@@ -861,12 +861,8 @@ async fn pending_key_sequence_clears_from_status_on_timeout_unbound_and_noop() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stdin_document_renders_status_navigates_and_rejects_reload_cleanly() {
-    let bytes = Arc::new(build_pdf(&["Page One alpha", "Page Two needle"]));
-    let doc = Arc::new(PdfDocument::from_stdin_bytes(bytes).expect("stdin pdf should parse"));
-    let config = AppConfig {
-        watch_enabled: true,
-        ..AppConfig::default()
-    };
+    let bytes = build_pdf(&["Page One alpha", "Page Two needle"]);
+    let doc = Arc::new(PdfDocument::from_stdin(bytes.as_slice()).expect("stdin pdf should parse"));
     let steps = vec![
         HeadlessStep::snapshot("initial"),
         HeadlessStep::keys("j").expect("j"),
@@ -877,9 +873,7 @@ async fn stdin_document_renders_status_navigates_and_rejects_reload_cleanly() {
         HeadlessStep::snapshot("after-k"),
     ];
 
-    let report = run_headless(doc, config, HeadlessConfig::default(), steps)
-        .await
-        .expect("stdin headless scenario should succeed");
+    let report = run_scenario(doc, HeadlessConfig::default(), steps).await;
 
     let initial = snapshot(&report, "initial");
     assert!(initial.viewer_has_image);

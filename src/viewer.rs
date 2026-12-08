@@ -780,7 +780,14 @@ impl Viewer {
                 self.open_palette(PaletteKind::Outline, PaletteOpenOptions::default(), keymap)?;
                 Ok((ViewerEffects::REDRAW, None))
             }
-            BoundCommand::ReloadDocument => Ok((ViewerEffects::RELOAD, None)),
+            BoundCommand::ReloadDocument => {
+                if self.doc.path().is_none() {
+                    return Err(AppError::unsupported(
+                        "cannot reload a document read from stdin",
+                    ));
+                }
+                Ok((ViewerEffects::RELOAD, None))
+            }
             BoundCommand::Quit => Ok((ViewerEffects::QUIT, None)),
         }
     }

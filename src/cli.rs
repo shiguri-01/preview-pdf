@@ -6,13 +6,31 @@ use crate::config::{
     ConfigSource, GraphicsProtocol, PartialConfig, PartialRenderConfig, PartialViewConfig,
     PartialWatchConfig,
 };
+use crate::error::{AppError, AppResult};
+use crate::pdf::{InputSource, PdfDocument};
 use crate::viewport::LayoutMode;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CliOptions {
-    pub pdf_path: PathBuf,
+    pub input: InputSource,
     pub config: ConfigSource,
     pub overrides: PartialConfig,
+}
+
+impl CliOptions {
+    pub fn validate(&self, stdin_is_terminal: bool) -> AppResult<()> {
+        match &self.input {
+            InputSource::File(path) => PdfDocument::validate_path(path),
+            InputSource::Stdin => {
+                if self.overrides.watch.enabled == Some(true) {
+                    return Err(AppError::invalid_argument(
+                        "--watch cannot be used when reading from stdin",
+                    ));
+                }
+                PdfDocument::validate_stdin_is_piped(stdin_is_terminal)
+            }
+        }
+    }
 }
 
 #[derive(Debug, Parser)]
@@ -61,7 +79,7 @@ struct Cli {
         help = "Set the terminal graphics protocol"
     )]
     graphics_protocol: Option<GraphicsProtocol>,
-    #[arg(value_name = "FILE")]
+    #[arg(value_name = "FILE", help = "PDF file path, or '-' to read from stdin")]
     pdf_path: PathBuf,
 }
 
@@ -78,8 +96,10 @@ fn parse_cli(cli: Cli) -> CliOptions {
         ConfigSource::Default
     };
 
+    let input = InputSource::from_arg(cli.pdf_path);
+
     CliOptions {
-        pdf_path: cli.pdf_path,
+        input,
         config,
         overrides: PartialConfig {
             render: PartialRenderConfig {
@@ -112,6 +132,8 @@ mod tests {
     use clap::{Parser, error::ErrorKind};
 
     use crate::config::{ConfigSource, GraphicsProtocol};
+    use crate::error::AppError;
+    use crate::pdf::InputSource;
     use crate::viewport::LayoutMode;
 
     use super::{Cli, parse_cli};
@@ -133,7 +155,7 @@ mod tests {
         ])
         .expect("valid flags should parse");
         let opts = parse_cli(cli);
-        assert_eq!(opts.pdf_path, PathBuf::from("sample.pdf"));
+        assert_eq!(opts.input, InputSource::File(PathBuf::from("sample.pdf")));
         assert_eq!(opts.config, ConfigSource::Default);
         assert_eq!(opts.overrides.watch.enabled, Some(true));
         assert_eq!(opts.overrides.view.initial_page, Some(10));
@@ -152,5 +174,42 @@ mod tests {
                 .is_err()
         );
         assert!(Cli::try_parse_from(["pvf", "--watch", "--no-watch", "sample.pdf"]).is_err());
+    }
+
+    #[test]
+    fn parse_cli_handles_stdin_dash_literal_path_and_watch_rejection() {
+        for argv in [&["pvf", "-"][..], &["pvf", "--", "-"][..]] {
+            let cli = Cli::try_parse_from(argv).expect("stdin dash should parse");
+            let opts = parse_cli(cli);
+            assert_eq!(opts.input, InputSource::Stdin);
+            assert!(opts.validate(false).is_ok());
+            assert!(matches!(
+                opts.validate(true),
+                Err(AppError::InvalidArgument(msg)) if msg.contains("pipe a PDF into stdin")
+            ));
+        }
+
+        let dot_slash_dash = Cli::try_parse_from(["pvf", "./-"]).expect("./- should parse as file");
+        assert_eq!(
+            parse_cli(dot_slash_dash).input,
+            InputSource::File(PathBuf::from("./-"))
+        );
+
+        let watch_stdin =
+            parse_cli(Cli::try_parse_from(["pvf", "-w", "-"]).expect("-w - should parse"));
+        let err = watch_stdin
+            .validate(false)
+            .expect_err("explicit watch with stdin must be rejected");
+        assert!(matches!(
+            err,
+            AppError::InvalidArgument(msg) if msg.contains("--watch") && msg.contains("stdin")
+        ));
+
+        let no_watch_stdin = parse_cli(
+            Cli::try_parse_from(["pvf", "--no-watch", "-"]).expect("--no-watch - should parse"),
+        );
+        assert_eq!(no_watch_stdin.input, InputSource::Stdin);
+        assert_eq!(no_watch_stdin.overrides.watch.enabled, Some(false));
+        assert!(no_watch_stdin.validate(false).is_ok());
     }
 }

@@ -5,7 +5,7 @@ mod outline;
 pub(crate) mod test_support;
 mod text;
 
-pub use document::{DocEpoch, PdfDocument};
+pub use document::{DocEpoch, InputSource, PdfDocument};
 
 pub const MAX_RENDER_PIXELS: f32 = 16_000_000.0;
 

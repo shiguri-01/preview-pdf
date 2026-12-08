@@ -9,7 +9,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::config::AppConfig;
 use crate::error::{AppError, AppResult};
-use crate::pdf::PdfDocument;
+use crate::pdf::{InputSource, PdfDocument};
 use crate::perf::{PerfProtocol, PerfScenarioId, PerfSuiteConfig, run_suite, write_report};
 use crate::runtime::{
     HeadlessConfig, HeadlessFrameSnapshot, HeadlessStep, block_on_current_thread, run_headless,
@@ -50,7 +50,7 @@ pub(crate) fn try_run() -> Option<i32> {
     about = "Run pvf headlessly and dump rendered terminal frames"
 )]
 struct TuiDumpCli {
-    #[arg(long, value_name = "PATH", help = "PDF file to open")]
+    #[arg(long, value_name = "PATH", help = "PDF file to open, or '-' for stdin")]
     pdf: PathBuf,
     #[arg(long, default_value_t = HeadlessConfig::default().width, help = "Terminal width in columns")]
     width: u16,
@@ -68,7 +68,10 @@ struct TuiDumpCli {
 
 fn run_tui_dump(cli: TuiDumpCli) -> AppResult<()> {
     let steps = parse_cli_steps(cli.keys.as_deref())?;
-    let doc = Arc::new(PdfDocument::open(&cli.pdf)?);
+    let doc = Arc::new(match InputSource::from_arg(cli.pdf) {
+        InputSource::File(path) => PdfDocument::open(&path)?,
+        InputSource::Stdin => PdfDocument::open_stdin()?,
+    });
     let config = HeadlessConfig {
         width: cli.width,
         height: cli.height,

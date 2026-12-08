@@ -1,3 +1,4 @@
+use std::io::{IsTerminal, Read};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,7 +21,25 @@ use super::outline::extract_outline_nodes;
 use super::text::TextExtractCaches;
 use super::{OutlineNode, RgbaFrame, TextPage};
 
+const STDIN_DISPLAY_NAME: &str = "<stdin>";
+
 static NEXT_DOC_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputSource {
+    File(PathBuf),
+    Stdin,
+}
+
+impl InputSource {
+    pub fn from_arg(path: PathBuf) -> Self {
+        if path.as_os_str() == "-" {
+            Self::Stdin
+        } else {
+            Self::File(path)
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DocEpoch(pub u64);
@@ -31,9 +50,38 @@ impl DocEpoch {
     }
 }
 
+enum DocumentOrigin {
+    File { path: PathBuf, file_name: String },
+    Stdin,
+}
+
+impl DocumentOrigin {
+    fn file(path: PathBuf) -> Self {
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| path.display().to_string());
+        Self::File { path, file_name }
+    }
+
+    fn path(&self) -> Option<&Path> {
+        match self {
+            Self::File { path, .. } => Some(path.as_path()),
+            Self::Stdin => None,
+        }
+    }
+
+    fn file_name(&self) -> &str {
+        match self {
+            Self::File { file_name, .. } => file_name,
+            Self::Stdin => STDIN_DISPLAY_NAME,
+        }
+    }
+}
+
 pub struct PdfDocument {
-    path: PathBuf,
-    file_name: String,
+    origin: DocumentOrigin,
     epoch: DocEpoch,
     page_count: NonZeroUsize,
     pdf: Pdf,
@@ -62,6 +110,15 @@ impl PdfDocument {
         Ok(())
     }
 
+    pub fn validate_stdin_is_piped(stdin_is_terminal: bool) -> AppResult<()> {
+        if stdin_is_terminal {
+            return Err(AppError::invalid_argument(
+                "cannot read PDF from a terminal; pipe a PDF into stdin",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn open(path: impl AsRef<Path>) -> AppResult<Self> {
         let path = path.as_ref();
         Self::validate_path(path)?;
@@ -70,7 +127,33 @@ impl PdfDocument {
         Self::from_bytes(path.to_path_buf(), bytes)
     }
 
+    pub fn open_stdin() -> AppResult<Self> {
+        let stdin = std::io::stdin();
+        Self::validate_stdin_is_piped(stdin.is_terminal())?;
+        Self::from_stdin(stdin.lock())
+    }
+
     pub(crate) fn from_bytes(path: PathBuf, bytes: Arc<Vec<u8>>) -> AppResult<Self> {
+        Self::parse_bytes(DocumentOrigin::file(path), bytes)
+    }
+
+    pub fn from_stdin(mut reader: impl Read) -> AppResult<Self> {
+        let mut bytes = Vec::new();
+        reader
+            .read_to_end(&mut bytes)
+            .map_err(|source| AppError::io_with_context(source, "reading PDF from stdin"))?;
+        if bytes.is_empty() {
+            return Err(AppError::invalid_argument("stdin is empty"));
+        }
+        Self::parse_bytes(DocumentOrigin::Stdin, Arc::new(bytes))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_stdin_bytes(bytes: Arc<Vec<u8>>) -> AppResult<Self> {
+        Self::parse_bytes(DocumentOrigin::Stdin, bytes)
+    }
+
+    fn parse_bytes(origin: DocumentOrigin, bytes: Arc<Vec<u8>>) -> AppResult<Self> {
         if !bytes.as_slice().starts_with(b"%PDF-") {
             return Err(AppError::invalid_argument(
                 "input is not a valid PDF header",
@@ -82,27 +165,20 @@ impl PdfDocument {
         let page_count = NonZeroUsize::new(pdf.pages().len())
             .ok_or_else(|| AppError::invalid_argument("pdf has no pages"))?;
 
-        let file_name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| path.display().to_string());
-
         Ok(Self {
-            path,
-            file_name,
+            origin,
             epoch: DocEpoch::next(),
             page_count,
             pdf,
         })
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
+    pub fn path(&self) -> Option<&Path> {
+        self.origin.path()
     }
 
     pub fn file_name(&self) -> &str {
-        &self.file_name
+        self.origin.file_name()
     }
 
     pub fn epoch(&self) -> DocEpoch {
@@ -237,6 +313,8 @@ fn pixel_buffer_from_pixmap(pixmap: Pixmap) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use tempfile::tempdir;
 
     use crate::error::AppError;
@@ -244,7 +322,7 @@ mod tests {
         build_pdf, build_pdf_from_objects, build_pdf_with_raw_streams, plain_text, write_temp_pdf,
     };
 
-    use super::PdfDocument;
+    use super::{InputSource, PdfDocument};
 
     #[test]
     fn open_rejects_directory_path() {
@@ -261,7 +339,7 @@ mod tests {
     fn open_and_render_valid_pdf_exposes_metadata_and_rgba_frame() {
         let file = write_temp_pdf("file", &build_pdf(&["first page", "second page"]));
         let doc = PdfDocument::open(&file).expect("regular file path should be accepted");
-        assert_eq!(doc.path(), &*file);
+        assert_eq!(doc.path(), Some(&*file));
         assert_eq!(doc.page_count(), 2);
         assert_ne!(doc.epoch().0, 0);
 
@@ -369,6 +447,51 @@ mod tests {
         assert_eq!(outline.len(), 1);
         assert_eq!(outline[0].title, "Chapter 1");
         assert_eq!(outline[0].page, 0);
+    }
+
+    #[test]
+    fn input_source_and_stdin_validation_enforce_origin_and_tty_rules() {
+        assert_eq!(
+            InputSource::from_arg(PathBuf::from("-")),
+            InputSource::Stdin
+        );
+        assert_eq!(
+            InputSource::from_arg(PathBuf::from("./-")),
+            InputSource::File(PathBuf::from("./-"))
+        );
+
+        assert!(PdfDocument::validate_stdin_is_piped(false).is_ok());
+        assert!(matches!(
+            PdfDocument::validate_stdin_is_piped(true),
+            Err(AppError::InvalidArgument(msg)) if msg.contains("pipe a PDF into stdin")
+        ));
+    }
+
+    #[test]
+    fn from_stdin_opens_valid_pdf_and_rejects_empty_or_invalid_input() {
+        let valid_bytes = build_pdf(&["stdin page one", "stdin page two"]);
+        let doc =
+            PdfDocument::from_stdin(valid_bytes.as_slice()).expect("valid stdin pdf should open");
+        assert_eq!(doc.path(), None);
+        assert_eq!(doc.file_name(), "<stdin>");
+        assert_eq!(doc.page_count(), 2);
+
+        let frame = doc
+            .render_context()
+            .render_page(0, 1.0)
+            .expect("stdin pdf page should render");
+        assert!(frame.width > 0);
+        assert!(frame.height > 0);
+
+        assert!(matches!(
+            PdfDocument::from_stdin(&b""[..]),
+            Err(AppError::InvalidArgument(msg)) if msg == "stdin is empty"
+        ));
+
+        assert!(matches!(
+            PdfDocument::from_stdin(&b"not a pdf"[..]),
+            Err(AppError::InvalidArgument(msg)) if msg == "input is not a valid PDF header"
+        ));
     }
 
     #[test]

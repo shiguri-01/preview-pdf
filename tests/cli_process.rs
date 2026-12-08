@@ -1,5 +1,6 @@
 use std::fs;
-use std::process::{Command, Output};
+use std::io::Write;
+use std::process::{Command, Output, Stdio};
 
 use tempfile::tempdir;
 
@@ -8,6 +9,28 @@ fn run_pvf(args: &[&str]) -> Output {
         .args(args)
         .output()
         .expect("pvf binary should execute")
+}
+
+fn run_pvf_with_stdin(args: &[&str], stdin_bytes: &[u8]) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pvf"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("pvf binary should spawn");
+    if let Some(mut stdin) = child.stdin.take()
+        && let Err(err) = stdin.write_all(stdin_bytes)
+    {
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::BrokenPipe,
+            "unexpected error writing stdin bytes: {err}"
+        );
+    }
+    child
+        .wait_with_output()
+        .expect("pvf binary should complete")
 }
 
 fn minimal_pdf_bytes() -> Vec<u8> {
@@ -143,5 +166,58 @@ fn invalid_toml_config_file_is_rejected_cleanly() {
     assert!(
         stderr.contains("failed to parse config") && stderr.contains("invalid.toml"),
         "expected TOML parse diagnostic on stderr, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn watch_flag_with_stdin_is_rejected() {
+    let output = run_pvf_with_stdin(&["--no-config", "--watch", "-"], &minimal_pdf_bytes());
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--watch") && stderr.contains("stdin"),
+        "expected watch/stdin diagnostic on stderr, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn empty_stdin_exits_nonzero_with_diagnostic() {
+    let output = run_pvf_with_stdin(&["--no-config", "-"], &[]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("stdin is empty"),
+        "expected empty stdin diagnostic on stderr, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn invalid_pdf_on_stdin_exits_nonzero_with_diagnostic() {
+    let output = run_pvf_with_stdin(&["--no-config", "-"], b"not a pdf");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("not a valid PDF header"),
+        "expected invalid PDF header diagnostic on stderr, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn missing_config_with_stdin_is_rejected_cleanly() {
+    let dir = tempdir().expect("test directory should be created");
+    let missing_config = dir.path().join("missing_config.toml");
+    let output = run_pvf_with_stdin(
+        &[
+            "--config",
+            missing_config.to_str().expect("temp path should be utf-8"),
+            "-",
+        ],
+        &minimal_pdf_bytes(),
+    );
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("config path does not exist") && stderr.contains("missing_config.toml"),
+        "expected missing-config diagnostic on stderr, got:\n{stderr}"
     );
 }

@@ -291,9 +291,7 @@ pub struct EncodeTask {
     pub page_pt: (f32, f32),
     pub highlights: Option<Arc<PageHighlight>>,
     pub picker: Arc<Picker>,
-    pub cell_px: (u16, u16),
     pub align: HorizontalAlign,
-    pub allow_upscale: bool,
     pub class: WorkClass,
     pub generation: u64,
     pub enqueued_at: Instant,
@@ -424,14 +422,7 @@ fn encode_worker_loop(
 
 fn process_encode_task(task: &EncodeTask) -> AppResult<EncodedSlot> {
     let source = prepare_encode_pixels(task);
-    encode_slot_protocol(
-        &task.picker,
-        source,
-        task.key.target_rect,
-        task.cell_px,
-        task.align,
-        task.allow_upscale,
-    )
+    encode_slot_protocol(&task.picker, source, task.key.target_rect, task.align)
 }
 
 fn prepare_encode_pixels<'a>(task: &'a EncodeTask) -> RgbaPixels<'a> {
@@ -738,7 +729,7 @@ mod tests {
         use ratatui::layout::Rect;
 
         use crate::pdf::RgbaFrame;
-        use crate::render::scene::{CropRect, RenderQuality};
+        use crate::render::scene::CropRect;
         use crate::terminal::{GraphicsContext, HorizontalAlign};
 
         use super::{EncodePool, EncodeTask, SlotEncodeKey};
@@ -774,7 +765,7 @@ mod tests {
                 gate: Arc::clone(&gate),
             }),
         );
-        let picker = GraphicsContext::headless_halfblocks().picker_for_quality(false);
+        let picker = GraphicsContext::headless_halfblocks().picker();
         let frame = Arc::new(RgbaFrame {
             width: 4,
             height: 4,
@@ -784,7 +775,6 @@ mod tests {
             epoch: crate::pdf::DocEpoch(1),
             page: PageIndex::new(page),
             scale: QuantizedScale::from_f32(1.0),
-            quality: RenderQuality::Full,
             target_rect: Rect::new(0, 0, 10, 10),
             source_crop: CropRect::Full,
             highlight_stamp: None,
@@ -795,9 +785,7 @@ mod tests {
             page_pt: (100.0, 100.0),
             highlights: None,
             picker: picker.clone(),
-            cell_px: (10, 20),
             align: HorizontalAlign::Center,
-            allow_upscale: false,
             class,
             generation: 1,
             enqueued_at: Instant::now(),

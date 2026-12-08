@@ -22,7 +22,7 @@ use pool::{
     EncodeComplete, EncodePool, EncodeTask, RasterComplete, RasterPool, RasterTask,
     RenderWorkerSink, WorkClass,
 };
-use scene::{CropRect, PageSlotSpec, RenderQuality, RenderScene, SceneRequest, compute_scene};
+use scene::{PageSlotSpec, RenderScene, SceneRequest, compute_scene};
 
 const PREFETCH_BASE_DEPTH: usize = 1;
 const PREFETCH_STREAK_DEPTH: usize = 3;
@@ -305,13 +305,7 @@ impl RenderEngine {
             match self.l1.get(&rkey).cloned() {
                 Some(RasterEntry::Ready(frame)) => {
                     any_pending = true;
-                    self.enqueue_encode(
-                        enc_key,
-                        frame,
-                        slot,
-                        RenderQuality::Full,
-                        WorkClass::CriticalCurrent,
-                    );
+                    self.enqueue_encode(enc_key, frame, slot, WorkClass::CriticalCurrent);
                 }
                 Some(RasterEntry::Failed(msg)) => {
                     any_failed = true;
@@ -325,9 +319,6 @@ impl RenderEngine {
                 }
                 None => {
                     any_pending = true;
-                    if !self.has_ever_drawn_image && self.graphics.uses_preview() {
-                        self.ensure_preview_enqueued(viewer, slot);
-                    }
                     self.enqueue_raster(&viewer.doc, rkey, WorkClass::CriticalCurrent);
                 }
             }
@@ -366,45 +357,47 @@ impl RenderEngine {
         }
 
         #[derive(Clone, Copy)]
-        enum SlotRole {
-            Full,
-            Preview,
-            Stale,
+        struct SlotCandidate {
+            key: SlotEncodeKey,
+            fit_area: Rect,
+            target_rect: Rect,
+            is_current: bool,
         }
 
-        let mut selections: [Option<(SlotEncodeKey, Rect, Rect, SlotRole)>; 2] = [None, None];
+        let mut selections: [Option<SlotCandidate>; 2] = [None, None];
         for (slot_idx, slot_opt) in prepared.scene.slots.as_slice().iter().enumerate() {
             let Some(slot) = slot_opt else {
                 continue;
             };
-            let full_key = slot.encode_key_for_epoch(doc_epoch);
-            let candidate = if let Some(L2Entry::Ready(encoded)) = self.l2.peek(&full_key) {
-                Some((full_key, encoded.fit_area, SlotRole::Full))
-            } else if !self.has_ever_drawn_image
-                && let Some(preview_key) = self.find_preview_key(doc_epoch, slot)
-                && let Some(L2Entry::Ready(encoded)) = self.l2.peek(&preview_key)
-            {
-                Some((preview_key, encoded.fit_area, SlotRole::Preview))
+            let key = slot.encode_key_for_epoch(doc_epoch);
+            let candidate = if let Some(L2Entry::Ready(encoded)) = self.l2.peek(&key) {
+                Some(SlotCandidate {
+                    key,
+                    fit_area: encoded.fit_area,
+                    target_rect: slot.target_rect,
+                    is_current: true,
+                })
             } else if let Some(prev_key) = self.last_ready_slots[slot_idx]
-                && prev_key != full_key
+                && prev_key != key
                 && prev_key.target_rect == slot.target_rect
                 && let Some(L2Entry::Ready(encoded)) = self.l2.peek(&prev_key)
                 && encoded.fit_area.intersection(viewer_area) == encoded.fit_area
             {
-                Some((prev_key, encoded.fit_area, SlotRole::Stale))
+                Some(SlotCandidate {
+                    key: prev_key,
+                    fit_area: encoded.fit_area,
+                    target_rect: slot.target_rect,
+                    is_current: false,
+                })
             } else {
                 None
             };
-            if let Some((key, fit_area, role)) = candidate {
-                selections[slot_idx] = Some((key, fit_area, slot.target_rect, role));
-            }
+            selections[slot_idx] = candidate;
         }
 
-        let any_non_stale = selections
-            .iter()
-            .any(|sel| matches!(sel, Some((_, _, _, SlotRole::Full | SlotRole::Preview))));
+        let any_current = selections.iter().flatten().any(|sel| sel.is_current);
         let will_draw_status_overlay =
-            prepared.any_failed || (prepared.any_pending && !any_non_stale);
+            prepared.any_failed || (prepared.any_pending && !any_current);
 
         if will_draw_status_overlay {
             if self.blitter.occlusion == ImageOcclusion::ModalOrReset {
@@ -439,30 +432,22 @@ impl RenderEngine {
         self.blitter
             .clear_vacated_slots(frame, prepared.scene.slots.len(), viewer_area);
 
-        let planned = selections.map(|sel| sel.map(|(k, fit, target, _)| (k, fit, target)));
+        let planned = selections.map(|sel| sel.map(|s| (s.key, s.fit_area, s.target_rect)));
         self.blitter
             .prepare_slot_clears(frame, viewer_area, force_redraw, planned);
 
-        let mut any_full_drew = false;
+        let mut drew_current = false;
         for (slot_idx, selection) in selections.into_iter().enumerate() {
-            let Some((key, _, _, role)) = selection else {
+            let Some(sel) = selection else {
                 continue;
             };
-            if self.try_draw_l2(frame, slot_idx, key, force_redraw) {
-                match role {
-                    SlotRole::Full => {
-                        self.last_ready_slots[slot_idx] = Some(key);
-                        any_full_drew = true;
-                    }
-                    SlotRole::Preview => {
-                        self.last_ready_slots[slot_idx] = Some(key);
-                    }
-                    SlotRole::Stale => {}
-                }
+            if self.try_draw_l2(frame, slot_idx, sel.key, force_redraw) && sel.is_current {
+                self.last_ready_slots[slot_idx] = Some(sel.key);
+                drew_current = true;
             }
         }
 
-        if any_full_drew {
+        if drew_current {
             self.has_ever_drawn_image = true;
         }
         self.blitter.occlusion = ImageOcclusion::None;
@@ -511,68 +496,23 @@ impl RenderEngine {
         key: SlotEncodeKey,
         frame: Arc<RgbaFrame>,
         slot: &PageSlotSpec,
-        quality: RenderQuality,
         class: WorkClass,
     ) -> bool {
         if !claim_in_flight(&mut self.encode_in_flight, key, class) {
             return false;
         }
-        let is_preview = quality == RenderQuality::Preview;
         self.encode_pool.enqueue(EncodeTask {
             key,
             frame,
             page_pt: slot.page_pt,
-            highlights: (!is_preview).then(|| slot.highlights.clone()).flatten(),
-            picker: self.graphics.picker_for_quality(is_preview),
-            cell_px: self.graphics.cell_px(),
+            highlights: slot.highlights.clone(),
+            picker: self.graphics.picker(),
             align: slot.align,
-            allow_upscale: is_preview,
             class,
             generation: self.nav.generation,
             enqueued_at: Instant::now(),
         });
         true
-    }
-
-    fn preview_encode_key(epoch: DocEpoch, slot: &PageSlotSpec) -> SlotEncodeKey {
-        SlotEncodeKey {
-            epoch,
-            page: slot.page,
-            scale: scene_preview_scale(slot.scale),
-            quality: RenderQuality::Preview,
-            target_rect: slot.target_rect,
-            source_crop: CropRect::Full,
-            highlight_stamp: None,
-        }
-    }
-
-    fn find_preview_key(&self, epoch: DocEpoch, slot: &PageSlotSpec) -> Option<SlotEncodeKey> {
-        let key = Self::preview_encode_key(epoch, slot);
-        matches!(self.l2.peek(&key), Some(L2Entry::Ready(_))).then_some(key)
-    }
-
-    fn ensure_preview_enqueued(&mut self, viewer: &Viewer, full_slot: &PageSlotSpec) {
-        let preview_scale = scene_preview_scale(full_slot.scale);
-        let rkey = RasterKey {
-            epoch: viewer.doc.epoch(),
-            page: full_slot.page,
-            scale: preview_scale,
-        };
-        let enc_key = Self::preview_encode_key(viewer.doc.epoch(), full_slot);
-        if self.l2.peek(&enc_key).is_some() {
-            return;
-        }
-        if let Some(RasterEntry::Ready(frame)) = self.l1.peek(&rkey).cloned() {
-            self.enqueue_encode(
-                enc_key,
-                frame,
-                full_slot,
-                RenderQuality::Preview,
-                WorkClass::CriticalCurrent,
-            );
-        } else {
-            self.enqueue_raster(&viewer.doc, rkey, WorkClass::CriticalCurrent);
-        }
     }
 
     fn rebuild_prefetch_plan(&mut self, viewer: &Viewer) {
@@ -670,7 +610,7 @@ impl RenderEngine {
                 }
                 let rkey = slot.raster_key(&viewer.doc);
                 if let Some(RasterEntry::Ready(frame)) = self.l1.peek(&rkey).cloned() {
-                    if self.enqueue_encode(enc_key, frame, slot, RenderQuality::Full, step.class) {
+                    if self.enqueue_encode(enc_key, frame, slot, step.class) {
                         dispatched += 1;
                     }
                 } else if self.l1.peek(&rkey).is_none()
@@ -703,10 +643,6 @@ fn claim_in_flight<K: Eq + std::hash::Hash>(
             }
         }
     }
-}
-
-fn scene_preview_scale(full: crate::viewport::QuantizedScale) -> crate::viewport::QuantizedScale {
-    crate::viewport::QuantizedScale::from_f32(full.as_f32() * 0.25)
 }
 
 #[cfg(test)]
@@ -1091,7 +1027,7 @@ mod tests {
             pause_page: PageIndex::new(3),
             gate: Arc::clone(&gate),
         });
-        let graphics = GraphicsContext::headless_for_protocol(ProtocolType::Halfblocks);
+        let graphics = GraphicsContext::headless_halfblocks();
         let mut engine = RenderEngine::new(1, graphics, sink, &viewer);
         let viewer_area = Rect::new(0, 0, 80, 24);
 
@@ -1162,7 +1098,7 @@ mod tests {
         viewer.viewport.pan.cells_x = 12;
 
         let (tx, rx) = mpsc::channel();
-        let graphics = GraphicsContext::headless_for_protocol(ProtocolType::Halfblocks);
+        let graphics = GraphicsContext::headless_halfblocks();
         let mut engine = RenderEngine::new(1, graphics, Arc::new(ChannelSink(tx)), &viewer);
         let viewer_area = Rect::new(0, 0, 80, 24);
 

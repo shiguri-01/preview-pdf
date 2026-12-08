@@ -8,7 +8,7 @@ use crate::pdf::{DocEpoch, RgbaFrame};
 use crate::terminal::graphics::EncodedSlot;
 use crate::viewport::{PageIndex, QuantizedScale};
 
-use super::scene::{CropRect, RenderQuality};
+use super::scene::CropRect;
 
 pub const L1_MAX_ENTRIES: usize = 128;
 pub const L1_MEMORY_BUDGET_BYTES: usize = 512 * 1024 * 1024;
@@ -75,7 +75,6 @@ pub struct SlotEncodeKey {
     pub epoch: DocEpoch,
     pub page: PageIndex,
     pub scale: QuantizedScale,
-    pub quality: RenderQuality,
     pub target_rect: Rect,
     pub source_crop: CropRect,
     pub highlight_stamp: Option<NonZeroU64>,
@@ -163,14 +162,14 @@ mod tests {
     use ratatui_image::Resize;
 
     use crate::pdf::DocEpoch;
-    use crate::render::scene::{CropRect, RenderQuality};
+    use crate::render::scene::CropRect;
     use crate::terminal::{EncodedSlot, GraphicsContext};
     use crate::viewport::{PageIndex, QuantizedScale};
 
     use super::{L2_MEMORY_BUDGET_BYTES, L2EncodeCache, L2Entry, SlotEncodeKey};
 
     fn dummy_slot(cost_bytes: usize) -> EncodedSlot {
-        let picker = GraphicsContext::headless_halfblocks().picker_for_quality(false);
+        let picker = GraphicsContext::headless_halfblocks().picker();
         let protocol = picker
             .new_protocol(
                 DynamicImage::ImageRgba8(RgbaImage::new(1, 1)),
@@ -190,7 +189,6 @@ mod tests {
             epoch: DocEpoch(1),
             page: PageIndex::new(page),
             scale: QuantizedScale::from_f32(1.0),
-            quality: RenderQuality::Full,
             target_rect: Rect::new(0, 0, 10, 10),
             source_crop: CropRect::Full,
             highlight_stamp: None,

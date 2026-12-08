@@ -37,28 +37,12 @@ pub enum HorizontalAlign {
 #[derive(Debug, Clone)]
 pub struct GraphicsContext {
     picker: Arc<Picker>,
-    preview_picker: Arc<Picker>,
-    protocol_type: ProtocolType,
-    cell_px: (u16, u16),
 }
 
 impl GraphicsContext {
     fn from_picker(picker: Picker) -> Self {
-        let protocol_type = picker.protocol_type();
-        let cell_px = (picker.font_size().width, picker.font_size().height);
-        let picker = Arc::new(picker);
-        let preview_picker = if protocol_type == ProtocolType::Halfblocks {
-            Arc::clone(&picker)
-        } else {
-            let mut preview = (*picker).clone();
-            preview.set_protocol_type(ProtocolType::Halfblocks);
-            Arc::new(preview)
-        };
         Self {
-            picker,
-            preview_picker,
-            protocol_type,
-            cell_px,
+            picker: Arc::new(picker),
         }
     }
 
@@ -78,24 +62,17 @@ impl GraphicsContext {
         Self::from_picker(picker)
     }
 
-    pub fn picker_for_quality(&self, preview: bool) -> Arc<Picker> {
-        if preview {
-            Arc::clone(&self.preview_picker)
-        } else {
-            Arc::clone(&self.picker)
-        }
-    }
-
-    pub fn uses_preview(&self) -> bool {
-        self.protocol_type != ProtocolType::Halfblocks
+    pub fn picker(&self) -> Arc<Picker> {
+        Arc::clone(&self.picker)
     }
 
     pub fn cell_px(&self) -> (u16, u16) {
-        self.cell_px
+        let font = self.picker.font_size();
+        (font.width, font.height)
     }
 
     pub fn max_base_render_scale(&self) -> f32 {
-        match self.protocol_type {
+        match self.picker.protocol_type() {
             ProtocolType::Halfblocks => 1.0,
             ProtocolType::Sixel => 1.5,
             ProtocolType::Kitty | ProtocolType::Iterm2 => 2.5,
@@ -137,23 +114,16 @@ pub fn encode_slot_protocol(
     picker: &Picker,
     frame: RgbaPixels<'_>,
     target_rect: Rect,
-    cell_px: (u16, u16),
     align: HorizontalAlign,
-    allow_upscale: bool,
 ) -> AppResult<EncodedSlot> {
-    let fit_area = aligned_fit_area(
-        frame.width,
-        frame.height,
-        cell_px,
-        target_rect,
-        align,
-        allow_upscale,
-    );
+    let font = picker.font_size();
+    let cell_px = (font.width, font.height);
+    let fit_area = aligned_fit_area(frame.width, frame.height, cell_px, target_rect, align);
 
     if picker.protocol_type() == ProtocolType::Halfblocks {
         return encode_halfblocks(frame, fit_area);
     }
-    encode_raster_protocol(picker, frame, fit_area, cell_px, align, allow_upscale)
+    encode_raster_protocol(picker, frame, fit_area, cell_px, align)
 }
 
 fn rgba_image_from_vec(width: u32, height: u32, pixels: Vec<u8>) -> AppResult<RgbaImage> {
@@ -188,18 +158,16 @@ fn encode_raster_protocol(
     fit_area: Rect,
     cell_px: (u16, u16),
     align: HorizontalAlign,
-    allow_upscale: bool,
 ) -> AppResult<EncodedSlot> {
     let (src_w, src_h) = (frame.width, frame.height);
     let max_w = u32::from(fit_area.width.max(1)).saturating_mul(u32::from(cell_px.0.max(1)));
     let max_h = u32::from(fit_area.height.max(1)).saturating_mul(u32::from(cell_px.1.max(1)));
-    let (out_w, out_h, pixels) = if let Some((dst_w, dst_h)) =
-        fit_resize_dimensions(src_w, src_h, max_w, max_h, allow_upscale)
-    {
-        resize_rgba_to(frame, dst_w, dst_h)?
-    } else {
-        (src_w, src_h, frame.pixels.into_owned())
-    };
+    let (out_w, out_h, pixels) =
+        if let Some((dst_w, dst_h)) = fit_resize_dimensions(src_w, src_h, max_w, max_h) {
+            resize_rgba_to(frame, dst_w, dst_h)?
+        } else {
+            (src_w, src_h, frame.pixels.into_owned())
+        };
     let image_bytes = pixels.len();
     let image = rgba_image_from_vec(out_w, out_h, pixels)?;
     let protocol = picker
@@ -378,13 +346,12 @@ fn preserve_terminal_area(frame: &mut Frame<'_>, area: Rect) {
     }
 }
 
-pub fn aligned_fit_area(
+fn aligned_fit_area(
     image_width_px: u32,
     image_height_px: u32,
     cell_px: (u16, u16),
     area: Rect,
     horizontal_align: HorizontalAlign,
-    allow_upscale: bool,
 ) -> Rect {
     if area.width == 0 || area.height == 0 {
         return area;
@@ -395,9 +362,8 @@ pub fn aligned_fit_area(
     let max_w = u32::from(area.width).saturating_mul(cell_w);
     let max_h = u32::from(area.height).saturating_mul(cell_h);
 
-    let (fit_w, fit_h) =
-        fit_resize_dimensions(image_width_px, image_height_px, max_w, max_h, allow_upscale)
-            .unwrap_or((image_width_px, image_height_px));
+    let (fit_w, fit_h) = fit_resize_dimensions(image_width_px, image_height_px, max_w, max_h)
+        .unwrap_or((image_width_px, image_height_px));
 
     let width_cells = px_to_cells_ceil(fit_w, cell_w, area.width);
     let height_cells = px_to_cells_ceil(fit_h, cell_h, area.height);
@@ -427,17 +393,16 @@ fn align_rect_within(
     Rect::new(x, y, width, height)
 }
 
-pub fn fit_resize_dimensions(
+fn fit_resize_dimensions(
     src_width: u32,
     src_height: u32,
     max_width: u32,
     max_height: u32,
-    allow_upscale: bool,
 ) -> Option<(u32, u32)> {
     if src_width == 0 || src_height == 0 || max_width == 0 || max_height == 0 {
         return None;
     }
-    if !allow_upscale && src_width <= max_width && src_height <= max_height {
+    if src_width <= max_width && src_height <= max_height {
         return None;
     }
 
@@ -445,13 +410,13 @@ pub fn fit_resize_dimensions(
         <= (max_height as u64).saturating_mul(src_width as u64);
 
     let (dst_w, dst_h) = if width_limited {
-        let w = max_width.max(1);
+        let w = max_width;
         let h = ((src_height as u64).saturating_mul(w as u64) / src_width as u64).max(1) as u32;
-        (w, h.min(max_height.max(1)))
+        (w, h.min(max_height))
     } else {
-        let h = max_height.max(1);
+        let h = max_height;
         let w = ((src_width as u64).saturating_mul(h as u64) / src_height as u64).max(1) as u32;
-        (w.min(max_width.max(1)), h)
+        (w.min(max_width), h)
     };
 
     if dst_w == src_width && dst_h == src_height {

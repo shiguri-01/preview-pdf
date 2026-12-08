@@ -13,12 +13,6 @@ use crate::viewport::{
 use super::cache::{RasterKey, SlotEncodeKey};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum RenderQuality {
-    Preview,
-    Full,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CropRect {
     Full,
     Region {
@@ -35,7 +29,6 @@ pub struct PageSlotSpec {
     pub target_rect: Rect,
     pub source_crop: CropRect,
     pub scale: QuantizedScale,
-    pub quality: RenderQuality,
     pub align: HorizontalAlign,
     pub page_pt: (f32, f32),
     pub highlights: Option<Arc<PageHighlight>>,
@@ -59,7 +52,6 @@ impl PageSlotSpec {
             epoch,
             page: self.page,
             scale: self.scale,
-            quality: self.quality,
             target_rect: self.target_rect,
             source_crop: self.source_crop,
             highlight_stamp: self.highlights.as_ref().map(|h| h.stamp),
@@ -202,7 +194,6 @@ fn compute_single_scene(
         target_rect: viewer_area,
         source_crop,
         scale,
-        quality: RenderQuality::Full,
         align: HorizontalAlign::Center,
         page_pt,
         highlights,
@@ -272,7 +263,6 @@ fn compute_spread_scene(
                 target_rect: area,
                 source_crop: CropRect::Full,
                 scale,
-                quality: RenderQuality::Full,
                 align,
                 page_pt,
                 highlights,
@@ -380,7 +370,6 @@ fn compute_spread_scene(
                 height: crop_h,
             },
             scale,
-            quality: RenderQuality::Full,
             align: HorizontalAlign::Center,
             page_pt,
             highlights: search.highlight_for_page(page).map(Arc::new),

@@ -82,7 +82,7 @@ impl Search {
     pub fn new(sink: Arc<dyn SearchEventSink>) -> Self {
         Self {
             state: SearchState::default(),
-            worker: SearchWorker::spawn(sink),
+            worker: SearchWorker::new(sink),
         }
     }
 

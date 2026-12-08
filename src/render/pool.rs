@@ -84,15 +84,33 @@ struct UpsertQueue<K: Eq + Hash + Clone, T> {
     heap: BinaryHeap<HeapItem<K>>,
     next_seq: u64,
     closed: bool,
+    busy_workers: usize,
+    spawned_workers: usize,
+    max_workers: usize,
 }
 
 impl<K: Eq + Hash + Clone, T> UpsertQueue<K, T> {
-    fn new() -> Self {
+    fn new(max_workers: usize) -> Self {
         Self {
             entries: HashMap::new(),
             heap: BinaryHeap::new(),
             next_seq: 0,
             closed: false,
+            busy_workers: 0,
+            spawned_workers: 0,
+            max_workers: max_workers.max(1),
+        }
+    }
+
+    fn take_spawn_slot(&mut self) -> Option<usize> {
+        if self.spawned_workers < self.max_workers
+            && self.busy_workers + self.entries.len() > self.spawned_workers
+        {
+            let idx = self.spawned_workers;
+            self.spawned_workers += 1;
+            Some(idx)
+        } else {
+            None
         }
     }
 
@@ -144,14 +162,21 @@ impl<K: Eq + Hash + Clone, T> UpsertQueue<K, T> {
     }
 }
 
-fn wait_pop<K: Eq + Hash + Clone, T>(shared: &(Mutex<UpsertQueue<K, T>>, Condvar)) -> Option<T> {
+fn wait_pop<K: Eq + Hash + Clone, T>(
+    shared: &(Mutex<UpsertQueue<K, T>>, Condvar),
+    was_busy: bool,
+) -> Option<T> {
     let (lock, cv) = shared;
     let mut q = lock.lock().expect("worker queue lock");
+    if was_busy {
+        q.busy_workers = q.busy_workers.saturating_sub(1);
+    }
     loop {
         if q.closed {
             return None;
         }
         if let Some((_, task)) = q.pop() {
+            q.busy_workers += 1;
             return Some(task);
         }
         q = cv.wait(q).expect("worker queue condvar");
@@ -183,31 +208,42 @@ pub trait RenderWorkerSink: Send + Sync + 'static {
 
 pub struct RasterPool {
     shared: Arc<(Mutex<UpsertQueue<RasterKey, RasterTask>>, Condvar)>,
-    threads: Vec<JoinHandle<()>>,
+    sink: Arc<dyn RenderWorkerSink>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl RasterPool {
     pub fn spawn(worker_threads: usize, sink: Arc<dyn RenderWorkerSink>) -> Self {
         let count = worker_threads.max(1);
-        let shared = Arc::new((Mutex::new(UpsertQueue::new()), Condvar::new()));
-        let mut threads = Vec::with_capacity(count);
-        for idx in 0..count {
-            let shared_ref = Arc::clone(&shared);
-            let sink_ref = Arc::clone(&sink);
+        let shared = Arc::new((Mutex::new(UpsertQueue::new(count)), Condvar::new()));
+        Self {
+            shared,
+            sink,
+            threads: Mutex::new(Vec::with_capacity(count)),
+        }
+    }
+
+    pub fn enqueue(&self, task: RasterTask) {
+        let spawn_idx = {
+            let (lock, cv) = &*self.shared;
+            let mut q = lock.lock().expect("raster queue lock");
+            q.push_upsert(task.key, task.class.rank(), task.generation, task);
+            let slot = q.take_spawn_slot();
+            cv.notify_one();
+            slot
+        };
+        if let Some(idx) = spawn_idx {
+            let shared_ref = Arc::clone(&self.shared);
+            let sink_ref = Arc::clone(&self.sink);
             let handle = thread::Builder::new()
                 .name(format!("pvf-raster-{idx}"))
                 .spawn(move || raster_worker_loop(shared_ref, sink_ref))
                 .expect("raster worker thread should spawn");
-            threads.push(handle);
+            self.threads
+                .lock()
+                .expect("raster threads lock")
+                .push(handle);
         }
-        Self { shared, threads }
-    }
-
-    pub fn enqueue(&self, task: RasterTask) {
-        let (lock, cv) = &*self.shared;
-        let mut q = lock.lock().expect("raster queue lock");
-        q.push_upsert(task.key, task.class.rank(), task.generation, task);
-        cv.notify_one();
     }
 
     pub fn prune_stale_prefetch(
@@ -240,7 +276,7 @@ impl Drop for RasterPool {
         let (lock, cv) = &*self.shared;
         lock.lock().expect("raster queue lock").closed = true;
         cv.notify_all();
-        for handle in self.threads.drain(..) {
+        for handle in self.threads.lock().expect("raster threads lock").drain(..) {
             let _ = handle.join();
         }
     }
@@ -250,9 +286,9 @@ fn raster_worker_loop(
     shared: Arc<(Mutex<UpsertQueue<RasterKey, RasterTask>>, Condvar)>,
     sink: Arc<dyn RenderWorkerSink>,
 ) {
-    let mut next_task: Option<RasterTask> = None;
+    let mut next_task = wait_pop(&shared, false);
 
-    while let Some(first_task) = next_task.take().or_else(|| wait_pop(&shared)) {
+    while let Some(first_task) = next_task.take() {
         let active_doc = Arc::clone(&first_task.doc);
         let active_epoch = active_doc.epoch();
         let mut render_ctx = active_doc.render_context();
@@ -270,7 +306,7 @@ fn raster_worker_loop(
                 elapsed: started.elapsed(),
             });
 
-            let Some(next) = wait_pop(&shared) else {
+            let Some(next) = wait_pop(&shared, true) else {
                 return;
             };
             if next.doc.epoch() == active_epoch {
@@ -309,42 +345,21 @@ pub struct EncodeComplete {
 pub struct EncodePool {
     current_q: Arc<(Mutex<UpsertQueue<SlotEncodeKey, EncodeTask>>, Condvar)>,
     bg_q: Arc<(Mutex<UpsertQueue<SlotEncodeKey, EncodeTask>>, Condvar)>,
-    threads: Vec<JoinHandle<()>>,
+    sink: Arc<dyn RenderWorkerSink>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl EncodePool {
     pub fn spawn(bg_workers: usize, sink: Arc<dyn RenderWorkerSink>) -> Self {
         let bg_count = bg_workers.max(1);
-        let current_q = Arc::new((Mutex::new(UpsertQueue::new()), Condvar::new()));
-        let bg_q = Arc::new((Mutex::new(UpsertQueue::new()), Condvar::new()));
-
-        let mut threads = Vec::with_capacity(1 + bg_count);
-        let t_cur = thread::Builder::new()
-            .name("pvf-encode-current".to_string())
-            .spawn({
-                let q = Arc::clone(&current_q);
-                let s = Arc::clone(&sink);
-                move || encode_worker_loop(q, s)
-            })
-            .expect("encode current thread should spawn");
-        threads.push(t_cur);
-
-        for idx in 0..bg_count {
-            let t_bg = thread::Builder::new()
-                .name(format!("pvf-encode-bg-{idx}"))
-                .spawn({
-                    let q = Arc::clone(&bg_q);
-                    let s = Arc::clone(&sink);
-                    move || encode_worker_loop(q, s)
-                })
-                .expect("encode bg thread should spawn");
-            threads.push(t_bg);
-        }
+        let current_q = Arc::new((Mutex::new(UpsertQueue::new(1)), Condvar::new()));
+        let bg_q = Arc::new((Mutex::new(UpsertQueue::new(bg_count)), Condvar::new()));
 
         Self {
             current_q,
             bg_q,
-            threads,
+            sink,
+            threads: Mutex::new(Vec::with_capacity(1 + bg_count)),
         }
     }
 
@@ -356,16 +371,38 @@ impl EncodePool {
                 .expect("encode bg lock")
                 .entries
                 .remove(&task.key);
-            let (lock, cv) = &*self.current_q;
-            let mut q = lock.lock().expect("encode current lock");
-            q.push_upsert(task.key, task.class.rank(), task.generation, task);
-            cv.notify_one();
+            self.enqueue_to_queue(&self.current_q, task, |_| "pvf-encode-current".to_string());
             return;
         }
-        let (lock, cv) = &*self.bg_q;
-        let mut q = lock.lock().expect("encode bg lock");
-        q.push_upsert(task.key, task.class.rank(), task.generation, task);
-        cv.notify_one();
+        self.enqueue_to_queue(&self.bg_q, task, |idx| format!("pvf-encode-bg-{idx}"));
+    }
+
+    fn enqueue_to_queue(
+        &self,
+        queue: &Arc<(Mutex<UpsertQueue<SlotEncodeKey, EncodeTask>>, Condvar)>,
+        task: EncodeTask,
+        thread_name: impl FnOnce(usize) -> String,
+    ) {
+        let spawn_idx = {
+            let (lock, cv) = &**queue;
+            let mut q = lock.lock().expect("encode queue lock");
+            q.push_upsert(task.key, task.class.rank(), task.generation, task);
+            let slot = q.take_spawn_slot();
+            cv.notify_one();
+            slot
+        };
+        if let Some(idx) = spawn_idx {
+            let q = Arc::clone(queue);
+            let s = Arc::clone(&self.sink);
+            let handle = thread::Builder::new()
+                .name(thread_name(idx))
+                .spawn(move || encode_worker_loop(q, s))
+                .expect("encode worker thread should spawn");
+            self.threads
+                .lock()
+                .expect("encode threads lock")
+                .push(handle);
+        }
     }
 
     pub fn prune_epoch(&self, current_epoch: DocEpoch) -> usize {
@@ -396,7 +433,7 @@ impl Drop for EncodePool {
             pair.0.lock().expect("encode queue lock").closed = true;
             pair.1.notify_all();
         }
-        for handle in self.threads.drain(..) {
+        for handle in self.threads.lock().expect("encode threads lock").drain(..) {
             let _ = handle.join();
         }
     }
@@ -406,7 +443,8 @@ fn encode_worker_loop(
     shared: Arc<(Mutex<UpsertQueue<SlotEncodeKey, EncodeTask>>, Condvar)>,
     sink: Arc<dyn RenderWorkerSink>,
 ) {
-    while let Some(task) = wait_pop(&shared) {
+    let mut was_busy = false;
+    while let Some(task) = wait_pop(&shared, was_busy) {
         let started = Instant::now();
         let result = process_encode_task(&task);
         sink.on_encode_complete(EncodeComplete {
@@ -415,6 +453,7 @@ fn encode_worker_loop(
             queue_wait: started.saturating_duration_since(task.enqueued_at),
             elapsed: started.elapsed(),
         });
+        was_busy = true;
     }
 }
 
@@ -607,7 +646,7 @@ mod tests {
 
     #[test]
     fn upsert_queue_orders_by_class_generation_and_deduplicates_higher_priority() {
-        let mut q: UpsertQueue<&'static str, i32> = UpsertQueue::new();
+        let mut q: UpsertQueue<&'static str, i32> = UpsertQueue::new(1);
 
         q.push_upsert("lead_old", WorkClass::DirectionalLead.rank(), 1, 10);
         q.push_upsert("guard", WorkClass::GuardReverse.rank(), 1, 20);

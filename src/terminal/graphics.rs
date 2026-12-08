@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crossterm::terminal;
 use fast_image_resize as fr;
@@ -9,6 +10,7 @@ use ratatui::Frame;
 use ratatui::buffer::CellDiffOption;
 use ratatui::layout::{Rect, Size};
 use ratatui::widgets::Clear;
+use ratatui_image::picker::cap_parser::QueryStdioOptions;
 use ratatui_image::picker::{Capability, Picker, ProtocolType};
 use ratatui_image::protocol::Protocol;
 use ratatui_image::protocol::halfblocks::{HalfBlock, Halfblocks};
@@ -19,6 +21,7 @@ use crate::error::{AppError, AppResult};
 
 const SIMD_FILTER: fr::FilterType = fr::FilterType::CatmullRom;
 const ENCODE_RESIZE_FILTER: FilterType = FilterType::Nearest;
+const STDIO_PROBE_TIMEOUT: Duration = Duration::from_millis(200);
 
 thread_local! {
     static SIMD_RESIZER: RefCell<fr::Resizer> = RefCell::new(fr::Resizer::new());
@@ -482,27 +485,46 @@ fn resize_rgba_to(frame: RgbaPixels<'_>, dst_w: u32, dst_h: u32) -> AppResult<(u
     Ok((dst_w, dst_h, dst.into_vec()))
 }
 
+fn query_stdio_picker(blacklist_protocols: Vec<ProtocolType>) -> Picker {
+    let options = QueryStdioOptions {
+        timeout: STDIO_PROBE_TIMEOUT,
+        blacklist_protocols,
+        ..QueryStdioOptions::default()
+    };
+    Picker::from_query_stdio_with_options(options).unwrap_or_else(|_| Picker::halfblocks())
+}
+
+fn explicit_protocol_type(protocol: GraphicsProtocol) -> Option<ProtocolType> {
+    match protocol {
+        GraphicsProtocol::Auto => None,
+        GraphicsProtocol::Halfblocks => Some(ProtocolType::Halfblocks),
+        GraphicsProtocol::Sixel => Some(ProtocolType::Sixel),
+        GraphicsProtocol::Kitty => Some(ProtocolType::Kitty),
+        GraphicsProtocol::Iterm2 => Some(ProtocolType::Iterm2),
+    }
+}
+
 fn resolve_picker(requested: Option<GraphicsProtocol>) -> Picker {
-    let mut picker = match requested {
-        None | Some(GraphicsProtocol::Auto) => {
-            Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks())
-        }
-        Some(GraphicsProtocol::Halfblocks) => Picker::halfblocks(),
-        Some(protocol) => {
-            let mut p = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
-            p.set_protocol_type(match protocol {
-                GraphicsProtocol::Sixel => ProtocolType::Sixel,
-                GraphicsProtocol::Kitty => ProtocolType::Kitty,
-                GraphicsProtocol::Iterm2 => ProtocolType::Iterm2,
-                GraphicsProtocol::Auto | GraphicsProtocol::Halfblocks => ProtocolType::Halfblocks,
-            });
-            p
+    let window_cell_px = cell_size_from_window_size();
+    let mut picker = match requested.and_then(explicit_protocol_type) {
+        None => query_stdio_picker(Vec::new()),
+        Some(ProtocolType::Halfblocks) => Picker::halfblocks(),
+        Some(protocol_type) => {
+            if let Some(cell_px) = window_cell_px {
+                #[allow(deprecated)]
+                let mut rebuilt = Picker::from_fontsize(cell_px.into());
+                rebuilt.set_protocol_type(protocol_type);
+                return rebuilt;
+            }
+            let mut queried = query_stdio_picker(vec![ProtocolType::Kitty, ProtocolType::Sixel]);
+            queried.set_protocol_type(protocol_type);
+            queried
         }
     };
 
     let protocol_type = picker.protocol_type();
     let current_font = (picker.font_size().width, picker.font_size().height);
-    let resolved = cell_size_from_window_size().or_else(|| cell_size_from_caps(&picker));
+    let resolved = window_cell_px.or_else(|| cell_size_from_caps(&picker));
     if let Some(cell_px) = resolved
         && cell_px != current_font
     {

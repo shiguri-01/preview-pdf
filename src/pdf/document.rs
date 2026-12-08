@@ -40,22 +40,31 @@ pub struct PdfDocument {
 }
 
 impl PdfDocument {
-    pub fn open(path: impl AsRef<Path>) -> AppResult<Self> {
-        let path = path.as_ref();
+    pub fn validate_path(path: &Path) -> AppResult<()> {
         if path.as_os_str().is_empty() {
             return Err(AppError::invalid_argument("pdf path must not be empty"));
         }
-        if !path.exists() {
-            return Err(AppError::io_with_context(
-                std::io::Error::new(std::io::ErrorKind::NotFound, "missing file"),
-                format!("pdf file not found: {}", path.display()),
-            ));
-        }
-        if !path.is_file() {
+        let meta = match std::fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(AppError::io_with_context(
+                    std::io::Error::new(std::io::ErrorKind::NotFound, "missing file"),
+                    format!("pdf file not found: {}", path.display()),
+                ));
+            }
+            Err(err) => return Err(err.into()),
+        };
+        if !meta.is_file() {
             return Err(AppError::invalid_argument(
                 "pdf path must be a regular file",
             ));
         }
+        Ok(())
+    }
+
+    pub fn open(path: impl AsRef<Path>) -> AppResult<Self> {
+        let path = path.as_ref();
+        Self::validate_path(path)?;
 
         let bytes = Arc::new(std::fs::read(path)?);
         Self::from_bytes(path.to_path_buf(), bytes)

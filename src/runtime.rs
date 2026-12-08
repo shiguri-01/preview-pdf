@@ -143,11 +143,20 @@ impl RuntimeDriver for InteractiveDriver {
     }
 }
 
-pub async fn run_interactive(doc: Arc<PdfDocument>, config: AppConfig) -> AppResult<()> {
-    let terminal = InteractiveTerminal::enter().map_err(|source| {
-        AppError::io_with_context(source, "entering interactive terminal session")
-    })?;
-    let graphics = GraphicsContext::probe_interactive(config.graphics_protocol);
+pub fn block_on_current_thread<F: std::future::Future>(future: F) -> AppResult<F::Output> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .map_err(|source| AppError::io_with_context(source, "initializing async runtime"))?;
+    Ok(rt.block_on(future))
+}
+
+pub async fn run_interactive(
+    doc: Arc<PdfDocument>,
+    config: AppConfig,
+    terminal: InteractiveTerminal,
+    graphics: GraphicsContext,
+) -> AppResult<()> {
     run_with_surface(
         doc,
         config,

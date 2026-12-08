@@ -32,27 +32,45 @@ pub trait SearchEventSink: Send + Sync + 'static {
     fn send(&self, event: SearchEvent);
 }
 
-pub struct SearchWorker {
+struct RunningSearchWorker {
     request_tx: Sender<WorkerRequest>,
-    active_job_id: Arc<AtomicU64>,
     thread: Option<JoinHandle<()>>,
 }
 
-impl SearchWorker {
-    pub fn spawn(sink: Arc<dyn SearchEventSink>) -> Self {
-        let (request_tx, request_rx) = mpsc::channel();
-        let active_job_id = Arc::new(AtomicU64::new(0));
-        let job_counter = Arc::clone(&active_job_id);
-        let thread = thread::Builder::new()
-            .name("pvf-search".to_string())
-            .spawn(move || worker_main(request_rx, sink, job_counter))
-            .expect("search worker thread should spawn");
+pub struct SearchWorker {
+    sink: Arc<dyn SearchEventSink>,
+    active_job_id: Arc<AtomicU64>,
+    running: Option<RunningSearchWorker>,
+}
 
+impl SearchWorker {
+    pub fn new(sink: Arc<dyn SearchEventSink>) -> Self {
         Self {
-            request_tx,
-            active_job_id,
-            thread: Some(thread),
+            sink,
+            active_job_id: Arc::new(AtomicU64::new(0)),
+            running: None,
         }
+    }
+
+    fn ensure_started(&mut self) -> &Sender<WorkerRequest> {
+        if self.running.is_none() {
+            let (request_tx, request_rx) = mpsc::channel();
+            let sink = Arc::clone(&self.sink);
+            let job_counter = Arc::clone(&self.active_job_id);
+            let thread = thread::Builder::new()
+                .name("pvf-search".to_string())
+                .spawn(move || worker_main(request_rx, sink, job_counter))
+                .expect("search worker thread should spawn");
+            self.running = Some(RunningSearchWorker {
+                request_tx,
+                thread: Some(thread),
+            });
+        }
+        &self
+            .running
+            .as_ref()
+            .expect("search worker should be running")
+            .request_tx
     }
 
     pub fn submit(
@@ -62,12 +80,15 @@ impl SearchWorker {
         matcher: SearchMatcherKind,
     ) -> u64 {
         let job_id = self.active_job_id.fetch_add(1, Ordering::AcqRel) + 1;
-        let _ = self.request_tx.send(WorkerRequest::Query(SearchQueryJob {
-            job_id,
-            doc,
-            query: query.into(),
-            matcher,
-        }));
+        let query = query.into();
+        let _ = self
+            .ensure_started()
+            .send(WorkerRequest::Query(SearchQueryJob {
+                job_id,
+                doc,
+                query,
+                matcher,
+            }));
         job_id
     }
 
@@ -76,20 +97,24 @@ impl SearchWorker {
     }
 
     pub fn prewarm(&mut self, doc: Arc<PdfDocument>) {
-        let _ = self.request_tx.send(WorkerRequest::Prewarm(doc));
+        let _ = self.ensure_started().send(WorkerRequest::Prewarm(doc));
     }
 
     pub fn evict_doc(&mut self, epoch: DocEpoch) {
-        let _ = self.request_tx.send(WorkerRequest::EvictDoc(epoch));
+        if let Some(running) = &self.running {
+            let _ = running.request_tx.send(WorkerRequest::EvictDoc(epoch));
+        }
     }
 }
 
 impl Drop for SearchWorker {
     fn drop(&mut self) {
         self.active_job_id.fetch_add(1, Ordering::AcqRel);
-        let _ = self.request_tx.send(WorkerRequest::Shutdown);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        if let Some(mut running) = self.running.take() {
+            let _ = running.request_tx.send(WorkerRequest::Shutdown);
+            if let Some(thread) = running.thread.take() {
+                let _ = thread.join();
+            }
         }
     }
 }

@@ -7,6 +7,7 @@ use crate::error::{AppError, AppResult};
 use crate::metrics::PerfStats;
 use crate::perf::{PerfIterationSnapshot, PerfScenarioId, PerfScenarioParameters};
 use crate::runtime::{DriverDecision, RuntimeDriver, RuntimeEvent, RuntimeObservation};
+use crate::search::SearchMatcherKind;
 
 pub(crate) const PERF_HEADLESS_WIDTH: u16 = 120;
 pub(crate) const PERF_HEADLESS_HEIGHT: u16 = 40;
@@ -20,6 +21,7 @@ pub(crate) struct PerfRuntimeDriver {
     initial_idle_seen: bool,
     zoomed_in: bool,
     zoomed_out: bool,
+    search_submitted: bool,
     idle_started_at: Option<Instant>,
     measured_started_at: Option<Instant>,
 }
@@ -39,6 +41,7 @@ impl PerfRuntimeDriver {
             initial_idle_seen: false,
             zoomed_in: false,
             zoomed_out: false,
+            search_submitted: false,
             idle_started_at: None,
             measured_started_at: match scenario {
                 PerfScenarioId::ColdFirstPage => Some(cold_started_at),
@@ -164,6 +167,22 @@ impl RuntimeDriver for PerfRuntimeDriver {
                     DriverDecision::ContinueUntil(finish_at)
                 })
             }
+            PerfScenarioId::SearchDocument => {
+                if !self.search_submitted {
+                    self.search_submitted = true;
+                    self.start_measured_window();
+                    send_action(
+                        tx,
+                        Action::SubmitSearch {
+                            query: "latency".to_string(),
+                            matcher: SearchMatcherKind::ContainsInsensitive,
+                        },
+                    )?;
+                    self.command_count += 1;
+                    return Ok(DriverDecision::Continue);
+                }
+                Ok(DriverDecision::Finish)
+            }
         }
     }
 
@@ -190,7 +209,11 @@ impl RuntimeDriver for PerfRuntimeDriver {
     }
 }
 
-fn send_cmd(tx: &UnboundedSender<RuntimeEvent>, cmd: BoundCommand) -> AppResult<()> {
-    tx.send(RuntimeEvent::Action(Action::Command(cmd)))
+fn send_action(tx: &UnboundedSender<RuntimeEvent>, action: Action) -> AppResult<()> {
+    tx.send(RuntimeEvent::Action(action))
         .map_err(|_| AppError::unsupported("runtime event channel closed"))
+}
+
+fn send_cmd(tx: &UnboundedSender<RuntimeEvent>, cmd: BoundCommand) -> AppResult<()> {
+    send_action(tx, Action::Command(cmd))
 }

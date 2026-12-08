@@ -19,6 +19,7 @@ dev-tools = ["dep:serde_json"]
 
 [dependencies]
 hayro = "0.9.0"
+vello_cpu = { version = "0.3.0", default-features = false, features = ["std", "u8_pipeline", "multithreading"] }
 kurbo = "0.13.0"
 crossterm = { version = "0.29.0", features = ["event-stream"] }
 clap = { version = "4.5.49", features = ["derive"] }
@@ -50,3 +51,7 @@ unwrap_used = "deny"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

@@ -4,15 +4,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use hayro::hayro_interpret::InterpreterSettings;
+use hayro::hayro_interpret::util::TransformExt;
 use hayro::hayro_syntax::Pdf;
+use hayro::hayro_syntax::page::Page;
 use hayro::vello_cpu::color::palette::css::WHITE;
-use hayro::vello_cpu::{Pixmap, peniko::ImageAlphaType};
-use hayro::{PixmapSettings, RenderCache, RenderSettings, render};
+use hayro::vello_cpu::{
+    Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit, peniko::ImageAlphaType,
+};
+use hayro::{RenderCache, RenderSettings, render_into};
+use kurbo::Affine;
 
 use crate::error::{AppError, AppResult};
 
 use super::outline::extract_outline_nodes;
-use super::text::extract_text_page_with_device;
+use super::text::TextExtractCaches;
 use super::{OutlineNode, RgbaFrame, TextPage};
 
 static NEXT_DOC_EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -28,40 +33,38 @@ impl DocEpoch {
 
 pub struct PdfDocument {
     path: PathBuf,
+    file_name: String,
     epoch: DocEpoch,
     page_count: NonZeroUsize,
     pdf: Pdf,
 }
 
-pub struct PdfRenderContext<'a> {
-    document: &'a PdfDocument,
-    render_cache: RenderCache<'a>,
-}
-
-impl PdfRenderContext<'_> {
-    pub fn render_page(&mut self, page: usize, scale: f32) -> AppResult<RgbaFrame> {
-        self.document
-            .render_page_with_cache(page, scale, &self.render_cache)
-    }
-}
-
 impl PdfDocument {
-    pub fn open(path: impl AsRef<Path>) -> AppResult<Self> {
-        let path = path.as_ref();
+    pub fn validate_path(path: &Path) -> AppResult<()> {
         if path.as_os_str().is_empty() {
             return Err(AppError::invalid_argument("pdf path must not be empty"));
         }
-        if !path.exists() {
-            return Err(AppError::io_with_context(
-                std::io::Error::new(std::io::ErrorKind::NotFound, "missing file"),
-                format!("pdf file not found: {}", path.display()),
-            ));
-        }
-        if !path.is_file() {
+        let meta = match std::fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(AppError::io_with_context(
+                    err,
+                    format!("pdf file not found: {}", path.display()),
+                ));
+            }
+            Err(err) => return Err(err.into()),
+        };
+        if !meta.is_file() {
             return Err(AppError::invalid_argument(
                 "pdf path must be a regular file",
             ));
         }
+        Ok(())
+    }
+
+    pub fn open(path: impl AsRef<Path>) -> AppResult<Self> {
+        let path = path.as_ref();
+        Self::validate_path(path)?;
 
         let bytes = Arc::new(std::fs::read(path)?);
         Self::from_bytes(path.to_path_buf(), bytes)
@@ -79,8 +82,15 @@ impl PdfDocument {
         let page_count = NonZeroUsize::new(pdf.pages().len())
             .ok_or_else(|| AppError::invalid_argument("pdf has no pages"))?;
 
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| path.display().to_string());
+
         Ok(Self {
             path,
+            file_name,
             epoch: DocEpoch::next(),
             page_count,
             pdf,
@@ -91,12 +101,8 @@ impl PdfDocument {
         &self.path
     }
 
-    pub fn file_name(&self) -> String {
-        self.path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| self.path.display().to_string())
+    pub fn file_name(&self) -> &str {
+        &self.file_name
     }
 
     pub fn epoch(&self) -> DocEpoch {
@@ -107,78 +113,117 @@ impl PdfDocument {
         self.page_count.get()
     }
 
-    pub fn page_dimensions(&self, page: usize) -> AppResult<(f32, f32)> {
-        let page_ref = self
-            .pdf
+    fn page(&self, page: usize) -> AppResult<&Page<'_>> {
+        self.pdf
             .pages()
             .get(page)
-            .ok_or(AppError::invalid_argument("page index is out of range"))?;
-        Ok(page_ref.render_dimensions())
+            .ok_or(AppError::invalid_argument("page index is out of range"))
+    }
+
+    pub fn page_dimensions(&self, page: usize) -> AppResult<(f32, f32)> {
+        Ok(self.page(page)?.render_dimensions())
     }
 
     pub fn render_context(&self) -> PdfRenderContext<'_> {
         PdfRenderContext {
             document: self,
             render_cache: RenderCache::new(),
+            vello_ctx: None,
+            vello_resources: Resources::new(),
         }
     }
 
-    fn render_page_with_cache<'a>(
-        &'a self,
-        page: usize,
-        scale: f32,
-        render_cache: &RenderCache<'a>,
-    ) -> AppResult<RgbaFrame> {
-        if page >= self.page_count() {
-            return Err(AppError::invalid_argument("page index is out of range"));
+    pub fn text_extract_context(&self) -> PdfTextExtractContext<'_> {
+        PdfTextExtractContext {
+            document: self,
+            caches: TextExtractCaches::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub fn extract_text_page(&self, page: usize) -> AppResult<TextPage> {
+        self.text_extract_context().extract_text_page(page)
+    }
+
+    pub fn extract_outline(&self) -> AppResult<Vec<OutlineNode>> {
+        extract_outline_nodes(&self.pdf)
+    }
+}
+
+pub struct PdfRenderContext<'a> {
+    document: &'a PdfDocument,
+    render_cache: RenderCache<'a>,
+    vello_ctx: Option<RenderContext>,
+    vello_resources: Resources,
+}
+
+impl PdfRenderContext<'_> {
+    pub fn render_page(&mut self, page: usize, scale: f32) -> AppResult<RgbaFrame> {
         if !scale.is_finite() || scale <= 0.0 {
             return Err(AppError::invalid_argument(
                 "scale must be a positive finite value",
             ));
         }
 
-        let page_ref = self
-            .pdf
-            .pages()
-            .get(page)
-            .ok_or(AppError::invalid_argument("page index is out of range"))?;
-
-        let effective_scale =
-            super::clamp_scale_to_pixel_budget(scale, page_ref.render_dimensions());
-        let pixmap_settings = PixmapSettings {
-            x_scale: effective_scale,
-            y_scale: effective_scale,
-            bg_color: WHITE,
+        let page_ref = self.document.page(page)?;
+        let dims = page_ref.render_dimensions();
+        let effective_scale = super::clamp_scale_to_pixel_budget(scale, dims);
+        let width = ((dims.0 * effective_scale) as u16).max(1);
+        let height = ((dims.1 * effective_scale) as u16).max(1);
+        let ctx = match &mut self.vello_ctx {
+            Some(ctx) => {
+                if (ctx.width(), ctx.height()) == (width, height) {
+                    ctx.reset();
+                } else {
+                    ctx.reset_and_resize(width, height);
+                }
+                ctx
+            }
+            None => self.vello_ctx.insert(RenderContext::new(width, height)),
         };
+
+        let transform =
+            Affine::scale_non_uniform(f64::from(effective_scale), f64::from(effective_scale))
+                * page_ref.initial_transform(true).to_kurbo();
         let render_settings = RenderSettings::default();
         let interpreter_settings = InterpreterSettings::default();
-        let pixmap = render(
+        render_into(
             page_ref,
-            render_cache,
+            &self.render_cache,
             &interpreter_settings,
             &render_settings,
-            &pixmap_settings,
+            ctx,
+            transform,
+        );
+        ctx.flush();
+
+        let mut pixmap = Pixmap::new(ctx.width(), ctx.height());
+        ctx.render_with(
+            &mut pixmap,
+            &mut self.vello_resources,
+            RasterizerSettings {
+                target_init: TargetInit::Clear(WHITE),
+                ..Default::default()
+            },
         );
 
         Ok(RgbaFrame {
             width: pixmap.width() as u32,
             height: pixmap.height() as u32,
-            pixels: Arc::from(pixel_buffer_from_pixmap(pixmap)),
+            pixels: pixel_buffer_from_pixmap(pixmap),
         })
     }
+}
 
-    pub fn extract_text_page(&self, page: usize) -> AppResult<TextPage> {
-        let page_ref = self
-            .pdf
-            .pages()
-            .get(page)
-            .ok_or(AppError::invalid_argument("page index is out of range"))?;
-        Ok(extract_text_page_with_device(page_ref))
-    }
+pub struct PdfTextExtractContext<'a> {
+    document: &'a PdfDocument,
+    caches: TextExtractCaches<'a>,
+}
 
-    pub fn extract_outline(&self) -> AppResult<Vec<OutlineNode>> {
-        extract_outline_nodes(&self.pdf)
+impl PdfTextExtractContext<'_> {
+    pub fn extract_text_page(&mut self, page: usize) -> AppResult<TextPage> {
+        let page_ref = self.document.page(page)?;
+        Ok(self.caches.extract_page(page_ref))
     }
 }
 

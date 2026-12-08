@@ -23,28 +23,25 @@ mod ui;
 mod viewer;
 mod viewport;
 
-use std::sync::Arc;
-
 use crate::error::AppResult;
 use crate::pdf::PdfDocument;
 
-#[tokio::main(flavor = "multi_thread")]
-async fn main() {
+fn main() {
     #[cfg(feature = "dev-tools")]
-    if let Some(exit_code) = dev_tools::try_run().await {
+    if let Some(exit_code) = dev_tools::try_run() {
         std::process::exit(exit_code);
     }
 
-    if let Err(err) = run().await {
+    if let Err(err) = run() {
         eprintln!("{err}");
         std::process::exit(1);
     }
 }
 
-async fn run() -> AppResult<()> {
+fn run() -> AppResult<()> {
     let options = cli::parse();
-    let doc = Arc::new(PdfDocument::open(&options.pdf_path)?);
+    PdfDocument::validate_path(&options.pdf_path)?;
     let file_config = options.config.load()?;
     let config = options.overrides.merge_over(file_config).resolve()?;
-    runtime::run_interactive(doc, config).await
+    runtime::run_interactive(&options.pdf_path, config)
 }

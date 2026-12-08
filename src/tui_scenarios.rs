@@ -17,7 +17,7 @@ use crate::runtime::{
     DriverDecision, HeadlessConfig, HeadlessFrameSnapshot, HeadlessRunReport, HeadlessStep,
     RuntimeDriver, RuntimeEvent, RuntimeObservation, run_driver, run_headless,
 };
-use crate::terminal::{HeadlessTerminal, HeadlessTerminalHandle};
+use crate::terminal::{GraphicsContext, HeadlessTerminal, HeadlessTerminalHandle};
 use crate::viewer::Mode;
 
 struct TempPdf(TempPath);
@@ -810,6 +810,7 @@ async fn pending_key_sequence_clears_from_status_on_timeout_unbound_and_noop() {
         pdf.open_backend(),
         config,
         terminal,
+        GraphicsContext::headless_halfblocks(),
         false,
         TimeoutStatusDriver {
             handle,

@@ -1,22 +1,27 @@
+use std::borrow::Cow;
 use std::cell::RefCell;
+use std::sync::Arc;
+use std::time::Duration;
 
 use crossterm::terminal;
 use fast_image_resize as fr;
 use image::{DynamicImage, RgbaImage};
 use ratatui::Frame;
 use ratatui::buffer::CellDiffOption;
-use ratatui::layout::Rect;
+use ratatui::layout::{Rect, Size};
 use ratatui::widgets::Clear;
+use ratatui_image::picker::cap_parser::QueryStdioOptions;
 use ratatui_image::picker::{Capability, Picker, ProtocolType};
-use ratatui_image::protocol::StatefulProtocol;
-use ratatui_image::{FilterType, Resize, ResizeEncodeRender, StatefulImage};
+use ratatui_image::protocol::Protocol;
+use ratatui_image::protocol::halfblocks::{HalfBlock, Halfblocks};
+use ratatui_image::{FilterType, Image, Resize};
 
 use crate::config::GraphicsProtocol;
 use crate::error::{AppError, AppResult};
-use crate::pdf::RgbaFrame;
 
 const SIMD_FILTER: fr::FilterType = fr::FilterType::CatmullRom;
 const ENCODE_RESIZE_FILTER: FilterType = FilterType::Nearest;
+const STDIO_PROBE_TIMEOUT: Duration = Duration::from_millis(200);
 
 thread_local! {
     static SIMD_RESIZER: RefCell<fr::Resizer> = RefCell::new(fr::Resizer::new());
@@ -31,7 +36,8 @@ pub enum HorizontalAlign {
 
 #[derive(Debug, Clone)]
 pub struct GraphicsContext {
-    picker: Picker,
+    picker: Arc<Picker>,
+    preview_picker: Arc<Picker>,
     protocol_type: ProtocolType,
     cell_px: (u16, u16),
 }
@@ -40,8 +46,17 @@ impl GraphicsContext {
     fn from_picker(picker: Picker) -> Self {
         let protocol_type = picker.protocol_type();
         let cell_px = (picker.font_size().width, picker.font_size().height);
+        let picker = Arc::new(picker);
+        let preview_picker = if protocol_type == ProtocolType::Halfblocks {
+            Arc::clone(&picker)
+        } else {
+            let mut preview = (*picker).clone();
+            preview.set_protocol_type(ProtocolType::Halfblocks);
+            Arc::new(preview)
+        };
         Self {
             picker,
+            preview_picker,
             protocol_type,
             cell_px,
         }
@@ -53,23 +68,26 @@ impl GraphicsContext {
 
     #[cfg(any(test, feature = "dev-tools"))]
     pub fn headless_halfblocks() -> Self {
-        Self::from_picker(Picker::halfblocks())
+        Self::headless_for_protocol(ProtocolType::Halfblocks)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "dev-tools"))]
     pub fn headless_for_protocol(protocol_type: ProtocolType) -> Self {
         let mut picker = Picker::halfblocks();
         picker.set_protocol_type(protocol_type);
         Self::from_picker(picker)
     }
 
-    pub fn picker_for_quality(&self, preview: bool) -> Picker {
-        if !preview || self.protocol_type == ProtocolType::Halfblocks {
-            return self.picker.clone();
+    pub fn picker_for_quality(&self, preview: bool) -> Arc<Picker> {
+        if preview {
+            Arc::clone(&self.preview_picker)
+        } else {
+            Arc::clone(&self.picker)
         }
-        let mut preview_picker = self.picker.clone();
-        preview_picker.set_protocol_type(ProtocolType::Halfblocks);
-        preview_picker
+    }
+
+    pub fn uses_preview(&self) -> bool {
+        self.protocol_type != ProtocolType::Halfblocks
     }
 
     pub fn cell_px(&self) -> (u16, u16) {
@@ -85,15 +103,39 @@ impl GraphicsContext {
     }
 }
 
+pub struct RgbaPixels<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Cow<'a, [u8]>,
+}
+
+impl<'a> RgbaPixels<'a> {
+    pub fn borrowed(width: u32, height: u32, pixels: &'a [u8]) -> Self {
+        Self {
+            width,
+            height,
+            pixels: Cow::Borrowed(pixels),
+        }
+    }
+
+    pub fn owned(width: u32, height: u32, pixels: Vec<u8>) -> Self {
+        Self {
+            width,
+            height,
+            pixels: Cow::Owned(pixels),
+        }
+    }
+}
+
 pub struct EncodedSlot {
-    pub protocol: Box<StatefulProtocol>,
+    pub protocol: Protocol,
     pub fit_area: Rect,
     pub cost_bytes: usize,
 }
 
 pub fn encode_slot_protocol(
     picker: &Picker,
-    frame: RgbaFrame,
+    frame: RgbaPixels<'_>,
     target_rect: Rect,
     cell_px: (u16, u16),
     align: HorizontalAlign,
@@ -107,24 +149,96 @@ pub fn encode_slot_protocol(
         align,
         allow_upscale,
     );
-    let resized = resize_frame_for_area(frame, fit_area, cell_px, allow_upscale)?;
-    let image_bytes = resized.byte_len();
-    let image = RgbaImage::from_raw(resized.width, resized.height, resized.to_pixels_vec()).ok_or(
-        AppError::invalid_argument("rgba frame pixels length does not match dimensions"),
-    )?;
-    let mut protocol = picker.new_resize_protocol(DynamicImage::ImageRgba8(image));
-    protocol.resize_encode(&Resize::Fit(Some(ENCODE_RESIZE_FILTER)), fit_area.into());
-    if let Some(Err(_)) = protocol.last_encoding_result() {
-        return Err(AppError::unsupported(
-            "failed to encode image for terminal graphics protocol",
-        ));
+
+    if picker.protocol_type() == ProtocolType::Halfblocks {
+        return encode_halfblocks(frame, fit_area);
     }
-    let cost_bytes = image_bytes.max(1024);
+    encode_raster_protocol(picker, frame, fit_area, cell_px, align, allow_upscale)
+}
+
+fn rgba_image_from_vec(width: u32, height: u32, pixels: Vec<u8>) -> AppResult<RgbaImage> {
+    RgbaImage::from_raw(width, height, pixels).ok_or(AppError::invalid_argument(
+        "rgba frame pixels length does not match dimensions",
+    ))
+}
+
+fn encode_halfblocks(frame: RgbaPixels<'_>, fit_area: Rect) -> AppResult<EncodedSlot> {
+    let dst_w = u32::from(fit_area.width.max(1));
+    let dst_h = u32::from(fit_area.height.max(1)).saturating_mul(2);
+    let (out_w, out_h, pixels) = resize_rgba_to(frame, dst_w, dst_h)?;
+    let image_bytes = pixels.len();
+    let image = rgba_image_from_vec(out_w, out_h, pixels)?;
+    let hb = Halfblocks::new(
+        DynamicImage::ImageRgba8(image),
+        Size::new(fit_area.width.max(1), fit_area.height.max(1)),
+    )
+    .map_err(|_| AppError::unsupported("failed to encode image for halfblocks protocol"))?;
+    let protocol = Protocol::Halfblocks(hb);
+    let cost_bytes = estimate_protocol_cost(&protocol, image_bytes);
     Ok(EncodedSlot {
-        protocol: Box::new(protocol),
+        protocol,
         fit_area,
         cost_bytes,
     })
+}
+
+fn encode_raster_protocol(
+    picker: &Picker,
+    frame: RgbaPixels<'_>,
+    fit_area: Rect,
+    cell_px: (u16, u16),
+    align: HorizontalAlign,
+    allow_upscale: bool,
+) -> AppResult<EncodedSlot> {
+    let (src_w, src_h) = (frame.width, frame.height);
+    let max_w = u32::from(fit_area.width.max(1)).saturating_mul(u32::from(cell_px.0.max(1)));
+    let max_h = u32::from(fit_area.height.max(1)).saturating_mul(u32::from(cell_px.1.max(1)));
+    let (out_w, out_h, pixels) = if let Some((dst_w, dst_h)) =
+        fit_resize_dimensions(src_w, src_h, max_w, max_h, allow_upscale)
+    {
+        resize_rgba_to(frame, dst_w, dst_h)?
+    } else {
+        (src_w, src_h, frame.pixels.into_owned())
+    };
+    let image_bytes = pixels.len();
+    let image = rgba_image_from_vec(out_w, out_h, pixels)?;
+    let protocol = picker
+        .new_protocol(
+            DynamicImage::ImageRgba8(image),
+            fit_area.into(),
+            Resize::Fit(Some(ENCODE_RESIZE_FILTER)),
+        )
+        .map_err(|_| {
+            AppError::unsupported("failed to encode image for terminal graphics protocol")
+        })?;
+    let proto_size = protocol.size();
+    let final_fit_area =
+        if proto_size.width == fit_area.width && proto_size.height == fit_area.height {
+            fit_area
+        } else {
+            align_rect_within(fit_area, proto_size.width, proto_size.height, align)
+        };
+    let cost_bytes = estimate_protocol_cost(&protocol, image_bytes);
+    Ok(EncodedSlot {
+        protocol,
+        fit_area: final_fit_area,
+        cost_bytes,
+    })
+}
+
+fn estimate_protocol_cost(protocol: &Protocol, image_bytes: usize) -> usize {
+    match protocol {
+        Protocol::Halfblocks(_) => {
+            let size = protocol.size();
+            usize::from(size.width)
+                .saturating_mul(usize::from(size.height))
+                .saturating_mul(std::mem::size_of::<HalfBlock>())
+        }
+        Protocol::Sixel(s) => s.data.len(),
+        Protocol::ITerm2(i) => i.data.len(),
+        Protocol::Kitty(_) => image_bytes.saturating_mul(4) / 3,
+    }
+    .max(1024)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -221,9 +335,9 @@ impl<K: Copy + Eq> GraphicsBlitter<K> {
     pub fn draw_slot(
         &mut self,
         frame: &mut Frame<'_>,
-        encoded: &mut EncodedSlot,
+        encoded: &EncodedSlot,
         params: DrawSlotParams<K>,
-    ) -> AppResult<()> {
+    ) {
         let DrawSlotParams {
             slot_index,
             key,
@@ -235,26 +349,15 @@ impl<K: Copy + Eq> GraphicsBlitter<K> {
             && self.last_drawn_areas.get(slot_index).copied().flatten() == Some(render_area)
         {
             preserve_terminal_area(frame, render_area);
-            return Ok(());
+            return;
         }
 
-        frame.render_stateful_widget(
-            StatefulImage::<StatefulProtocol>::default()
-                .resize(Resize::Fit(Some(ENCODE_RESIZE_FILTER))),
-            render_area,
-            encoded.protocol.as_mut(),
-        );
-        if let Some(Err(_)) = encoded.protocol.last_encoding_result() {
-            return Err(AppError::unsupported(
-                "failed to encode image for terminal graphics protocol",
-            ));
-        }
+        frame.render_widget(Image::new(&encoded.protocol), render_area);
 
         if slot_index < 2 {
             self.last_drawn_keys[slot_index] = Some(key);
             self.last_drawn_areas[slot_index] = Some(render_area);
         }
-        Ok(())
     }
 }
 
@@ -358,24 +461,15 @@ pub fn fit_resize_dimensions(
     }
 }
 
-fn resize_frame_for_area(
-    frame: RgbaFrame,
-    area: Rect,
-    cell_px: (u16, u16),
-    allow_upscale: bool,
-) -> AppResult<RgbaFrame> {
-    let max_w = u32::from(area.width.max(1)).saturating_mul(u32::from(cell_px.0.max(1)));
-    let max_h = u32::from(area.height.max(1)).saturating_mul(u32::from(cell_px.1.max(1)));
-    let Some((dst_w, dst_h)) =
-        fit_resize_dimensions(frame.width, frame.height, max_w, max_h, allow_upscale)
-    else {
-        return Ok(frame);
-    };
+fn resize_rgba_to(frame: RgbaPixels<'_>, dst_w: u32, dst_h: u32) -> AppResult<(u32, u32, Vec<u8>)> {
+    if frame.width == dst_w && frame.height == dst_h {
+        return Ok((dst_w, dst_h, frame.pixels.into_owned()));
+    }
 
     let src = fr::images::ImageRef::new(
         frame.width,
         frame.height,
-        &frame.pixels,
+        frame.pixels.as_ref(),
         fr::PixelType::U8x4,
     )
     .map_err(|_| {
@@ -388,41 +482,57 @@ fn resize_frame_for_area(
             .resize(&src, &mut dst, &options)
             .map_err(|_| AppError::unsupported("failed to resize frame with SIMD"))
     })?;
-    Ok(RgbaFrame {
-        width: dst_w,
-        height: dst_h,
-        pixels: dst.into_vec().into(),
-    })
+    Ok((dst_w, dst_h, dst.into_vec()))
+}
+
+fn query_stdio_picker(blacklist_protocols: Vec<ProtocolType>) -> Picker {
+    let options = QueryStdioOptions {
+        timeout: STDIO_PROBE_TIMEOUT,
+        blacklist_protocols,
+        ..QueryStdioOptions::default()
+    };
+    Picker::from_query_stdio_with_options(options).unwrap_or_else(|_| Picker::halfblocks())
+}
+
+fn explicit_protocol_type(protocol: GraphicsProtocol) -> Option<ProtocolType> {
+    match protocol {
+        GraphicsProtocol::Auto => None,
+        GraphicsProtocol::Halfblocks => Some(ProtocolType::Halfblocks),
+        GraphicsProtocol::Sixel => Some(ProtocolType::Sixel),
+        GraphicsProtocol::Kitty => Some(ProtocolType::Kitty),
+        GraphicsProtocol::Iterm2 => Some(ProtocolType::Iterm2),
+    }
+}
+
+fn picker_with_cell_size(cell_px: (u16, u16), protocol_type: ProtocolType) -> Picker {
+    #[allow(deprecated)]
+    let mut picker = Picker::from_fontsize(cell_px.into());
+    picker.set_protocol_type(protocol_type);
+    picker
 }
 
 fn resolve_picker(requested: Option<GraphicsProtocol>) -> Picker {
-    let mut picker = match requested {
-        None | Some(GraphicsProtocol::Auto) => {
-            Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks())
-        }
-        Some(GraphicsProtocol::Halfblocks) => Picker::halfblocks(),
-        Some(protocol) => {
-            let mut p = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
-            p.set_protocol_type(match protocol {
-                GraphicsProtocol::Sixel => ProtocolType::Sixel,
-                GraphicsProtocol::Kitty => ProtocolType::Kitty,
-                GraphicsProtocol::Iterm2 => ProtocolType::Iterm2,
-                GraphicsProtocol::Auto | GraphicsProtocol::Halfblocks => ProtocolType::Halfblocks,
-            });
-            p
+    let window_cell_px = cell_size_from_window_size();
+    let mut picker = match requested.and_then(explicit_protocol_type) {
+        None => query_stdio_picker(Vec::new()),
+        Some(ProtocolType::Halfblocks) => Picker::halfblocks(),
+        Some(protocol_type) => {
+            if let Some(cell_px) = window_cell_px {
+                return picker_with_cell_size(cell_px, protocol_type);
+            }
+            let mut queried = query_stdio_picker(vec![ProtocolType::Kitty, ProtocolType::Sixel]);
+            queried.set_protocol_type(protocol_type);
+            queried
         }
     };
 
     let protocol_type = picker.protocol_type();
     let current_font = (picker.font_size().width, picker.font_size().height);
-    let resolved = cell_size_from_window_size().or_else(|| cell_size_from_caps(&picker));
+    let resolved = window_cell_px.or_else(|| cell_size_from_caps(&picker));
     if let Some(cell_px) = resolved
         && cell_px != current_font
     {
-        #[allow(deprecated)]
-        let mut rebuilt = Picker::from_fontsize(cell_px.into());
-        rebuilt.set_protocol_type(protocol_type);
-        picker = rebuilt;
+        picker = picker_with_cell_size(cell_px, protocol_type);
     }
     picker
 }

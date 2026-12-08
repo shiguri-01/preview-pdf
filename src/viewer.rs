@@ -101,6 +101,7 @@ pub struct Viewer {
     pub viewport: ViewportState,
     pub overlay: Overlay,
     search: Search,
+    search_prewarmed_epoch: Option<DocEpoch>,
     pub history: JumpHistory,
     pub outline: OutlineCache,
     pub notice: Option<Notice>,
@@ -126,6 +127,7 @@ impl Viewer {
             viewport,
             overlay: Overlay::None,
             search,
+            search_prewarmed_epoch: None,
             history: JumpHistory::default(),
             outline: OutlineCache::default(),
             notice: None,
@@ -137,6 +139,14 @@ impl Viewer {
 
     pub fn search_state(&self) -> &SearchState {
         self.search.state()
+    }
+
+    pub fn ensure_search_prewarmed(&mut self) {
+        let epoch = self.doc.epoch();
+        if self.search_prewarmed_epoch != Some(epoch) {
+            self.search_prewarmed_epoch = Some(epoch);
+            self.search.prewarm(Arc::clone(&self.doc));
+        }
     }
 
     #[cfg(any(test, feature = "dev-tools"))]

@@ -143,12 +143,37 @@ impl RuntimeDriver for InteractiveDriver {
     }
 }
 
-pub async fn run_interactive(doc: Arc<PdfDocument>, config: AppConfig) -> AppResult<()> {
+pub(crate) fn block_on_current_thread<T, F>(future: F) -> AppResult<T>
+where
+    F: std::future::Future<Output = AppResult<T>>,
+{
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .map_err(|source| AppError::io_with_context(source, "initializing async runtime"))?;
+    rt.block_on(future)
+}
+
+pub fn run_interactive(pdf_path: &Path, config: AppConfig) -> AppResult<()> {
+    let open_path = pdf_path.to_path_buf();
+    let doc_handle = std::thread::Builder::new()
+        .name("pvf-open".to_string())
+        .spawn(move || PdfDocument::open(&open_path).map(Arc::new))
+        .ok();
+
     let terminal = InteractiveTerminal::enter().map_err(|source| {
         AppError::io_with_context(source, "entering interactive terminal session")
     })?;
     let graphics = GraphicsContext::probe_interactive(config.graphics_protocol);
-    run_with_surface(
+
+    let doc = match doc_handle {
+        Some(handle) => handle
+            .join()
+            .map_err(|_| AppError::unsupported("PDF loader thread panicked"))??,
+        None => Arc::new(PdfDocument::open(pdf_path)?),
+    };
+
+    block_on_current_thread(run_with_surface(
         doc,
         config,
         terminal,
@@ -156,8 +181,7 @@ pub async fn run_interactive(doc: Arc<PdfDocument>, config: AppConfig) -> AppRes
         true,
         false,
         InteractiveDriver,
-    )
-    .await
+    ))
 }
 
 #[cfg(any(test, feature = "dev-tools"))]
@@ -278,10 +302,10 @@ pub async fn run_driver<D: RuntimeDriver>(
     doc: Arc<PdfDocument>,
     config: AppConfig,
     terminal: HeadlessTerminal,
+    graphics: GraphicsContext,
     collect_metrics: bool,
     driver: D,
 ) -> AppResult<D::Output> {
-    let graphics = GraphicsContext::headless_halfblocks();
     run_with_surface(
         doc,
         config,
@@ -382,7 +406,7 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
     let (tx, mut rx) = unbounded_channel::<RuntimeEvent>();
     let sink = Arc::new(RuntimeSink { tx: tx.clone() });
 
-    let search = Search::new(Arc::clone(&doc), sink.clone());
+    let search = Search::new(sink.clone());
     let mut viewer = Viewer::new(Arc::clone(&doc), &config, search);
     let mut resolver = SequenceResolver::new(config.keymap.clone(), config.sequence_timeout);
     let mut render = RenderEngine::new(config.worker_threads, graphics, sink, &viewer);
@@ -448,7 +472,7 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
                         presentation,
                         zoom: viewer.viewport.zoom,
                         notice: viewer.notice.as_ref(),
-                        file_name: &file_name,
+                        file_name,
                         page_count,
                         right_segment: right_seg.as_deref(),
                     };
@@ -470,6 +494,9 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
 
             if let Some(max_scroll) = clamped_help_max {
                 viewer.clamp_help_scroll(max_scroll);
+            }
+            if render.has_ever_drawn_image {
+                viewer.ensure_search_prewarmed();
             }
             dirty = false;
         }
@@ -636,13 +663,15 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
                     }
                 }
                 RuntimeEvent::RasterComplete(res) => {
-                    if render.on_raster_complete(res, viewer.doc.epoch()) {
+                    let visible = viewer.viewport.visible_pages(viewer.doc.page_count());
+                    if render.on_raster_complete(res, viewer.doc.epoch(), visible) {
                         dirty = true;
                         render.perf.record_redraw(RedrawReason::RenderComplete);
                     }
                 }
                 RuntimeEvent::EncodeComplete(res) => {
-                    if render.on_encode_complete(res, viewer.doc.epoch()) {
+                    let visible = viewer.viewport.visible_pages(viewer.doc.page_count());
+                    if render.on_encode_complete(res, viewer.doc.epoch(), visible) {
                         dirty = true;
                         render.perf.record_redraw(RedrawReason::RenderComplete);
                     }

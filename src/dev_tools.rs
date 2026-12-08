@@ -10,11 +10,13 @@ use unicode_width::UnicodeWidthStr;
 use crate::config::AppConfig;
 use crate::error::{AppError, AppResult};
 use crate::pdf::PdfDocument;
-use crate::perf::{PerfScenarioId, PerfSuiteConfig, run_suite, write_report};
-use crate::runtime::{HeadlessConfig, HeadlessFrameSnapshot, HeadlessStep, run_headless};
+use crate::perf::{PerfProtocol, PerfScenarioId, PerfSuiteConfig, run_suite, write_report};
+use crate::runtime::{
+    HeadlessConfig, HeadlessFrameSnapshot, HeadlessStep, block_on_current_thread, run_headless,
+};
 use crate::viewer::NoticeLevel;
 
-pub(crate) async fn try_run() -> Option<i32> {
+pub(crate) fn try_run() -> Option<i32> {
     let mut args = std::env::args_os();
     let _bin = args.next();
     let command = args.next()?;
@@ -23,7 +25,7 @@ pub(crate) async fn try_run() -> Option<i32> {
         let mut argv = vec![OsString::from("pvf tui-dump")];
         argv.extend(args);
         let cli = TuiDumpCli::parse_from(argv);
-        return Some(match run_tui_dump(cli).await {
+        return Some(match run_tui_dump(cli) {
             Ok(()) => 0,
             Err(err) => {
                 eprintln!("{err}");
@@ -36,7 +38,7 @@ pub(crate) async fn try_run() -> Option<i32> {
         let mut argv = vec![OsString::from("pvf perf")];
         argv.extend(args);
         let args = PerfCli::parse_from(argv);
-        return Some(run_perf(args).await);
+        return Some(run_perf(args));
     }
 
     None
@@ -64,7 +66,7 @@ struct TuiDumpCli {
     each_step: bool,
 }
 
-async fn run_tui_dump(cli: TuiDumpCli) -> AppResult<()> {
+fn run_tui_dump(cli: TuiDumpCli) -> AppResult<()> {
     let steps = parse_cli_steps(cli.keys.as_deref())?;
     let doc = Arc::new(PdfDocument::open(&cli.pdf)?);
     let config = HeadlessConfig {
@@ -74,7 +76,7 @@ async fn run_tui_dump(cli: TuiDumpCli) -> AppResult<()> {
         ..HeadlessConfig::default()
     };
 
-    let report = run_headless(doc, AppConfig::default(), config, steps).await?;
+    let report = block_on_current_thread(run_headless(doc, AppConfig::default(), config, steps))?;
     let mut stdout = io::stdout().lock();
     if cli.each_step {
         for (index, frame) in report.frames.iter().enumerate() {
@@ -164,6 +166,9 @@ struct PerfCli {
     #[arg(long, value_name = "ID|all")]
     scenario: Vec<String>,
 
+    #[arg(long, value_enum, default_value_t = PerfProtocol::Halfblocks)]
+    protocol: PerfProtocol,
+
     #[arg(long, default_value_t = 1)]
     warmup: usize,
 
@@ -186,6 +191,7 @@ impl PerfCli {
         Ok(PerfSuiteConfig {
             pdf_path: self.pdf_path.clone(),
             scenarios,
+            protocol: self.protocol,
             warmup_iterations: self.warmup,
             measured_iterations: self.iterations,
             page_steps: self.page_steps,
@@ -194,7 +200,7 @@ impl PerfCli {
     }
 }
 
-async fn run_perf(args: PerfCli) -> i32 {
+fn run_perf(args: PerfCli) -> i32 {
     let config = match args.suite_config() {
         Ok(config) => config,
         Err(err) => {
@@ -203,8 +209,7 @@ async fn run_perf(args: PerfCli) -> i32 {
         }
     };
 
-    match run_suite(config)
-        .await
+    match block_on_current_thread(run_suite(config))
         .and_then(|report| write_report(&report, args.out.as_deref()))
     {
         Ok(()) => 0,

@@ -52,21 +52,16 @@ where
     }
 
     pub(crate) fn get(&mut self, key: &K) -> Option<&V> {
-        if self.entries.peek(key).is_some() {
-            self.hits += 1;
-            return self.entries.get(key).map(|entry| &entry.value);
+        match self.entries.get(key) {
+            Some(entry) => {
+                self.hits += 1;
+                Some(&entry.value)
+            }
+            None => {
+                self.misses += 1;
+                None
+            }
         }
-        self.misses += 1;
-        None
-    }
-
-    pub(crate) fn get_mut(&mut self, key: &K) -> Option<&mut V> {
-        if self.entries.peek(key).is_some() {
-            self.hits += 1;
-            return self.entries.get_mut(key).map(|entry| &mut entry.value);
-        }
-        self.misses += 1;
-        None
     }
 
     pub(crate) fn peek(&self, key: &K) -> Option<&V> {
@@ -165,9 +160,10 @@ where
         self.hits as f64 / lookups as f64
     }
 
-    fn eviction_required_for_insert(&self, key: &K, cost_bytes: usize) -> bool {
-        let replaced_bytes = self.entries.peek(key).map_or(0, |entry| entry.cost_bytes);
-        let projected_len = if self.entries.peek(key).is_some() {
+    fn projected_usage_for_insert(&self, key: &K, cost_bytes: usize) -> (usize, usize) {
+        let existing = self.entries.peek(key);
+        let replaced_bytes = existing.map_or(0, |entry| entry.cost_bytes);
+        let projected_len = if existing.is_some() {
             self.entries.len()
         } else {
             self.entries.len() + 1
@@ -176,6 +172,11 @@ where
             .memory_bytes
             .saturating_sub(replaced_bytes)
             .saturating_add(cost_bytes);
+        (projected_len, projected_memory)
+    }
+
+    fn eviction_required_for_insert(&self, key: &K, cost_bytes: usize) -> bool {
+        let (projected_len, projected_memory) = self.projected_usage_for_insert(key, cost_bytes);
         projected_len > self.limits.max_entries
             || projected_memory > self.limits.memory_budget_bytes
     }
@@ -187,16 +188,8 @@ where
         allow_single_oversize: bool,
         protected: &[K],
     ) -> bool {
-        let replaced_bytes = self.entries.peek(key).map_or(0, |entry| entry.cost_bytes);
-        let mut projected_len = if self.entries.peek(key).is_some() {
-            self.entries.len()
-        } else {
-            self.entries.len() + 1
-        };
-        let mut projected_memory = self
-            .memory_bytes
-            .saturating_sub(replaced_bytes)
-            .saturating_add(cost_bytes);
+        let (mut projected_len, mut projected_memory) =
+            self.projected_usage_for_insert(key, cost_bytes);
         for (entry_key, entry) in self.entries.iter() {
             if self.fits_limits(
                 projected_len,

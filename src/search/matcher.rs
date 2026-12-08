@@ -93,36 +93,31 @@ fn build_hit_snippet(
             ch
         }
     };
-    let before: String = glyphs[context_start..match_start]
-        .iter()
-        .map(|glyph| normalize_char(glyph.ch))
-        .collect();
-    let matched: String = glyphs[match_start..=match_end]
-        .iter()
-        .map(|glyph| normalize_char(glyph.ch))
-        .collect();
-    let after: String = glyphs[match_end + 1..context_end]
-        .iter()
-        .map(|glyph| normalize_char(glyph.ch))
-        .collect();
 
-    let mut snippet = String::new();
+    let mut snippet = String::with_capacity(context_end - context_start + 6);
     if context_start > 0 {
         snippet.push('…');
     }
-    snippet.push_str(&before);
-    let snip_start = (!matched.is_empty()).then_some(snippet.len());
-    snippet.push_str(&matched);
-    let snip_end = (!matched.is_empty()).then_some(snippet.len());
-    snippet.push_str(&after);
+    for glyph in &glyphs[context_start..match_start] {
+        snippet.push(normalize_char(glyph.ch));
+    }
+    let snip_start = snippet.len();
+    for glyph in &glyphs[match_start..=match_end] {
+        snippet.push(normalize_char(glyph.ch));
+    }
+    let snip_end = snippet.len();
+    let has_match = snip_end > snip_start;
+    for glyph in &glyphs[match_end + 1..context_end] {
+        snippet.push(normalize_char(glyph.ch));
+    }
     if context_end < glyphs.len() {
         snippet.push('…');
     }
 
     SnippetPresentation {
         text: snippet,
-        match_start: snip_start,
-        match_end: snip_end,
+        match_start: has_match.then_some(snip_start),
+        match_end: has_match.then_some(snip_end),
     }
 }
 
@@ -147,10 +142,6 @@ fn locate_occurrences_with_strategy(
         return Vec::new();
     }
 
-    let char_byte_offsets: Vec<usize> = search_text
-        .char_indices()
-        .map(|(offset, _)| offset)
-        .collect();
     let query_char_len = query_text.chars().count();
     if query_char_len == 0 || query_char_len > char_map.len() {
         return Vec::new();
@@ -158,16 +149,17 @@ fn locate_occurrences_with_strategy(
 
     let mut occurrences = Vec::new();
     let mut cursor_byte = 0;
+    let mut last_char_byte = 0;
+    let mut last_char_index = 0;
     while cursor_byte <= search_text.len() {
         let Some(relative_match_byte) = search_text[cursor_byte..].find(&query_text) else {
             break;
         };
         let match_byte = cursor_byte + relative_match_byte;
-        let match_char_start = char_byte_offsets
-            .binary_search(&match_byte)
-            .expect("str::find returned a non-character-boundary offset");
-        let glyph_start = char_map[match_char_start];
-        let glyph_end = char_map[match_char_start + query_char_len - 1];
+        last_char_index += search_text[last_char_byte..match_byte].chars().count();
+        last_char_byte = match_byte;
+        let glyph_start = char_map[last_char_index];
+        let glyph_end = char_map[last_char_index + query_char_len - 1];
         let rects = merge_text_glyph_rects(&glyphs[glyph_start..=glyph_end]);
         occurrences.push(SearchOccurrence {
             match_start: glyph_start,
@@ -188,8 +180,8 @@ fn normalize_glyphs_for_search(
     case_sensitive: bool,
     ignore_whitespace: bool,
 ) -> (String, Vec<usize>) {
-    let mut search_text = String::new();
-    let mut char_map = Vec::new();
+    let mut search_text = String::with_capacity(glyphs.len());
+    let mut char_map = Vec::with_capacity(glyphs.len());
 
     for (glyph_index, glyph) in glyphs.iter().enumerate() {
         if ignore_whitespace && glyph.ch.is_whitespace() {

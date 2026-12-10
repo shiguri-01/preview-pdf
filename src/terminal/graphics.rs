@@ -1,5 +1,7 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::env;
+use std::io::{self, IsTerminal};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -459,6 +461,48 @@ fn query_stdio_picker(blacklist_protocols: Vec<ProtocolType>) -> Picker {
     Picker::from_query_stdio_with_options(options).unwrap_or_else(|_| Picker::halfblocks())
 }
 
+fn non_tty_stdin_picker(window_cell_px: Option<(u16, u16)>) -> Picker {
+    // Never probe stdio or spawn a blocking TTY reader when stdin is redirected:
+    // ratatui-image's stdio probe reads from stdin, and a detached TTY reader
+    // would race with crossterm's EventStream on timeout.
+    if !io::stdout().is_terminal() {
+        return Picker::halfblocks();
+    }
+    let Some(cell_px) = window_cell_px else {
+        return Picker::halfblocks();
+    };
+    #[allow(deprecated)]
+    let mut picker = Picker::from_fontsize(cell_px.into());
+    if picker.protocol_type() == ProtocolType::Halfblocks
+        && let Some(protocol) = kitty_protocol_from_env()
+    {
+        picker.set_protocol_type(protocol);
+    }
+    picker
+}
+
+fn kitty_protocol_from_env() -> Option<ProtocolType> {
+    kitty_protocol_from_env_vars(
+        env::var("TERM").ok().as_deref(),
+        env::var("TERM_PROGRAM").ok().as_deref(),
+    )
+}
+
+fn kitty_protocol_from_env_vars(
+    term: Option<&str>,
+    term_program: Option<&str>,
+) -> Option<ProtocolType> {
+    if term.is_some_and(|t| t.starts_with("tmux")) || term_program == Some("tmux") {
+        return None;
+    }
+    if matches!(term, Some("xterm-kitty" | "xterm-ghostty"))
+        || matches!(term_program, Some("kitty" | "ghostty"))
+    {
+        return Some(ProtocolType::Kitty);
+    }
+    None
+}
+
 fn explicit_protocol_type(protocol: GraphicsProtocol) -> Option<ProtocolType> {
     match protocol {
         GraphicsProtocol::Auto => None,
@@ -478,14 +522,25 @@ fn picker_with_cell_size(cell_px: (u16, u16), protocol_type: ProtocolType) -> Pi
 
 fn resolve_picker(requested: Option<GraphicsProtocol>) -> Picker {
     let window_cell_px = cell_size_from_window_size();
+    let stdin_is_tty = io::stdin().is_terminal();
     let mut picker = match requested.and_then(explicit_protocol_type) {
-        None => query_stdio_picker(Vec::new()),
+        None => {
+            if stdin_is_tty {
+                query_stdio_picker(Vec::new())
+            } else {
+                non_tty_stdin_picker(window_cell_px)
+            }
+        }
         Some(ProtocolType::Halfblocks) => Picker::halfblocks(),
         Some(protocol_type) => {
             if let Some(cell_px) = window_cell_px {
                 return picker_with_cell_size(cell_px, protocol_type);
             }
-            let mut queried = query_stdio_picker(vec![ProtocolType::Kitty, ProtocolType::Sixel]);
+            let mut queried = if stdin_is_tty {
+                query_stdio_picker(vec![ProtocolType::Kitty, ProtocolType::Sixel])
+            } else {
+                Picker::halfblocks()
+            };
             queried.set_protocol_type(protocol_type);
             queried
         }
@@ -517,4 +572,49 @@ fn cell_size_from_caps(picker: &Picker) -> Option<(u16, u16)> {
         Capability::CellSize(Some((w, h))) if *w > 0 && *h > 0 => Some((*w, *h)),
         _ => None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui_image::picker::ProtocolType;
+
+    use super::{kitty_protocol_from_env_vars, non_tty_stdin_picker};
+
+    #[test]
+    fn non_tty_stdin_picker_falls_back_to_halfblocks_without_cell_size() {
+        let picker = non_tty_stdin_picker(None);
+        assert_eq!(picker.protocol_type(), ProtocolType::Halfblocks);
+    }
+
+    #[test]
+    fn kitty_protocol_from_env_vars_detects_kitty_and_ghostty_outside_tmux() {
+        assert_eq!(
+            kitty_protocol_from_env_vars(Some("xterm-kitty"), None),
+            Some(ProtocolType::Kitty)
+        );
+        assert_eq!(
+            kitty_protocol_from_env_vars(Some("xterm-ghostty"), None),
+            Some(ProtocolType::Kitty)
+        );
+        assert_eq!(
+            kitty_protocol_from_env_vars(Some("xterm-256color"), Some("kitty")),
+            Some(ProtocolType::Kitty)
+        );
+        assert_eq!(
+            kitty_protocol_from_env_vars(Some("xterm-256color"), Some("ghostty")),
+            Some(ProtocolType::Kitty)
+        );
+        assert_eq!(
+            kitty_protocol_from_env_vars(Some("tmux-256color"), Some("kitty")),
+            None
+        );
+        assert_eq!(
+            kitty_protocol_from_env_vars(Some("xterm-kitty"), Some("tmux")),
+            None
+        );
+        assert_eq!(
+            kitty_protocol_from_env_vars(Some("xterm-256color"), Some("Apple_Terminal")),
+            None
+        );
+    }
 }

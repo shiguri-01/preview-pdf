@@ -18,7 +18,7 @@ use crate::runtime::{
     RuntimeDriver, RuntimeEvent, RuntimeObservation, run_driver, run_headless,
 };
 use crate::terminal::{GraphicsContext, HeadlessTerminal, HeadlessTerminalHandle};
-use crate::viewer::Mode;
+use crate::viewer::{Mode, NoticeLevel};
 
 struct TempPdf(TempPath);
 
@@ -856,5 +856,63 @@ async fn pending_key_sequence_clears_from_status_on_timeout_unbound_and_noop() {
         !status_line(after_noop).contains("keys g"),
         "expected keys status to clear on noop completed sequence, got: {:?}",
         status_line(after_noop)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stdin_document_renders_status_navigates_and_rejects_reload_cleanly() {
+    let bytes = build_pdf(&["Page One alpha", "Page Two needle"]);
+    let doc = Arc::new(PdfDocument::from_stdin(bytes.as_slice()).expect("stdin pdf should parse"));
+    let steps = vec![
+        HeadlessStep::snapshot("initial"),
+        HeadlessStep::keys("j").expect("j"),
+        HeadlessStep::snapshot("after-j"),
+        HeadlessStep::keys(":reload<enter>").expect("reload"),
+        HeadlessStep::snapshot("after-reload"),
+        HeadlessStep::keys("k").expect("k"),
+        HeadlessStep::snapshot("after-k"),
+    ];
+
+    let report = run_scenario(doc, HeadlessConfig::default(), steps).await;
+
+    let initial = snapshot(&report, "initial");
+    assert!(initial.viewer_has_image);
+    assert!(initial.notice.is_none());
+    assert!(
+        status_line(initial).contains("p.1/2") && status_line(initial).contains("<stdin>"),
+        "expected p.1/2 and <stdin> in initial status line, got: {:?}",
+        status_line(initial)
+    );
+
+    let after_j = snapshot(&report, "after-j");
+    assert_eq!(after_j.current_page, 1);
+    assert!(
+        status_line(after_j).contains("p.2/2") && status_line(after_j).contains("<stdin>"),
+        "expected p.2/2 and <stdin> after j, got: {:?}",
+        status_line(after_j)
+    );
+
+    let after_reload = snapshot(&report, "after-reload");
+    let notice = after_reload
+        .notice
+        .as_ref()
+        .expect("reload on stdin should emit notice");
+    assert_eq!(notice.level, NoticeLevel::Warning);
+    assert_eq!(notice.message, "cannot reload a document read from stdin");
+    assert!(
+        after_reload
+            .screen
+            .contains("notice: cannot reload a document read from stdin"),
+        "expected stdin reload warning in screen:\n{}",
+        after_reload.screen
+    );
+
+    let after_k = snapshot(&report, "after-k");
+    assert_eq!(after_k.current_page, 0);
+    assert!(after_k.notice.is_none());
+    assert!(
+        status_line(after_k).contains("p.1/2") && status_line(after_k).contains("<stdin>"),
+        "expected restored <stdin> status line after navigation, got: {:?}",
+        status_line(after_k)
     );
 }

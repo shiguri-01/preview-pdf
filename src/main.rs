@@ -23,8 +23,9 @@ mod ui;
 mod viewer;
 mod viewport;
 
+use std::io::IsTerminal;
+
 use crate::error::AppResult;
-use crate::pdf::PdfDocument;
 
 fn main() {
     #[cfg(feature = "dev-tools")]
@@ -40,8 +41,8 @@ fn main() {
 
 fn run() -> AppResult<()> {
     let options = cli::parse();
-    PdfDocument::validate_path(&options.pdf_path)?;
+    options.validate(std::io::stdin().is_terminal())?;
     let file_config = options.config.load()?;
     let config = options.overrides.merge_over(file_config).resolve()?;
-    runtime::run_interactive(&options.pdf_path, config)
+    runtime::run_interactive(&options.input, config)
 }

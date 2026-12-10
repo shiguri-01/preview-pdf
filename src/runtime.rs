@@ -12,13 +12,13 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use ratatui::layout::Rect;
 
 use crate::command::Action;
-use crate::config::AppConfig;
+use crate::config::{AppConfig, GraphicsProtocol};
 use crate::error::{AppError, AppResult};
 #[cfg(any(test, feature = "dev-tools"))]
 use crate::keymap::parse_key_sequence;
 use crate::keymap::{SequenceResolver, TimeoutResolution};
 use crate::metrics::{PerfStats, RedrawReason};
-use crate::pdf::PdfDocument;
+use crate::pdf::{InputSource, PdfDocument};
 use crate::render::RenderEngine;
 use crate::render::pool::{EncodeComplete, RasterComplete, RenderWorkerSink};
 use crate::search::{Search, SearchEvent, SearchEventSink};
@@ -154,23 +154,40 @@ where
     rt.block_on(future)
 }
 
-pub fn run_interactive(pdf_path: &Path, config: AppConfig) -> AppResult<()> {
-    let open_path = pdf_path.to_path_buf();
-    let doc_handle = std::thread::Builder::new()
-        .name("pvf-open".to_string())
-        .spawn(move || PdfDocument::open(&open_path).map(Arc::new))
-        .ok();
-
+fn enter_interactive_session(
+    requested_protocol: Option<GraphicsProtocol>,
+) -> AppResult<(InteractiveTerminal, GraphicsContext)> {
     let terminal = InteractiveTerminal::enter().map_err(|source| {
         AppError::io_with_context(source, "entering interactive terminal session")
     })?;
-    let graphics = GraphicsContext::probe_interactive(config.graphics_protocol);
+    let graphics = GraphicsContext::probe_interactive(requested_protocol);
+    Ok((terminal, graphics))
+}
 
-    let doc = match doc_handle {
-        Some(handle) => handle
-            .join()
-            .map_err(|_| AppError::unsupported("PDF loader thread panicked"))??,
-        None => Arc::new(PdfDocument::open(pdf_path)?),
+pub fn run_interactive(input: &InputSource, config: AppConfig) -> AppResult<()> {
+    let (doc, terminal, graphics) = match input {
+        InputSource::File(pdf_path) => {
+            let open_path = pdf_path.to_path_buf();
+            let doc_handle = std::thread::Builder::new()
+                .name("pvf-open".to_string())
+                .spawn(move || PdfDocument::open(&open_path).map(Arc::new))
+                .ok();
+
+            let (terminal, graphics) = enter_interactive_session(config.graphics_protocol)?;
+
+            let doc = match doc_handle {
+                Some(handle) => handle
+                    .join()
+                    .map_err(|_| AppError::unsupported("PDF loader thread panicked"))??,
+                None => Arc::new(PdfDocument::open(pdf_path)?),
+            };
+            (doc, terminal, graphics)
+        }
+        InputSource::Stdin => {
+            let doc = Arc::new(PdfDocument::open_stdin()?);
+            let (terminal, graphics) = enter_interactive_session(config.graphics_protocol)?;
+            (doc, terminal, graphics)
+        }
     };
 
     block_on_current_thread(run_with_surface(
@@ -415,9 +432,12 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
     }
 
     let _input_task = interactive_io.then(|| spawn_input_task(tx.clone()));
-    let _watcher = if interactive_io && config.watch_enabled {
+    let _watcher = if interactive_io
+        && config.watch_enabled
+        && let Some(path) = doc.path()
+    {
         Some(start_file_watch(
-            doc.path().to_path_buf(),
+            path.to_path_buf(),
             config.watch_settle_delay,
             tx.clone(),
         )?)
@@ -618,7 +638,9 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
                     }
                 }
                 RuntimeEvent::FileWatchChanged => {
-                    reload.request(false, viewer.doc.path(), &tx);
+                    if let Some(path) = viewer.doc.path() {
+                        reload.request(false, path, &tx);
+                    }
                 }
                 RuntimeEvent::FileWatchError(msg) => {
                     viewer.set_notice(NoticeKind::ReloadError, NoticeLevel::Warning, msg);
@@ -634,8 +656,10 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
                         continue;
                     }
                     reload.in_flight = None;
-                    if let Some(pending_manual) = reload.pending.take() {
-                        reload.start(pending_manual, viewer.doc.path(), &tx);
+                    if let Some(pending_manual) = reload.pending.take()
+                        && let Some(path) = viewer.doc.path()
+                    {
+                        reload.start(pending_manual, path, &tx);
                         continue;
                     }
                     match result {
@@ -713,8 +737,10 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
                 }
             }
         }
-        if reload.take_due_retry(Instant::now()) {
-            reload.start(false, viewer.doc.path(), &tx);
+        if reload.take_due_retry(Instant::now())
+            && let Some(path) = viewer.doc.path()
+        {
+            reload.start(false, path, &tx);
         }
     };
 
@@ -737,8 +763,10 @@ fn apply_effects(
         *dirty = true;
         perf.record_redraw(reason);
     }
-    if effects.reload_document {
-        reload.request(true, doc.path(), tx);
+    if effects.reload_document
+        && let Some(path) = doc.path()
+    {
+        reload.request(true, path, tx);
     }
     effects.quit
 }

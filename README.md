@@ -4,6 +4,7 @@
 
 ```bash
 pvf <FILE>
+cat <FILE> | pvf -
 ```
 
 ## Install

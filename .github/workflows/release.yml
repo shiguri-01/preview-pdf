@@ -7,7 +7,7 @@ on:
       - "v*.*.*"
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -19,16 +19,26 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Check tag matches crate version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match Cargo.toml version $version" >&2
+            exit 1
+          fi
 
       - name: Restore cargo cache
         uses: Swatinem/rust-cache@v2
 
       - name: Run tests
-        run: cargo test
+        run: cargo test --locked
 
   build-release-assets:
     name: Build release asset (${{ matrix.os }})
@@ -42,17 +52,17 @@ jobs:
             artifact-name: pvf-linux-x86_64
             binary-path: target/release/pvf
             archive-name: pvf-${{ github.ref_name }}-linux-x86_64.tar.gz
-          - os: macos-14
+          - os: macos-26
             artifact-name: pvf-macos-arm64
             binary-path: target/release/pvf
             archive-name: pvf-${{ github.ref_name }}-macos-arm64.tar.gz
-          - os: windows-2022
+          - os: windows-2025
             artifact-name: pvf-windows-x86_64
             binary-path: target/release/pvf.exe
             archive-name: pvf-${{ github.ref_name }}-windows-x86_64.zip
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -61,7 +71,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build release binary
-        run: cargo build --release
+        run: cargo build --release --locked
 
       - name: Package Unix archive
         if: runner.os != 'Windows'
@@ -93,7 +103,7 @@ jobs:
           "$hash  ${{ matrix.archive-name }}" | Out-File -FilePath "dist/${{ matrix.archive-name }}.sha256" -Encoding ascii
 
       - name: Upload packaged artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact-name }}
           path: |
@@ -101,18 +111,88 @@ jobs:
             dist/${{ matrix.archive-name }}.sha256
           if-no-files-found: error
 
+  publish-crates:
+    name: Publish to crates.io
+    runs-on: ubuntu-latest
+    needs: build-release-assets
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Check whether this version is already on crates.io
+        id: crates-io
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          response="$(mktemp)"
+          status="$(curl -sS --retry 3 --max-time 30 -o "$response" -w '%{http_code}' -H 'User-Agent: preview-pdf release workflow (https://github.com/shiguri-01/preview-pdf)' "https://crates.io/api/v1/crates/preview-pdf/$version")"
+          case "$status" in
+            200)
+              if [ "$(jq -r '.version.yanked' "$response")" = "true" ]; then
+                echo "preview-pdf $version is on crates.io but yanked" >&2
+                exit 1
+              fi
+              echo "preview-pdf $version is already on crates.io; skipping cargo publish"
+              echo "published=true" >> "$GITHUB_OUTPUT"
+              ;;
+            404) echo "published=false" >> "$GITHUB_OUTPUT" ;;
+            *) echo "crates.io returned HTTP $status" >&2; exit 1 ;;
+          esac
+
+      - name: Install Rust toolchain
+        if: steps.crates-io.outputs.published == 'false'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore cargo cache
+        if: steps.crates-io.outputs.published == 'false'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Authenticate with crates.io
+        if: steps.crates-io.outputs.published == 'false'
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
+
+      - name: Publish to crates.io
+        if: steps.crates-io.outputs.published == 'false'
+        run: cargo publish --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
   publish-release:
     name: Publish GitHub Release
     runs-on: ubuntu-latest
-    needs: build-release-assets
+    needs: [build-release-assets, publish-crates]
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
     steps:
       - name: Download packaged artifacts
         uses: actions/download-artifact@v8
         with:
           path: release-assets
 
+      - name: Check release assets are complete
+        shell: bash
+        run: |
+          for archive in \
+            "pvf-linux-x86_64/pvf-$GITHUB_REF_NAME-linux-x86_64.tar.gz" \
+            "pvf-macos-arm64/pvf-$GITHUB_REF_NAME-macos-arm64.tar.gz" \
+            "pvf-windows-x86_64/pvf-$GITHUB_REF_NAME-windows-x86_64.zip"; do
+            for file in "$archive" "$archive.sha256"; do
+              if [ ! -f "release-assets/$file" ]; then
+                echo "Missing release asset: $file" >&2
+                exit 1
+              fi
+            done
+          done
+
       - name: Publish release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: release-assets/**/*

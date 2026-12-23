@@ -263,22 +263,16 @@ impl RenderEngine {
 
         let cell_px = self.graphics.cell_px();
         let max_scale = self.graphics.max_base_render_scale();
-        let scene = compute_scene(
-            &SceneRequest {
-                doc: &viewer.doc,
-                viewport_state: &viewer.viewport,
-                target_page: viewer.viewport.page,
-                viewer_area,
-                cell_px,
-                max_base_render_scale: max_scale,
-                search: viewer.search_state(),
-                pan: viewer.viewport.pan,
-            },
-            &mut |rkey| match self.l1.peek(&rkey) {
-                Some(RasterEntry::Ready(frame)) => Some((frame.width, frame.height)),
-                _ => None,
-            },
-        );
+        let scene = compute_scene(&SceneRequest {
+            doc: &viewer.doc,
+            viewport_state: &viewer.viewport,
+            target_page: viewer.viewport.page,
+            viewer_area,
+            cell_px,
+            max_base_render_scale: max_scale,
+            search: viewer.search_state(),
+            pan: viewer.viewport.pan,
+        });
 
         let mut all_ready = true;
         let mut any_pending = false;
@@ -583,22 +577,16 @@ impl RenderEngine {
                 break;
             }
             let step = self.prefetch_plan[idx];
-            let scene = compute_scene(
-                &SceneRequest {
-                    doc: &viewer.doc,
-                    viewport_state: &viewer.viewport,
-                    target_page: step.page,
-                    viewer_area,
-                    cell_px,
-                    max_base_render_scale: max_scale,
-                    search: viewer.search_state(),
-                    pan: effective_pan,
-                },
-                &mut |rkey| match self.l1.peek(&rkey) {
-                    Some(RasterEntry::Ready(frame)) => Some((frame.width, frame.height)),
-                    _ => None,
-                },
-            );
+            let scene = compute_scene(&SceneRequest {
+                doc: &viewer.doc,
+                viewport_state: &viewer.viewport,
+                target_page: step.page,
+                viewer_area,
+                cell_px,
+                max_base_render_scale: max_scale,
+                search: viewer.search_state(),
+                pan: effective_pan,
+            });
 
             for slot in scene.slots.as_slice().into_iter().flatten() {
                 if dispatched >= PREFETCH_DISPATCH_BUDGET {
@@ -1095,7 +1083,7 @@ mod tests {
         let mut viewer = viewer_for_render(&doc, &AppConfig::default());
         viewer.viewport.layout = LayoutMode::Spread;
         viewer.viewport.zoom = 2.5;
-        viewer.viewport.pan.cells_x = 12;
+        viewer.viewport.pan.cells_x = 30;
 
         let (tx, rx) = mpsc::channel();
         let graphics = GraphicsContext::headless_halfblocks();
@@ -1114,7 +1102,7 @@ mod tests {
             .expect("frame 1");
 
         // Pan left so slot 0 expands into columns previously occupied by slot 1.
-        viewer.viewport.pan.cells_x = 2;
+        viewer.viewport.pan.cells_x = 20;
         viewer.view_revision += 1;
         let panned = prepare_ready_scene(&mut engine, &viewer, viewer_area, &rx);
         terminal
@@ -1322,6 +1310,106 @@ mod tests {
                     .any(|(x, y, sym)| (*x, *y) == image_top_left && sym != " "),
                 "{protocol:?}: frame 6 loading overlay after modal must not re-emit image"
             );
+        }
+    }
+
+    #[test]
+    fn unzoomed_page_fills_constraining_viewport_axis_across_graphics_protocols() {
+        use crate::pdf::test_support::doc_from_page_sizes;
+
+        use super::L2Entry;
+
+        for protocol in [
+            ProtocolType::Halfblocks,
+            ProtocolType::Sixel,
+            ProtocolType::Iterm2,
+            ProtocolType::Kitty,
+        ] {
+            // Portrait book pages in tall viewports where fit_scale exceeds protocol raster caps
+            // (1.0 for Halfblocks, 2.5 for Sixel/Kitty/iTerm2), plus a downward-quantizing fit.
+            let cases = [
+                (
+                    "tall-single-above-raster-cap",
+                    LayoutMode::Single,
+                    Rect::new(0, 0, 60, 30),
+                    vec![(150.0, 200.0)],
+                ),
+                (
+                    "tall-single-sixel-native",
+                    LayoutMode::Single,
+                    Rect::new(0, 0, 60, 30),
+                    vec![(250.0, 330.0)],
+                ),
+                (
+                    "downward-quantum-single",
+                    LayoutMode::Single,
+                    Rect::new(0, 0, 50, 20),
+                    vec![(250.0, 327.0)],
+                ),
+                (
+                    "tall-spread",
+                    LayoutMode::Spread,
+                    Rect::new(0, 0, 100, 30),
+                    vec![(250.0, 330.0), (250.0, 330.0)],
+                ),
+            ];
+
+            for (label, layout, viewer_area, sizes) in cases {
+                let doc = doc_from_page_sizes(&sizes);
+                let config = AppConfig {
+                    initial_layout: layout,
+                    ..AppConfig::default()
+                };
+                let mut viewer = viewer_for_render(&doc, &config);
+                let (tx, rx) = mpsc::channel();
+                let graphics = GraphicsContext::headless_for_protocol(protocol);
+                let mut engine = RenderEngine::new(1, graphics, Arc::new(ChannelSink(tx)), &viewer);
+
+                let prepared = prepare_ready_scene(&mut engine, &viewer, viewer_area, &rx);
+                for slot in prepared.scene.slots.as_slice().into_iter().flatten() {
+                    let key = slot.encode_key(&doc);
+                    let Some(L2Entry::Ready(encoded)) = engine.l2.peek(&key) else {
+                        panic!("{protocol:?} {label}: expected encoded slot ready");
+                    };
+                    assert_eq!(
+                        encoded.fit_area.top(),
+                        viewer_area.top(),
+                        "{protocol:?} {label}: empty rows above image (fit_area={:?}, viewer={:?})",
+                        encoded.fit_area,
+                        viewer_area
+                    );
+                    assert_eq!(
+                        encoded.fit_area.bottom(),
+                        viewer_area.bottom(),
+                        "{protocol:?} {label}: empty rows below image (fit_area={:?}, viewer={:?})",
+                        encoded.fit_area,
+                        viewer_area
+                    );
+                }
+
+                // Zooming out to 0.5x must shrink the image proportionally and center it vertically.
+                viewer.viewport.set_zoom(0.5);
+                viewer.view_revision += 1;
+                let zoomed_out = prepare_ready_scene(&mut engine, &viewer, viewer_area, &rx);
+                for slot in zoomed_out.scene.slots.as_slice().into_iter().flatten() {
+                    let key = slot.encode_key(&doc);
+                    let Some(L2Entry::Ready(encoded)) = engine.l2.peek(&key) else {
+                        panic!("{protocol:?} {label} 0.5x: expected encoded slot ready");
+                    };
+                    let expected_half = viewer_area.height / 2;
+                    assert!(
+                        encoded.fit_area.height.abs_diff(expected_half) <= 1,
+                        "{protocol:?} {label} 0.5x: expected height near {expected_half}, got {:?}",
+                        encoded.fit_area
+                    );
+                    assert!(
+                        encoded.fit_area.top() > viewer_area.top()
+                            && encoded.fit_area.bottom() < viewer_area.bottom(),
+                        "{protocol:?} {label} 0.5x: expected centered shrunk image, got {:?}",
+                        encoded.fit_area
+                    );
+                }
+            }
         }
     }
 }

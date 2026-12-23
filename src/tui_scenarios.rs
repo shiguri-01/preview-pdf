@@ -12,7 +12,9 @@ use crate::error::{AppError, AppResult};
 use crate::keymap::parse_keymap_patch;
 use crate::metrics::PerfStats;
 use crate::pdf::PdfDocument;
-use crate::pdf::test_support::{build_pdf, build_pdf_with_outline, write_temp_pdf};
+use crate::pdf::test_support::{
+    build_pdf, build_pdf_with_outline, build_pdf_with_raw_streams, write_temp_pdf,
+};
 use crate::runtime::{
     DriverDecision, HeadlessConfig, HeadlessFrameSnapshot, HeadlessRunReport, HeadlessStep,
     RuntimeDriver, RuntimeEvent, RuntimeObservation, run_driver, run_headless,
@@ -914,5 +916,64 @@ async fn stdin_document_renders_status_navigates_and_rejects_reload_cleanly() {
         status_line(after_k).contains("p.1/2") && status_line(after_k).contains("<stdin>"),
         "expected restored <stdin> status line after navigation, got: {:?}",
         status_line(after_k)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unzoomed_viewport_fills_vertical_bounds_and_zoom_out_shrinks_image() {
+    let bytes = build_pdf_with_raw_streams(&["0 0 0 rg 0 0 300 8 re f 0 292 300 8 re f"]);
+    let pdf = TempPdf(write_temp_pdf("vertical_fit", &bytes));
+    let steps = vec![
+        HeadlessStep::snapshot("default-zoom"),
+        HeadlessStep::keys("--").expect("zoom out to 0.50x"),
+        HeadlessStep::snapshot("half-zoom"),
+    ];
+
+    let config = HeadlessConfig {
+        width: 100,
+        height: 30,
+        ..HeadlessConfig::default()
+    };
+    let report = run_scenario(pdf.open_backend(), config, steps).await;
+
+    let image_row_indices = |frame: &HeadlessFrameSnapshot| -> Vec<usize> {
+        frame
+            .screen
+            .lines()
+            .take(usize::from(frame.height).saturating_sub(1))
+            .enumerate()
+            .filter_map(|(row_idx, line)| {
+                line.chars()
+                    .any(|ch| ch == '▀' || ch == '▄')
+                    .then_some(row_idx)
+            })
+            .collect()
+    };
+
+    let default_zoom = snapshot(&report, "default-zoom");
+    let default_rows = image_row_indices(default_zoom);
+    assert_eq!(
+        default_rows.first().copied(),
+        Some(0),
+        "expected image to reach top row at 1.00x; rows={default_rows:?}"
+    );
+    assert_eq!(
+        default_rows.last().copied(),
+        Some(usize::from(default_zoom.height) - 2),
+        "expected image to reach bottom viewer row at 1.00x; rows={default_rows:?}"
+    );
+
+    let half_zoom = snapshot(&report, "half-zoom");
+    let half_rows = image_row_indices(half_zoom);
+    let top = half_rows.first().copied().expect("half-zoom top row");
+    let bottom = half_rows.last().copied().expect("half-zoom bottom row");
+    let span = bottom - top + 1;
+    assert!(
+        span.abs_diff(15) <= 1,
+        "expected ~15-row image span at 0.50x, got {span} ({half_rows:?})"
+    );
+    assert!(
+        top > 0 && bottom < usize::from(half_zoom.height) - 2,
+        "expected blank margins above and below 0.50x image; rows={half_rows:?}"
     );
 }

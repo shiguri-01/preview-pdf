@@ -107,6 +107,16 @@ impl QuantizedScale {
         Self(milli_from_f32(quantized))
     }
 
+    fn ceil_from_f32(scale: f32) -> Self {
+        if !scale.is_finite() || scale <= 0.0 {
+            return Self(milli_from_f32(MIN_BASE_RENDER_SCALE));
+        }
+        let steps = (f64::from(scale) / f64::from(SCALE_QUANTUM) - 1e-4)
+            .ceil()
+            .max(1.0);
+        Self(milli_from_f32((steps * f64::from(SCALE_QUANTUM)) as f32))
+    }
+
     pub fn as_f32(self) -> f32 {
         self.0 as f32 / 1000.0
     }
@@ -144,6 +154,55 @@ pub fn prev_zoom_step(current: f32) -> f32 {
         .unwrap_or(ZOOM_MIN)
 }
 
+fn slot_pixel_bounds(slot_area: Rect, cell_px: (u16, u16)) -> (u32, u32) {
+    (
+        u32::from(slot_area.width.max(1)).saturating_mul(u32::from(cell_px.0.max(1))),
+        u32::from(slot_area.height.max(1)).saturating_mul(u32::from(cell_px.1.max(1))),
+    )
+}
+
+fn valid_page_pt(page_pt: (f32, f32)) -> Option<(f64, f64)> {
+    (page_pt.0.is_finite() && page_pt.1.is_finite() && page_pt.0 > 0.0 && page_pt.1 > 0.0)
+        .then_some((f64::from(page_pt.0), f64::from(page_pt.1)))
+}
+
+fn fit_page_pixels(slot_area: Rect, cell_px: (u16, u16), page_pt: (f32, f32)) -> (u32, u32) {
+    let (max_w, max_h) = slot_pixel_bounds(slot_area, cell_px);
+    let (page_w, page_h) = valid_page_pt(page_pt).unwrap_or((
+        f64::from(DEFAULT_PAGE_SIZE_PT.0),
+        f64::from(DEFAULT_PAGE_SIZE_PT.1),
+    ));
+
+    if f64::from(max_w) * page_h <= f64::from(max_h) * page_w {
+        let h = (f64::from(max_w) * page_h / page_w).round() as u32;
+        (max_w.max(1), h.clamp(1, max_h.max(1)))
+    } else {
+        let w = (f64::from(max_h) * page_w / page_h).round() as u32;
+        (w.clamp(1, max_w.max(1)), max_h.max(1))
+    }
+}
+
+pub fn compute_display_pixels(
+    slot_area: Rect,
+    cell_px: (u16, u16),
+    page_pt: (f32, f32),
+    zoom: f32,
+) -> (u32, u32) {
+    let (fit_w, fit_h) = fit_page_pixels(slot_area, cell_px, page_pt);
+    let zoom = clamp_zoom(zoom);
+    if zoom_eq(zoom, 1.0) {
+        return (fit_w, fit_h);
+    }
+    let z = f64::from(zoom);
+    let w = (f64::from(fit_w) * z)
+        .round()
+        .clamp(1.0, f64::from(u32::MAX)) as u32;
+    let h = (f64::from(fit_h) * z)
+        .round()
+        .clamp(1.0, f64::from(u32::MAX)) as u32;
+    (w, h)
+}
+
 pub fn compute_target_scale(
     slot_area: Rect,
     cell_px: (u16, u16),
@@ -151,29 +210,27 @@ pub fn compute_target_scale(
     zoom: f32,
     max_base_render_scale: f32,
 ) -> QuantizedScale {
-    let (page_w_pt, page_h_pt) = page_pt;
-    if !page_w_pt.is_finite() || !page_h_pt.is_finite() || page_w_pt <= 0.0 || page_h_pt <= 0.0 {
+    let Some((page_w, page_h)) = valid_page_pt(page_pt) else {
         return QuantizedScale::from_f32(MIN_BASE_RENDER_SCALE);
-    }
+    };
 
-    let cell_w = f32::from(cell_px.0.max(1));
-    let cell_h = f32::from(cell_px.1.max(1));
-    let viewport_w_px = f32::from(slot_area.width.max(1)) * cell_w;
-    let viewport_h_px = f32::from(slot_area.height.max(1)) * cell_h;
-    let fit_scale = (viewport_w_px / page_w_pt).min(viewport_h_px / page_h_pt);
+    let (viewport_w_px, viewport_h_px) = slot_pixel_bounds(slot_area, cell_px);
+    let fit_scale =
+        (f64::from(viewport_w_px) / page_w).min(f64::from(viewport_h_px) / page_h) as f32;
     if !fit_scale.is_finite() || fit_scale <= 0.0 {
         return QuantizedScale::from_f32(MIN_BASE_RENDER_SCALE);
     }
 
+    let zoom = clamp_zoom(zoom);
     let effective_max_base = max_base_render_scale.max(MIN_BASE_RENDER_SCALE);
-    let base_scale = fit_scale.clamp(MIN_BASE_RENDER_SCALE, effective_max_base);
-    let raw_budget_max = (f64::from(MAX_RENDER_PIXELS)
-        / (f64::from(page_w_pt) * f64::from(page_h_pt)))
-    .sqrt() as f32;
+    let max_render_scale = effective_max_base * zoom.max(1.0);
+    let desired = (fit_scale * zoom).clamp(MIN_BASE_RENDER_SCALE, max_render_scale);
+    let raw_budget_max = (f64::from(MAX_RENDER_PIXELS) / (page_w * page_h)).sqrt() as f32;
     let pixel_budget_max =
         ((raw_budget_max / SCALE_QUANTUM).floor() * SCALE_QUANTUM).max(SCALE_QUANTUM);
-    let target = (clamp_zoom(zoom) * base_scale).min(pixel_budget_max);
-    QuantizedScale::from_f32(target)
+    let ceiled = QuantizedScale::ceil_from_f32(desired);
+    let cap = QuantizedScale::from_f32(max_render_scale.min(pixel_budget_max));
+    ceiled.min(cap)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -359,8 +416,29 @@ mod tests {
     use ratatui::layout::Rect;
 
     use super::{
-        LayoutMode, PageIndex, SpreadCover, SpreadDirection, ViewportState, compute_target_scale,
+        LayoutMode, PageIndex, SpreadCover, SpreadDirection, ViewportState, compute_display_pixels,
+        compute_target_scale,
     };
+
+    #[test]
+    fn compute_display_pixels_fills_constraining_axis_at_unit_zoom_and_scales_proportionally() {
+        // Height-limited portrait page in a wide slot.
+        let fit = compute_display_pixels(Rect::new(0, 0, 120, 60), (10, 20), (500.0, 660.0), 1.0);
+        assert_eq!(fit.1, 1200);
+        assert!(fit.0 < 1200);
+
+        // Width-limited landscape page in a narrow slot.
+        let wide = compute_display_pixels(Rect::new(0, 0, 60, 60), (10, 20), (800.0, 400.0), 1.0);
+        assert_eq!(wide.0, 600);
+        assert_eq!(wide.1, 300);
+
+        // Zoom out and zoom in scale proportionally from the 1.0x fit dimensions.
+        let half = compute_display_pixels(Rect::new(0, 0, 120, 60), (10, 20), (500.0, 660.0), 0.5);
+        assert_eq!(half.1, 600);
+        let double =
+            compute_display_pixels(Rect::new(0, 0, 120, 60), (10, 20), (500.0, 660.0), 2.0);
+        assert_eq!(double.1, 2400);
+    }
 
     #[test]
     fn compute_target_scale_is_monotonic_with_viewport_and_respects_budget() {

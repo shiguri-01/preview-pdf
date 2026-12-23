@@ -422,7 +422,13 @@ fn encode_worker_loop(
 
 fn process_encode_task(task: &EncodeTask) -> AppResult<EncodedSlot> {
     let source = prepare_encode_pixels(task);
-    encode_slot_protocol(&task.picker, source, task.key.target_rect, task.align)
+    encode_slot_protocol(
+        &task.picker,
+        source,
+        task.key.target_rect,
+        task.key.display_size,
+        task.align,
+    )
 }
 
 fn prepare_encode_pixels<'a>(task: &'a EncodeTask) -> RgbaPixels<'a> {
@@ -431,7 +437,7 @@ fn prepare_encode_pixels<'a>(task: &'a EncodeTask) -> RgbaPixels<'a> {
         .highlights
         .as_deref()
         .filter(|hl| !hl.spans.is_empty() && task.page_pt.0 > 0.0 && task.page_pt.1 > 0.0);
-    let window = CropWindow::from_crop(frame, task.key.source_crop);
+    let window = CropWindow::from_crop(frame, task.key.source_crop, task.key.display_size);
 
     if window.is_full_frame(frame) && active_highlights.is_none() {
         return RgbaPixels::borrowed(frame.width, frame.height, &frame.pixels);
@@ -458,7 +464,7 @@ struct CropWindow {
 }
 
 impl CropWindow {
-    fn from_crop(frame: &RgbaFrame, crop: CropRect) -> Self {
+    fn from_crop(frame: &RgbaFrame, crop: CropRect, display_size: (u32, u32)) -> Self {
         match crop {
             CropRect::Full => Self {
                 origin_x: 0,
@@ -471,13 +477,33 @@ impl CropWindow {
             CropRect::Region {
                 x,
                 y,
-                width,
-                height,
+                page_width,
+                page_height,
             } => {
-                let origin_x = x.min(frame.width);
-                let origin_y = y.min(frame.height);
-                let copy_w = width.min(frame.width.saturating_sub(origin_x));
-                let copy_h = height.min(frame.height.saturating_sub(origin_y));
+                let disp_w = page_width.max(1);
+                let disp_h = page_height.max(1);
+                let rast_w = frame.width.max(1);
+                let rast_h = frame.height.max(1);
+                let scale_coord = |coord: u32, src_extent: u32, dst_extent: u32| -> u32 {
+                    let num = u64::from(coord)
+                        .saturating_mul(u64::from(dst_extent))
+                        .saturating_add(u64::from(src_extent) / 2);
+                    (num / u64::from(src_extent)).min(u64::from(dst_extent)) as u32
+                };
+                let origin_x = scale_coord(x, disp_w, rast_w).min(rast_w.saturating_sub(1));
+                let origin_y = scale_coord(y, disp_h, rast_h).min(rast_h.saturating_sub(1));
+                let x1 = scale_coord(x.saturating_add(display_size.0).min(disp_w), disp_w, rast_w)
+                    .max(origin_x.saturating_add(1))
+                    .min(rast_w);
+                let y1 = scale_coord(y.saturating_add(display_size.1).min(disp_h), disp_h, rast_h)
+                    .max(origin_y.saturating_add(1))
+                    .min(rast_h);
+                let copy_w = x1
+                    .saturating_sub(origin_x)
+                    .min(frame.width.saturating_sub(origin_x));
+                let copy_h = y1
+                    .saturating_sub(origin_y)
+                    .min(frame.height.saturating_sub(origin_y));
                 Self {
                     origin_x,
                     origin_y,
@@ -776,6 +802,7 @@ mod tests {
             page: PageIndex::new(page),
             scale: QuantizedScale::from_f32(1.0),
             target_rect: Rect::new(0, 0, 10, 10),
+            display_size: (100, 200),
             source_crop: CropRect::Full,
             highlight_stamp: None,
         };

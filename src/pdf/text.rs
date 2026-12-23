@@ -4,7 +4,7 @@ use hayro::hayro_interpret::font::{Glyph, GlyphRun};
 use hayro::hayro_interpret::hayro_cmap::BfString;
 use hayro::hayro_interpret::util::{RectExt, TransformExt};
 use hayro::hayro_interpret::{
-    BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image, ImageDrawProps,
+    BlendMode, CacheKey, ClipPath, Context, Device, DrawMode, DrawProps, Image, ImageDrawProps,
     InterpreterCache, InterpreterSettings, SoftMask, interpret_page,
 };
 use hayro::hayro_syntax::page::Page;
@@ -158,6 +158,8 @@ impl<'a> Device<'a> for TextPageExtractDevice<'_> {
         _opacity: f32,
         _mask: Option<SoftMask<'a>>,
         _blend_mode: BlendMode,
+        _isolated: bool,
+        _knockout: bool,
     ) {
         self.pending_fill_run = None;
     }

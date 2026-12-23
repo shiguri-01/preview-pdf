@@ -18,26 +18,26 @@ path = "src/main.rs"
 dev-tools = ["dep:serde_json"]
 
 [dependencies]
-hayro = "0.9.0"
-vello_cpu = { version = "0.3.0", default-features = false, features = ["std", "u8_pipeline", "multithreading"] }
-kurbo = "0.13.0"
+hayro = "0.10.0"
+vello_cpu = { version = "0.4.0", default-features = false, features = ["std", "u8_pipeline", "multithreading"] }
+kurbo = "0.13.2"
 crossterm = { version = "0.29.0", features = ["event-stream"] }
-clap = { version = "4.5.49", features = ["derive"] }
-ratatui = "0.30.0"
-ratatui-image = { version = "11.0.4", default-features = false, features = ["crossterm"] }
-tui-input = "0.15.3"
-image = { version = "0.25.9", default-features = false }
-fast_image_resize = "6.0.0"
-lru = "0.18.0"
-tokio = { version = "1.48.0", features = ["rt-multi-thread", "macros", "sync", "time"] }
-notify-debouncer-full = "0.7.0"
-serde = { version = "1.0.228", features = ["derive"] }
-serde_json = { version = "1.0.145", optional = true }
-toml = "1.1.2"
-thiserror = "2.0.17"
-futures-util = "0.3.31"
-unicode-width = "0.2.2"
-unicode-truncate = "2.0.1"
+clap = { version = "4.6.10", features = ["derive"] }
+ratatui = "0.30.2"
+ratatui-image = { version = "12.0.0", default-features = false, features = ["crossterm"] }
+tui-input = "0.15.6"
+image = { version = "0.25.10", default-features = false }
+fast_image_resize = "6.2.0"
+lru = "0.19.2"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "sync", "time"] }
+notify-debouncer-full = "0.8.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", optional = true }
+toml = "1.2.3"
+thiserror = "2.0.21"
+futures-util = "0.3.34"
+unicode-width = "0.2.3"
+unicode-truncate = "3.0.0"
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -3,7 +3,6 @@ use std::cell::RefCell;
 use std::env;
 use std::io::{self, IsTerminal};
 use std::sync::Arc;
-use std::time::Duration;
 
 use crossterm::terminal;
 use fast_image_resize as fr;
@@ -23,7 +22,7 @@ use crate::error::{AppError, AppResult};
 
 const SIMD_FILTER: fr::FilterType = fr::FilterType::CatmullRom;
 const ENCODE_RESIZE_FILTER: FilterType = FilterType::Nearest;
-const STDIO_PROBE_TIMEOUT: Duration = Duration::from_millis(200);
+const STDIO_PROBE_TIMEOUT_MS: i32 = 200;
 
 thread_local! {
     static SIMD_RESIZER: RefCell<fr::Resizer> = RefCell::new(fr::Resizer::new());
@@ -454,7 +453,7 @@ fn resize_rgba_to(frame: RgbaPixels<'_>, dst_w: u32, dst_h: u32) -> AppResult<(u
 
 fn query_stdio_picker(blacklist_protocols: Vec<ProtocolType>) -> Picker {
     let options = QueryStdioOptions {
-        timeout: STDIO_PROBE_TIMEOUT,
+        timeout_ms: STDIO_PROBE_TIMEOUT_MS,
         blacklist_protocols,
         ..QueryStdioOptions::default()
     };

@@ -9,19 +9,18 @@ use fast_image_resize as fr;
 use image::{DynamicImage, RgbaImage};
 use ratatui::Frame;
 use ratatui::buffer::CellDiffOption;
-use ratatui::layout::{Rect, Size};
+use ratatui::layout::Rect;
 use ratatui::widgets::Clear;
 use ratatui_image::picker::cap_parser::QueryStdioOptions;
 use ratatui_image::picker::{Capability, Picker, ProtocolType};
 use ratatui_image::protocol::Protocol;
 use ratatui_image::protocol::halfblocks::{HalfBlock, Halfblocks};
-use ratatui_image::{FilterType, Image, Resize};
+use ratatui_image::{Image, Resize};
 
 use crate::config::GraphicsProtocol;
 use crate::error::{AppError, AppResult};
 
 const SIMD_FILTER: fr::FilterType = fr::FilterType::CatmullRom;
-const ENCODE_RESIZE_FILTER: FilterType = FilterType::Nearest;
 const STDIO_PROBE_TIMEOUT_MS: i32 = 200;
 
 thread_local! {
@@ -75,8 +74,7 @@ impl GraphicsContext {
     pub fn max_base_render_scale(&self) -> f32 {
         match self.picker.protocol_type() {
             ProtocolType::Halfblocks => 1.0,
-            ProtocolType::Sixel => 1.5,
-            ProtocolType::Kitty | ProtocolType::Iterm2 => 2.5,
+            ProtocolType::Sixel | ProtocolType::Kitty | ProtocolType::Iterm2 => 2.5,
         }
     }
 }
@@ -115,16 +113,27 @@ pub fn encode_slot_protocol(
     picker: &Picker,
     frame: RgbaPixels<'_>,
     target_rect: Rect,
+    display_size: (u32, u32),
     align: HorizontalAlign,
 ) -> AppResult<EncodedSlot> {
+    if target_rect.width == 0 || target_rect.height == 0 {
+        return Err(AppError::invalid_argument(
+            "target_rect must have non-zero dimensions",
+        ));
+    }
     let font = picker.font_size();
-    let cell_px = (font.width, font.height);
-    let fit_area = aligned_fit_area(frame.width, frame.height, cell_px, target_rect, align);
+    let cell_w = u32::from(font.width.max(1));
+    let cell_h = u32::from(font.height.max(1));
+    let max_w = u32::from(target_rect.width).saturating_mul(cell_w);
+    let max_h = u32::from(target_rect.height).saturating_mul(cell_h);
+    let dst_w = display_size.0.clamp(1, max_w);
+    let dst_h = display_size.1.clamp(1, max_h);
+    let fit_area = aligned_fit_area((dst_w, dst_h), (cell_w, cell_h), target_rect, align);
 
     if picker.protocol_type() == ProtocolType::Halfblocks {
         return encode_halfblocks(frame, fit_area);
     }
-    encode_raster_protocol(picker, frame, fit_area, cell_px, align)
+    encode_raster_protocol(picker, frame, fit_area, (dst_w, dst_h))
 }
 
 fn rgba_image_from_vec(width: u32, height: u32, pixels: Vec<u8>) -> AppResult<RgbaImage> {
@@ -134,16 +143,13 @@ fn rgba_image_from_vec(width: u32, height: u32, pixels: Vec<u8>) -> AppResult<Rg
 }
 
 fn encode_halfblocks(frame: RgbaPixels<'_>, fit_area: Rect) -> AppResult<EncodedSlot> {
-    let dst_w = u32::from(fit_area.width.max(1));
-    let dst_h = u32::from(fit_area.height.max(1)).saturating_mul(2);
-    let (out_w, out_h, pixels) = resize_rgba_to(frame, dst_w, dst_h)?;
+    let dst_w = u32::from(fit_area.width);
+    let dst_h = u32::from(fit_area.height).saturating_mul(2);
+    let pixels = resize_rgba_to(frame, dst_w, dst_h)?;
     let image_bytes = pixels.len();
-    let image = rgba_image_from_vec(out_w, out_h, pixels)?;
-    let hb = Halfblocks::new(
-        DynamicImage::ImageRgba8(image),
-        Size::new(fit_area.width.max(1), fit_area.height.max(1)),
-    )
-    .map_err(|_| AppError::unsupported("failed to encode image for halfblocks protocol"))?;
+    let image = rgba_image_from_vec(dst_w, dst_h, pixels)?;
+    let hb = Halfblocks::new(DynamicImage::ImageRgba8(image), fit_area.into())
+        .map_err(|_| AppError::unsupported("failed to encode image for halfblocks protocol"))?;
     let protocol = Protocol::Halfblocks(hb);
     let cost_bytes = estimate_protocol_cost(&protocol, image_bytes);
     Ok(EncodedSlot {
@@ -157,40 +163,29 @@ fn encode_raster_protocol(
     picker: &Picker,
     frame: RgbaPixels<'_>,
     fit_area: Rect,
-    cell_px: (u16, u16),
-    align: HorizontalAlign,
+    display_size: (u32, u32),
 ) -> AppResult<EncodedSlot> {
-    let (src_w, src_h) = (frame.width, frame.height);
-    let max_w = u32::from(fit_area.width.max(1)).saturating_mul(u32::from(cell_px.0.max(1)));
-    let max_h = u32::from(fit_area.height.max(1)).saturating_mul(u32::from(cell_px.1.max(1)));
-    let (out_w, out_h, pixels) =
-        if let Some((dst_w, dst_h)) = fit_resize_dimensions(src_w, src_h, max_w, max_h) {
-            resize_rgba_to(frame, dst_w, dst_h)?
-        } else {
-            (src_w, src_h, frame.pixels.into_owned())
-        };
+    let (dst_w, dst_h) = display_size;
+    let pixels = resize_rgba_to(frame, dst_w, dst_h)?;
     let image_bytes = pixels.len();
-    let image = rgba_image_from_vec(out_w, out_h, pixels)?;
+    let image = rgba_image_from_vec(dst_w, dst_h, pixels)?;
+    // Resize::Crop(None) avoids secondary resampling in ratatui-image: our frame is already
+    // SIMD-resampled to (dst_w, dst_h) <= fit_area pixels, so Crop only pads transparent borders
+    // when neither axis falls on a cell boundary.
     let protocol = picker
         .new_protocol(
             DynamicImage::ImageRgba8(image),
             fit_area.into(),
-            Resize::Fit(Some(ENCODE_RESIZE_FILTER)),
+            Resize::Crop(None),
         )
         .map_err(|_| {
             AppError::unsupported("failed to encode image for terminal graphics protocol")
         })?;
-    let proto_size = protocol.size();
-    let final_fit_area =
-        if proto_size.width == fit_area.width && proto_size.height == fit_area.height {
-            fit_area
-        } else {
-            align_rect_within(fit_area, proto_size.width, proto_size.height, align)
-        };
+    debug_assert_eq!(protocol.size(), fit_area.into());
     let cost_bytes = estimate_protocol_cost(&protocol, image_bytes);
     Ok(EncodedSlot {
         protocol,
-        fit_area: final_fit_area,
+        fit_area,
         cost_bytes,
     })
 }
@@ -348,42 +343,19 @@ fn preserve_terminal_area(frame: &mut Frame<'_>, area: Rect) {
 }
 
 fn aligned_fit_area(
-    image_width_px: u32,
-    image_height_px: u32,
-    cell_px: (u16, u16),
+    display_px: (u32, u32),
+    cell_px: (u32, u32),
     area: Rect,
     horizontal_align: HorizontalAlign,
 ) -> Rect {
-    if area.width == 0 || area.height == 0 {
-        return area;
-    }
-
-    let cell_w = u32::from(cell_px.0.max(1));
-    let cell_h = u32::from(cell_px.1.max(1));
-    let max_w = u32::from(area.width).saturating_mul(cell_w);
-    let max_h = u32::from(area.height).saturating_mul(cell_h);
-
-    let (fit_w, fit_h) = fit_resize_dimensions(image_width_px, image_height_px, max_w, max_h)
-        .unwrap_or((image_width_px, image_height_px));
-
-    let width_cells = px_to_cells_ceil(fit_w, cell_w, area.width);
-    let height_cells = px_to_cells_ceil(fit_h, cell_h, area.height);
-    align_rect_within(area, width_cells, height_cells, horizontal_align)
-}
-
-fn px_to_cells_ceil(px: u32, cell_px: u32, max_cells: u16) -> u16 {
-    let cells = px.saturating_add(cell_px.saturating_sub(1)) / cell_px.max(1);
-    cells.max(1).min(u32::from(max_cells)) as u16
-}
-
-fn align_rect_within(
-    area: Rect,
-    width: u16,
-    height: u16,
-    horizontal_align: HorizontalAlign,
-) -> Rect {
-    let width = width.max(1).min(area.width);
-    let height = height.max(1).min(area.height);
+    let width = display_px
+        .0
+        .div_ceil(cell_px.0)
+        .clamp(1, u32::from(area.width)) as u16;
+    let height = display_px
+        .1
+        .div_ceil(cell_px.1)
+        .clamp(1, u32::from(area.height)) as u16;
     let spare_w = area.width.saturating_sub(width);
     let x = match horizontal_align {
         HorizontalAlign::Start => area.x,
@@ -394,42 +366,9 @@ fn align_rect_within(
     Rect::new(x, y, width, height)
 }
 
-fn fit_resize_dimensions(
-    src_width: u32,
-    src_height: u32,
-    max_width: u32,
-    max_height: u32,
-) -> Option<(u32, u32)> {
-    if src_width == 0 || src_height == 0 || max_width == 0 || max_height == 0 {
-        return None;
-    }
-    if src_width <= max_width && src_height <= max_height {
-        return None;
-    }
-
-    let width_limited = (max_width as u64).saturating_mul(src_height as u64)
-        <= (max_height as u64).saturating_mul(src_width as u64);
-
-    let (dst_w, dst_h) = if width_limited {
-        let w = max_width;
-        let h = ((src_height as u64).saturating_mul(w as u64) / src_width as u64).max(1) as u32;
-        (w, h.min(max_height))
-    } else {
-        let h = max_height;
-        let w = ((src_width as u64).saturating_mul(h as u64) / src_height as u64).max(1) as u32;
-        (w.min(max_width), h)
-    };
-
-    if dst_w == src_width && dst_h == src_height {
-        None
-    } else {
-        Some((dst_w, dst_h))
-    }
-}
-
-fn resize_rgba_to(frame: RgbaPixels<'_>, dst_w: u32, dst_h: u32) -> AppResult<(u32, u32, Vec<u8>)> {
+fn resize_rgba_to(frame: RgbaPixels<'_>, dst_w: u32, dst_h: u32) -> AppResult<Vec<u8>> {
     if frame.width == dst_w && frame.height == dst_h {
-        return Ok((dst_w, dst_h, frame.pixels.into_owned()));
+        return Ok(frame.pixels.into_owned());
     }
 
     let src = fr::images::ImageRef::new(
@@ -448,7 +387,7 @@ fn resize_rgba_to(frame: RgbaPixels<'_>, dst_w: u32, dst_h: u32) -> AppResult<(u
             .resize(&src, &mut dst, &options)
             .map_err(|_| AppError::unsupported("failed to resize frame with SIMD"))
     })?;
-    Ok((dst_w, dst_h, dst.into_vec()))
+    Ok(dst.into_vec())
 }
 
 fn query_stdio_picker(blacklist_protocols: Vec<ProtocolType>) -> Picker {
@@ -575,9 +514,47 @@ fn cell_size_from_caps(picker: &Picker) -> Option<(u16, u16)> {
 
 #[cfg(test)]
 mod tests {
+    use ratatui::layout::Rect;
     use ratatui_image::picker::ProtocolType;
 
-    use super::{kitty_protocol_from_env_vars, non_tty_stdin_picker};
+    use super::{
+        GraphicsContext, HorizontalAlign, RgbaPixels, encode_slot_protocol,
+        kitty_protocol_from_env_vars, non_tty_stdin_picker,
+    };
+
+    #[test]
+    fn encode_slot_protocol_handles_unaligned_display_size_and_rejects_empty_target() {
+        let pixels = vec![128u8; 40 * 60 * 4];
+        for protocol in [
+            ProtocolType::Halfblocks,
+            ProtocolType::Sixel,
+            ProtocolType::Iterm2,
+            ProtocolType::Kitty,
+        ] {
+            let picker = GraphicsContext::headless_for_protocol(protocol).picker();
+            let err = encode_slot_protocol(
+                &picker,
+                RgbaPixels::borrowed(40, 60, &pixels),
+                Rect::new(0, 0, 0, 10),
+                (10, 20),
+                HorizontalAlign::Center,
+            );
+            assert!(err.is_err(), "{protocol:?}: empty target_rect must fail");
+
+            let encoded = encode_slot_protocol(
+                &picker,
+                RgbaPixels::borrowed(40, 60, &pixels),
+                Rect::new(0, 0, 50, 29),
+                (224, 290),
+                HorizontalAlign::Center,
+            )
+            .expect("unaligned display_size should encode cleanly");
+            assert_eq!(encoded.fit_area.width, 23);
+            assert_eq!(encoded.fit_area.height, 15);
+            assert_eq!(encoded.protocol.size().width, 23);
+            assert_eq!(encoded.protocol.size().height, 15);
+        }
+    }
 
     #[test]
     fn non_tty_stdin_picker_falls_back_to_halfblocks_without_cell_size() {

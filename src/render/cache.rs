@@ -76,6 +76,7 @@ pub struct SlotEncodeKey {
     pub page: PageIndex,
     pub scale: QuantizedScale,
     pub target_rect: Rect,
+    pub display_size: (u32, u32),
     pub source_crop: CropRect,
     pub highlight_stamp: Option<NonZeroU64>,
 }
@@ -190,6 +191,7 @@ mod tests {
             page: PageIndex::new(page),
             scale: QuantizedScale::from_f32(1.0),
             target_rect: Rect::new(0, 0, 10, 10),
+            display_size: (100, 200),
             source_crop: CropRect::Full,
             highlight_stamp: None,
         }

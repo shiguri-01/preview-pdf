@@ -15,13 +15,12 @@ use ratatui_image::picker::cap_parser::QueryStdioOptions;
 use ratatui_image::picker::{Capability, Picker, ProtocolType};
 use ratatui_image::protocol::Protocol;
 use ratatui_image::protocol::halfblocks::{HalfBlock, Halfblocks};
-use ratatui_image::{FilterType, Image, Resize};
+use ratatui_image::{Image, Resize};
 
 use crate::config::GraphicsProtocol;
 use crate::error::{AppError, AppResult};
 
 const SIMD_FILTER: fr::FilterType = fr::FilterType::CatmullRom;
-const ENCODE_RESIZE_FILTER: FilterType = FilterType::Nearest;
 const STDIO_PROBE_TIMEOUT_MS: i32 = 200;
 
 thread_local! {
@@ -117,10 +116,15 @@ pub fn encode_slot_protocol(
     display_size: (u32, u32),
     align: HorizontalAlign,
 ) -> AppResult<EncodedSlot> {
+    if target_rect.width == 0 || target_rect.height == 0 {
+        return Err(AppError::invalid_argument(
+            "target_rect must have non-zero dimensions",
+        ));
+    }
     let font = picker.font_size();
     let cell_px = (font.width, font.height);
-    let max_w = u32::from(target_rect.width.max(1)).saturating_mul(u32::from(cell_px.0.max(1)));
-    let max_h = u32::from(target_rect.height.max(1)).saturating_mul(u32::from(cell_px.1.max(1)));
+    let max_w = u32::from(target_rect.width).saturating_mul(u32::from(cell_px.0.max(1)));
+    let max_h = u32::from(target_rect.height).saturating_mul(u32::from(cell_px.1.max(1)));
     let dst_w = display_size.0.clamp(1, max_w);
     let dst_h = display_size.1.clamp(1, max_h);
     let fit_area = aligned_fit_area(dst_w, dst_h, cell_px, target_rect, align);
@@ -168,11 +172,14 @@ fn encode_raster_protocol(
     let pixels = resize_rgba_to(frame, dst_w, dst_h)?;
     let image_bytes = pixels.len();
     let image = rgba_image_from_vec(dst_w, dst_h, pixels)?;
+    // Resize::Crop(None) avoids secondary resampling in ratatui-image: our frame is already
+    // SIMD-resampled to (dst_w, dst_h) <= fit_area pixels, so Crop only pads transparent borders
+    // when neither axis falls on a cell boundary.
     let protocol = picker
         .new_protocol(
             DynamicImage::ImageRgba8(image),
             fit_area.into(),
-            Resize::Fit(Some(ENCODE_RESIZE_FILTER)),
+            Resize::Crop(None),
         )
         .map_err(|_| {
             AppError::unsupported("failed to encode image for terminal graphics protocol")
@@ -533,9 +540,47 @@ fn cell_size_from_caps(picker: &Picker) -> Option<(u16, u16)> {
 
 #[cfg(test)]
 mod tests {
+    use ratatui::layout::Rect;
     use ratatui_image::picker::ProtocolType;
 
-    use super::{kitty_protocol_from_env_vars, non_tty_stdin_picker};
+    use super::{
+        GraphicsContext, HorizontalAlign, RgbaPixels, encode_slot_protocol,
+        kitty_protocol_from_env_vars, non_tty_stdin_picker,
+    };
+
+    #[test]
+    fn encode_slot_protocol_handles_unaligned_display_size_and_rejects_empty_target() {
+        let pixels = vec![128u8; 40 * 60 * 4];
+        for protocol in [
+            ProtocolType::Halfblocks,
+            ProtocolType::Sixel,
+            ProtocolType::Iterm2,
+            ProtocolType::Kitty,
+        ] {
+            let picker = GraphicsContext::headless_for_protocol(protocol).picker();
+            let err = encode_slot_protocol(
+                &picker,
+                RgbaPixels::borrowed(40, 60, &pixels),
+                Rect::new(0, 0, 0, 10),
+                (10, 20),
+                HorizontalAlign::Center,
+            );
+            assert!(err.is_err(), "{protocol:?}: empty target_rect must fail");
+
+            let encoded = encode_slot_protocol(
+                &picker,
+                RgbaPixels::borrowed(40, 60, &pixels),
+                Rect::new(0, 0, 50, 29),
+                (224, 290),
+                HorizontalAlign::Center,
+            )
+            .expect("unaligned display_size should encode cleanly");
+            assert_eq!(encoded.fit_area.width, 23);
+            assert_eq!(encoded.fit_area.height, 15);
+            assert_eq!(encoded.protocol.size().width, 23);
+            assert_eq!(encoded.protocol.size().height, 15);
+        }
+    }
 
     #[test]
     fn non_tty_stdin_picker_falls_back_to_halfblocks_without_cell_size() {

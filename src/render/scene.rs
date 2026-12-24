@@ -7,7 +7,7 @@ use crate::search::{PageHighlight, SearchState};
 use crate::terminal::HorizontalAlign;
 use crate::viewport::{
     DEFAULT_PAGE_SIZE_PT, LayoutMode, PageIndex, PanOffset, QuantizedScale, SPREAD_GAP_CELLS,
-    ViewportState, VisiblePages, compute_display_pixels, compute_target_scale,
+    ViewportState, VisiblePages, clamp_zoom, compute_display_pixels, compute_target_scale,
 };
 
 use super::cache::{RasterKey, SlotEncodeKey};
@@ -15,6 +15,8 @@ use super::cache::{RasterKey, SlotEncodeKey};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CropRect {
     Full,
+    /// Sub-region of a zoomed page in display pixels; the cropped width and height are given by
+    /// the accompanying `display_size`.
     Region {
         x: u32,
         y: u32,
@@ -115,7 +117,7 @@ pub fn compute_scene(req: &SceneRequest<'_>) -> RenderScene {
         .viewport_state
         .visible_pages_for(req.target_page, req.doc.page_count());
     let presentation = req.viewport_state.presentation_for(visible_pages);
-    let enable_crop = req.viewport_state.zoom > 1.0;
+    let enable_crop = clamp_zoom(req.viewport_state.zoom) > 1.0;
 
     match presentation {
         LayoutMode::Single => compute_single_scene(req, visible_pages, viewer_area, enable_crop),
@@ -227,10 +229,11 @@ fn compute_spread_scene(
             clear_rects.push(gap_area);
         }
         for (maybe_page, area, align) in side_specs {
+            if area.width == 0 || area.height == 0 {
+                continue;
+            }
             let Some(page) = maybe_page else {
-                if area.width > 0 && area.height > 0 {
-                    clear_rects.push(area);
-                }
+                clear_rects.push(area);
                 continue;
             };
             let page_pt = doc
@@ -568,6 +571,27 @@ mod tests {
             PageIndex::new(2)
         );
         assert_eq!(odd_tail.clear_rects.len(), 2);
+
+        // Narrow spread widths that leave an empty side skip zero-width slots.
+        for narrow_width in [3u16, 4u16] {
+            let narrow = compute_scene(&SceneRequest {
+                doc: &doc,
+                viewport_state: &ltr_vp,
+                target_page: PageIndex::new(0),
+                viewer_area: Rect::new(0, 0, narrow_width, 20),
+                cell_px: (10, 20),
+                max_base_render_scale: 2.5,
+                search: &search,
+                pan: PanOffset::default(),
+            });
+            for slot in narrow.slots.as_slice().into_iter().flatten() {
+                assert!(
+                    slot.target_rect.width > 0 && slot.target_rect.height > 0,
+                    "narrow width {narrow_width} produced empty slot {:?}",
+                    slot.target_rect
+                );
+            }
+        }
     }
 
     #[test]

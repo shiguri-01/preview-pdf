@@ -1319,42 +1319,61 @@ mod tests {
 
         use super::L2Entry;
 
+        #[derive(Clone, Copy)]
+        enum Axis {
+            Height,
+            Width,
+        }
+
         for protocol in [
             ProtocolType::Halfblocks,
             ProtocolType::Sixel,
             ProtocolType::Iterm2,
             ProtocolType::Kitty,
         ] {
-            // Portrait book pages in tall viewports where fit_scale exceeds protocol raster caps
-            // (1.0 for Halfblocks, 2.5 for Sixel/Kitty/iTerm2), plus a downward-quantizing fit.
+            // Portrait pages exceeding protocol raster caps (1.0 for Halfblocks, 2.5 for
+            // Sixel/Kitty/iTerm2), a downward-quantizing case that would lose a row under
+            // nearest-0.05 rounding (980 * 1.20 = 1176px -> 59/60 rows), a spread, and a
+            // width-limited landscape page.
             let cases = [
                 (
                     "tall-single-above-raster-cap",
                     LayoutMode::Single,
+                    Axis::Height,
                     Rect::new(0, 0, 60, 30),
                     vec![(150.0, 200.0)],
                 ),
                 (
                     "tall-single-sixel-native",
                     LayoutMode::Single,
+                    Axis::Height,
                     Rect::new(0, 0, 60, 30),
                     vec![(250.0, 330.0)],
                 ),
                 (
                     "downward-quantum-single",
                     LayoutMode::Single,
-                    Rect::new(0, 0, 50, 20),
-                    vec![(250.0, 327.0)],
+                    Axis::Height,
+                    Rect::new(0, 0, 80, 60),
+                    vec![(600.0, 980.0)],
                 ),
                 (
                     "tall-spread",
                     LayoutMode::Spread,
+                    Axis::Height,
                     Rect::new(0, 0, 100, 30),
                     vec![(250.0, 330.0), (250.0, 330.0)],
                 ),
+                (
+                    "wide-landscape-single",
+                    LayoutMode::Single,
+                    Axis::Width,
+                    Rect::new(0, 0, 60, 40),
+                    vec![(400.0, 150.0)],
+                ),
             ];
 
-            for (label, layout, viewer_area, sizes) in cases {
+            for (label, layout, axis, viewer_area, sizes) in cases {
                 let doc = doc_from_page_sizes(&sizes);
                 let config = AppConfig {
                     initial_layout: layout,
@@ -1363,6 +1382,8 @@ mod tests {
                 let mut viewer = viewer_for_render(&doc, &config);
                 let (tx, rx) = mpsc::channel();
                 let graphics = GraphicsContext::headless_for_protocol(protocol);
+                let max_base = graphics.max_base_render_scale();
+                let cell_px = graphics.cell_px();
                 let mut engine = RenderEngine::new(1, graphics, Arc::new(ChannelSink(tx)), &viewer);
 
                 let prepared = prepare_ready_scene(&mut engine, &viewer, viewer_area, &rx);
@@ -1371,23 +1392,59 @@ mod tests {
                     let Some(L2Entry::Ready(encoded)) = engine.l2.peek(&key) else {
                         panic!("{protocol:?} {label}: expected encoded slot ready");
                     };
-                    assert_eq!(
-                        encoded.fit_area.top(),
-                        viewer_area.top(),
-                        "{protocol:?} {label}: empty rows above image (fit_area={:?}, viewer={:?})",
-                        encoded.fit_area,
-                        viewer_area
-                    );
-                    assert_eq!(
-                        encoded.fit_area.bottom(),
-                        viewer_area.bottom(),
-                        "{protocol:?} {label}: empty rows below image (fit_area={:?}, viewer={:?})",
-                        encoded.fit_area,
-                        viewer_area
-                    );
+                    match axis {
+                        Axis::Height => {
+                            assert_eq!(
+                                encoded.fit_area.top(),
+                                viewer_area.top(),
+                                "{protocol:?} {label}: empty rows above image (fit_area={:?}, viewer={:?})",
+                                encoded.fit_area,
+                                viewer_area
+                            );
+                            assert_eq!(
+                                encoded.fit_area.bottom(),
+                                viewer_area.bottom(),
+                                "{protocol:?} {label}: empty rows below image (fit_area={:?}, viewer={:?})",
+                                encoded.fit_area,
+                                viewer_area
+                            );
+                        }
+                        Axis::Width => {
+                            assert_eq!(
+                                encoded.fit_area.left(),
+                                viewer_area.left(),
+                                "{protocol:?} {label}: empty cols left of image (fit_area={:?}, viewer={:?})",
+                                encoded.fit_area,
+                                viewer_area
+                            );
+                            assert_eq!(
+                                encoded.fit_area.right(),
+                                viewer_area.right(),
+                                "{protocol:?} {label}: empty cols right of image (fit_area={:?}, viewer={:?})",
+                                encoded.fit_area,
+                                viewer_area
+                            );
+                        }
+                    }
+
+                    // When fit_scale is within max_base_render_scale, raster scale rounds upward
+                    // rather than down below fit_scale.
+                    let fit_scale = (f32::from(slot.target_rect.width) * f32::from(cell_px.0)
+                        / slot.page_pt.0)
+                        .min(
+                            f32::from(slot.target_rect.height) * f32::from(cell_px.1)
+                                / slot.page_pt.1,
+                        );
+                    if fit_scale <= max_base {
+                        assert!(
+                            slot.scale.as_f32() >= fit_scale - 1e-4,
+                            "{protocol:?} {label}: raster scale {} fell below fit_scale {fit_scale}",
+                            slot.scale.as_f32()
+                        );
+                    }
                 }
 
-                // Zooming out to 0.5x must shrink the image proportionally and center it vertically.
+                // Zooming out to 0.5x must shrink the image proportionally and center it.
                 viewer.viewport.set_zoom(0.5);
                 viewer.view_revision += 1;
                 let zoomed_out = prepare_ready_scene(&mut engine, &viewer, viewer_area, &rx);
@@ -1396,18 +1453,36 @@ mod tests {
                     let Some(L2Entry::Ready(encoded)) = engine.l2.peek(&key) else {
                         panic!("{protocol:?} {label} 0.5x: expected encoded slot ready");
                     };
-                    let expected_half = viewer_area.height / 2;
-                    assert!(
-                        encoded.fit_area.height.abs_diff(expected_half) <= 1,
-                        "{protocol:?} {label} 0.5x: expected height near {expected_half}, got {:?}",
-                        encoded.fit_area
-                    );
-                    assert!(
-                        encoded.fit_area.top() > viewer_area.top()
-                            && encoded.fit_area.bottom() < viewer_area.bottom(),
-                        "{protocol:?} {label} 0.5x: expected centered shrunk image, got {:?}",
-                        encoded.fit_area
-                    );
+                    match axis {
+                        Axis::Height => {
+                            let expected_half = viewer_area.height / 2;
+                            assert!(
+                                encoded.fit_area.height.abs_diff(expected_half) <= 1,
+                                "{protocol:?} {label} 0.5x: expected height near {expected_half}, got {:?}",
+                                encoded.fit_area
+                            );
+                            assert!(
+                                encoded.fit_area.top() > viewer_area.top()
+                                    && encoded.fit_area.bottom() < viewer_area.bottom(),
+                                "{protocol:?} {label} 0.5x: expected centered shrunk image, got {:?}",
+                                encoded.fit_area
+                            );
+                        }
+                        Axis::Width => {
+                            let expected_half = viewer_area.width / 2;
+                            assert!(
+                                encoded.fit_area.width.abs_diff(expected_half) <= 1,
+                                "{protocol:?} {label} 0.5x: expected width near {expected_half}, got {:?}",
+                                encoded.fit_area
+                            );
+                            assert!(
+                                encoded.fit_area.left() > viewer_area.left()
+                                    && encoded.fit_area.right() < viewer_area.right(),
+                                "{protocol:?} {label} 0.5x: expected centered shrunk image, got {:?}",
+                                encoded.fit_area
+                            );
+                        }
+                    }
                 }
             }
         }

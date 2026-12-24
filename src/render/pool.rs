@@ -854,4 +854,118 @@ mod tests {
         let _ = rx.recv_timeout(Duration::from_secs(2));
         assert!(rx.try_recv().is_err());
     }
+
+    #[test]
+    fn prepare_encode_pixels_maps_display_crop_and_aligns_highlights_across_scales() {
+        use std::num::NonZeroU64;
+
+        use ratatui::layout::Rect;
+
+        use crate::pdf::{PdfRect, RgbaFrame};
+        use crate::render::scene::CropRect;
+        use crate::search::PageHighlight;
+        use crate::search::highlight::{HighlightSpan, HighlightStyle};
+        use crate::terminal::{GraphicsContext, HorizontalAlign};
+
+        use super::{EncodeTask, SlotEncodeKey, prepare_encode_pixels};
+
+        let picker = GraphicsContext::headless_halfblocks().picker();
+        // Raster frame is 100x200 for a 100x200 pt page (scale_x = 1.0, scale_y = 1.0).
+        // Fill white, except mark a distinct blue pixel at raster (60, 120).
+        let (rw, rh) = (100u32, 200u32);
+        let mut pixels = vec![255u8; (rw * rh * 4) as usize];
+        let mark_idx = ((120 * rw + 60) * 4) as usize;
+        pixels[mark_idx..mark_idx + 4].copy_from_slice(&[0, 0, 255, 255]);
+        let frame = Arc::new(RgbaFrame {
+            width: rw,
+            height: rh,
+            pixels,
+        });
+
+        let highlight = Arc::new(PageHighlight {
+            page: PageIndex::new(0),
+            stamp: NonZeroU64::new(1).expect("non-zero stamp"),
+            spans: vec![HighlightSpan {
+                rects: vec![PdfRect {
+                    x0: 70.0,
+                    y0: 140.0,
+                    x1: 80.0,
+                    y1: 150.0,
+                }],
+                style: HighlightStyle {
+                    fill_rgba: [255, 0, 0, 255],
+                },
+            }],
+        });
+
+        // Display larger than raster (200x400 display for 100x200 raster), cropping the
+        // bottom-right display quadrant (100..200, 200..400) -> raster (50..100, 100..200).
+        let upscaled_task = EncodeTask {
+            key: SlotEncodeKey {
+                epoch: crate::pdf::DocEpoch(1),
+                page: PageIndex::new(0),
+                scale: QuantizedScale::from_f32(1.0),
+                target_rect: Rect::new(0, 0, 20, 20),
+                display_size: (100, 200),
+                source_crop: CropRect::Region {
+                    x: 100,
+                    y: 200,
+                    page_width: 200,
+                    page_height: 400,
+                },
+                highlight_stamp: Some(highlight.stamp),
+            },
+            frame: Arc::clone(&frame),
+            page_pt: (100.0, 200.0),
+            highlights: Some(Arc::clone(&highlight)),
+            picker: Arc::clone(&picker),
+            align: HorizontalAlign::Center,
+            class: WorkClass::CriticalCurrent,
+            generation: 1,
+            enqueued_at: Instant::now(),
+        };
+        let out = prepare_encode_pixels(&upscaled_task);
+        assert_eq!((out.width, out.height), (50, 100));
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * out.width + x) * 4) as usize;
+            [
+                out.pixels[i],
+                out.pixels[i + 1],
+                out.pixels[i + 2],
+                out.pixels[i + 3],
+            ]
+        };
+        assert_eq!(px(10, 20), [0, 0, 255, 255]);
+        assert_eq!(px(25, 45), [255, 0, 0, 255]);
+        assert_eq!(px(19, 45), [255, 255, 255, 255]);
+
+        // Display smaller than raster (50x100 display for 100x200 raster), cropping the
+        // bottom-right display quadrant (25..50, 50..100) -> raster (50..100, 100..200).
+        let downscaled_task = EncodeTask {
+            key: SlotEncodeKey {
+                display_size: (25, 50),
+                source_crop: CropRect::Region {
+                    x: 25,
+                    y: 50,
+                    page_width: 50,
+                    page_height: 100,
+                },
+                ..upscaled_task.key
+            },
+            ..upscaled_task
+        };
+        let out_down = prepare_encode_pixels(&downscaled_task);
+        assert_eq!((out_down.width, out_down.height), (50, 100));
+        let px_down = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * out_down.width + x) * 4) as usize;
+            [
+                out_down.pixels[i],
+                out_down.pixels[i + 1],
+                out_down.pixels[i + 2],
+                out_down.pixels[i + 3],
+            ]
+        };
+        assert_eq!(px_down(10, 20), [0, 0, 255, 255]);
+        assert_eq!(px_down(25, 45), [255, 0, 0, 255]);
+    }
 }

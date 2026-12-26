@@ -490,7 +490,7 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
                     let chrome = ChromeModel {
                         visible_pages,
                         presentation,
-                        zoom: viewer.viewport.zoom,
+                        zoom: viewer.viewport.zoom(),
                         notice: viewer.notice.as_ref(),
                         file_name,
                         page_count,
@@ -524,9 +524,9 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
         #[cfg(any(test, feature = "dev-tools"))]
         let obs = RuntimeObservation {
             page_count: viewer.doc.page_count(),
-            current_page: viewer.viewport.page.get(),
+            current_page: viewer.viewport.page().get(),
             mode: viewer.mode(),
-            zoom: viewer.viewport.zoom,
+            zoom: viewer.viewport.zoom(),
             notice: viewer.notice.clone(),
             viewer_has_image: render.has_ever_drawn_image,
             palette_open: viewer.palette_open(),

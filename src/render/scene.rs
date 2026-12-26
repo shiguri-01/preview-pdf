@@ -117,7 +117,7 @@ pub fn compute_scene(req: &SceneRequest<'_>) -> RenderScene {
         .viewport_state
         .visible_pages_for(req.target_page, req.doc.page_count());
     let presentation = req.viewport_state.presentation_for(visible_pages);
-    let enable_crop = clamp_zoom(req.viewport_state.zoom) > 1.0;
+    let enable_crop = clamp_zoom(req.viewport_state.zoom()) > 1.0;
 
     match presentation {
         LayoutMode::Single => compute_single_scene(req, visible_pages, viewer_area, enable_crop),
@@ -148,11 +148,11 @@ fn compute_single_scene(
         viewer_area,
         cell_px,
         page_pt,
-        viewport_state.zoom,
+        viewport_state.zoom(),
         max_base_render_scale,
     );
 
-    let display_dims = compute_display_pixels(viewer_area, cell_px, page_pt, viewport_state.zoom);
+    let display_dims = compute_display_pixels(viewer_area, cell_px, page_pt, viewport_state.zoom());
     let (effective_pan, display_size, source_crop) = if enable_crop {
         let vp_w_px = u32::from(viewer_area.width).saturating_mul(u32::from(cell_px.0.max(1)));
         let vp_h_px = u32::from(viewer_area.height).saturating_mul(u32::from(cell_px.1.max(1)));
@@ -212,7 +212,7 @@ fn compute_spread_scene(
             left_area,
             cell_px,
             page_pt,
-            viewport_state.zoom,
+            viewport_state.zoom(),
             max_base_render_scale,
         )
     };
@@ -241,7 +241,7 @@ fn compute_spread_scene(
                 .unwrap_or(DEFAULT_PAGE_SIZE_PT);
             let scale = scale_for_page(page_pt);
             let display_size =
-                compute_display_pixels(left_area, cell_px, page_pt, viewport_state.zoom);
+                compute_display_pixels(left_area, cell_px, page_pt, viewport_state.zoom());
             let highlights = search.highlight_for_page(page).map(Arc::new);
             slots.push(PageSlotSpec {
                 page,
@@ -267,7 +267,7 @@ fn compute_spread_scene(
     let side_dim = |p: PageIndex| {
         let pt = doc.page_dimensions(p.get()).unwrap_or(DEFAULT_PAGE_SIZE_PT);
         let scale = scale_for_page(pt);
-        let display_dims = compute_display_pixels(left_area, cell_px, pt, viewport_state.zoom);
+        let display_dims = compute_display_pixels(left_area, cell_px, pt, viewport_state.zoom());
         (p, pt, scale, display_dims)
     };
     let left_dims = visible_pages.left.map(side_dim);
@@ -475,10 +475,14 @@ mod tests {
         let doc = doc_from_text_pages(&["Alpha"]);
         let search = SearchState::default();
         let viewer_area = Rect::new(0, 0, 80, 24);
-        let full_vp = ViewportState {
-            zoom: 3.0,
-            ..ViewportState::default()
-        };
+        let full_vp = ViewportState::new(
+            PageIndex::new(0),
+            LayoutMode::Single,
+            SpreadDirection::Ltr,
+            SpreadCover::Paired,
+            3.0,
+            doc.page_count(),
+        );
 
         let zoomed = compute_scene(&SceneRequest {
             doc: &doc,
@@ -521,12 +525,14 @@ mod tests {
         let search = SearchState::default();
         let viewer_area = Rect::new(0, 0, 100, 28);
 
-        let rtl_vp = ViewportState {
-            layout: LayoutMode::Spread,
-            spread_direction: SpreadDirection::Rtl,
-            spread_cover: SpreadCover::Paired,
-            ..ViewportState::default()
-        };
+        let rtl_vp = ViewportState::new(
+            PageIndex::new(0),
+            LayoutMode::Spread,
+            SpreadDirection::Rtl,
+            SpreadCover::Paired,
+            1.0,
+            doc.page_count(),
+        );
         let paired = compute_scene(&SceneRequest {
             doc: &doc,
             viewport_state: &rtl_vp,
@@ -549,12 +555,14 @@ mod tests {
         assert_eq!(paired.clear_rects.len(), 1);
 
         // On an odd total page count, trailing page in LTR leaves right slot empty and cleared.
-        let ltr_vp = ViewportState {
-            layout: LayoutMode::Spread,
-            spread_direction: SpreadDirection::Ltr,
-            spread_cover: SpreadCover::Paired,
-            ..ViewportState::default()
-        };
+        let ltr_vp = ViewportState::new(
+            PageIndex::new(0),
+            LayoutMode::Spread,
+            SpreadDirection::Ltr,
+            SpreadCover::Paired,
+            1.0,
+            doc.page_count(),
+        );
         let odd_tail = compute_scene(&SceneRequest {
             doc: &doc,
             viewport_state: &ltr_vp,
@@ -600,13 +608,14 @@ mod tests {
         let search = SearchState::default();
         let viewer_area = Rect::new(0, 0, 120, 40);
 
-        let unzoomed_vp = ViewportState {
-            layout: LayoutMode::Spread,
-            spread_direction: SpreadDirection::Ltr,
-            spread_cover: SpreadCover::Paired,
-            zoom: 1.0,
-            ..ViewportState::default()
-        };
+        let unzoomed_vp = ViewportState::new(
+            PageIndex::new(0),
+            LayoutMode::Spread,
+            SpreadDirection::Ltr,
+            SpreadCover::Paired,
+            1.0,
+            doc.page_count(),
+        );
         let unzoomed = compute_scene(&SceneRequest {
             doc: &doc,
             viewport_state: &unzoomed_vp,
@@ -627,10 +636,8 @@ mod tests {
             "unzoomed giant page {gw}x{gh} exceeded pixel budget"
         );
 
-        let zoomed_vp = ViewportState {
-            zoom: 2.5,
-            ..unzoomed_vp
-        };
+        let mut zoomed_vp = unzoomed_vp;
+        zoomed_vp.set_zoom(2.5);
         let left_panned = compute_scene(&SceneRequest {
             doc: &doc,
             viewport_state: &zoomed_vp,

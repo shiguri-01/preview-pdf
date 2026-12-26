@@ -679,7 +679,7 @@ fn submit_search_result(selected: Option<&PaletteCandidate>) -> PaletteSubmitEff
 // --- History provider ---
 
 fn list_history(input: &str, view: &PaletteReadView<'_>) -> Vec<PaletteCandidate> {
-    let entries = view.history.entries(view.viewport.page);
+    let entries = view.history.entries(view.viewport.page());
     let query = input.trim().to_lowercase();
     if query.is_empty() {
         return entries.iter().map(history_candidate).collect();

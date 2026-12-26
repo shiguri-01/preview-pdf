@@ -49,6 +49,13 @@ fn status_line(frame: &HeadlessFrameSnapshot) -> &str {
     frame.screen.rsplit('\n').next().unwrap_or("")
 }
 
+fn viewer_rows(frame: &HeadlessFrameSnapshot) -> &str {
+    frame
+        .screen
+        .rsplit_once('\n')
+        .map_or(frame.screen.as_str(), |(rows, _)| rows)
+}
+
 fn snapshot<'a>(report: &'a HeadlessRunReport, label: &str) -> &'a HeadlessFrameSnapshot {
     report
         .frames
@@ -439,6 +446,145 @@ async fn document_reload_clamps_current_page_and_updates_page_count() {
         status_line(after).contains("p.2/2"),
         "expected clamped p.2/2 after reload, got: {:?}",
         status_line(after)
+    );
+}
+
+// Two distinct blocks per page so unpanned (top-left) and panned (mid-right) crops differ visibly.
+const PAN_MARKER_PAGE_STREAM: &str = "0 0 0 rg 10 230 60 50 re f 120 140 60 40 re f";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn document_reload_keeps_pan_while_visible_pages_remain() {
+    let pdf = TempPdf(write_temp_pdf(
+        "reload_pan_keep",
+        &build_pdf_with_raw_streams(&[PAN_MARKER_PAGE_STREAM, PAN_MARKER_PAGE_STREAM]),
+    ));
+    let backend = pdf.open_backend();
+    fs::write(
+        pdf.path(),
+        build_pdf_with_raw_streams(&[
+            PAN_MARKER_PAGE_STREAM,
+            PAN_MARKER_PAGE_STREAM,
+            PAN_MARKER_PAGE_STREAM,
+        ]),
+    )
+    .expect("updated 3-page replacement pdf should be written");
+
+    let steps = vec![
+        HeadlessStep::keys("2G").expect("goto page 2"),
+        HeadlessStep::keys(":zoom 4<enter>").expect("zoom 4x"),
+        HeadlessStep::snapshot("unpanned"),
+        HeadlessStep::keys(":pan right 60<enter>").expect("pan right"),
+        HeadlessStep::keys(":pan down 40<enter>").expect("pan down"),
+        HeadlessStep::snapshot("before-reload"),
+        HeadlessStep::reload_file(),
+        HeadlessStep::snapshot("after-watch-reload"),
+        HeadlessStep::keys(":reload<enter>").expect("manual reload"),
+        HeadlessStep::snapshot("after-manual-reload"),
+    ];
+    let report = run_scenario(backend, HeadlessConfig::default(), steps).await;
+
+    let unpanned = snapshot(&report, "unpanned");
+    let before = snapshot(&report, "before-reload");
+    assert_eq!(before.page_count, 2);
+    assert!(
+        before.screen.contains('▀') || before.screen.contains('▄'),
+        "expected panned viewport to render visible page content:\n{}",
+        before.screen
+    );
+    assert_ne!(
+        viewer_rows(before),
+        viewer_rows(unpanned),
+        "expected panning to change rendered viewport crop"
+    );
+
+    for label in ["after-watch-reload", "after-manual-reload"] {
+        let after = snapshot(&report, label);
+        assert_eq!(after.current_page, 1, "{label}: expected page 2");
+        assert_eq!(after.page_count, 3, "{label}: expected reloaded 3-page PDF");
+        assert!(
+            status_line(after).contains("p.2/3"),
+            "{label}: expected p.2/3 in status line, got {:?}",
+            status_line(after)
+        );
+        assert!(
+            (after.zoom - 4.0).abs() < 0.001,
+            "{label}: expected zoom 4.0, got {}",
+            after.zoom
+        );
+        assert!(after.viewer_has_image, "{label}: expected rendered image");
+        assert!(
+            after.notice.is_none(),
+            "{label}: unexpected notice: {:?}",
+            after.notice
+        );
+        assert_eq!(
+            viewer_rows(after),
+            viewer_rows(before),
+            "{label}: expected reload to keep panned viewport crop"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn document_reload_resets_pan_when_displayed_page_is_removed() {
+    let pdf = TempPdf(write_temp_pdf(
+        "reload_pan_reset",
+        &build_pdf_with_raw_streams(&[
+            PAN_MARKER_PAGE_STREAM,
+            PAN_MARKER_PAGE_STREAM,
+            PAN_MARKER_PAGE_STREAM,
+            PAN_MARKER_PAGE_STREAM,
+        ]),
+    ));
+    let backend = pdf.open_backend();
+    fs::write(
+        pdf.path(),
+        build_pdf_with_raw_streams(&[
+            PAN_MARKER_PAGE_STREAM,
+            PAN_MARKER_PAGE_STREAM,
+            PAN_MARKER_PAGE_STREAM,
+        ]),
+    )
+    .expect("shorter replacement pdf should be written");
+
+    let steps = vec![
+        HeadlessStep::keys(":layout-spread<enter>").expect("spread layout"),
+        HeadlessStep::keys("3G").expect("goto spread pp.3-4"),
+        HeadlessStep::keys(":zoom 4<enter>").expect("zoom 4x"),
+        HeadlessStep::snapshot("unpanned"),
+        HeadlessStep::keys(":pan right 200<enter>").expect("pan onto page 4"),
+        HeadlessStep::snapshot("before-reload"),
+        HeadlessStep::reload_file(),
+        HeadlessStep::snapshot("after-reload"),
+    ];
+    let report = run_scenario(backend, HeadlessConfig::default(), steps).await;
+
+    let unpanned = snapshot(&report, "unpanned");
+    let before = snapshot(&report, "before-reload");
+    let after = snapshot(&report, "after-reload");
+    assert_ne!(
+        viewer_rows(before),
+        viewer_rows(unpanned),
+        "expected panning to change rendered viewport crop"
+    );
+    assert_eq!(after.current_page, 2);
+    assert_eq!(after.page_count, 3);
+    assert!(
+        status_line(after).contains("p.3/3"),
+        "expected p.3/3 after reload, got {:?}",
+        status_line(after)
+    );
+    assert!((after.zoom - 4.0).abs() < 0.001);
+    assert!(after.viewer_has_image);
+    assert!(
+        viewer_rows(after).contains('▀') || viewer_rows(after).contains('▄'),
+        "expected rendered page content after reload:\n{}",
+        after.screen
+    );
+    assert_eq!(
+        viewer_rows(after),
+        viewer_rows(unpanned),
+        "expected pan to reset to origin when a displayed page is removed"
     );
 }
 

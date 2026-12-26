@@ -62,7 +62,7 @@ impl NavState {
         self.last_view_revision = viewer.view_revision;
         self.generation += 1;
 
-        let new_page = viewer.viewport.page;
+        let new_page = viewer.viewport.page();
         if new_page != self.last_page {
             let dir = if new_page > self.last_page {
                 NavDirection::Forward
@@ -139,7 +139,7 @@ impl RenderEngine {
             encode_in_flight: HashMap::new(),
             blitter: GraphicsBlitter::default(),
             graphics,
-            nav: NavState::new(viewer.viewport.page, viewer.view_revision),
+            nav: NavState::new(viewer.viewport.page(), viewer.view_revision),
             prefetch_plan: Vec::new(),
             prefetch_due: true,
             last_ready_slots: [None, None],
@@ -266,12 +266,12 @@ impl RenderEngine {
         let scene = compute_scene(&SceneRequest {
             doc: &viewer.doc,
             viewport_state: &viewer.viewport,
-            target_page: viewer.viewport.page,
+            target_page: viewer.viewport.page(),
             viewer_area,
             cell_px,
             max_base_render_scale: max_scale,
             search: viewer.search_state(),
-            pan: viewer.viewport.pan,
+            pan: viewer.viewport.pan(),
         });
 
         let mut all_ready = true;
@@ -525,9 +525,9 @@ impl RenderEngine {
         };
 
         let mut seen = HashSet::new();
-        seen.insert(viewer.viewport.page);
+        seen.insert(viewer.viewport.page());
 
-        let mut cursor = viewer.viewport.page;
+        let mut cursor = viewer.viewport.page();
         for _ in 0..lead_depth {
             let next = if lead_forward {
                 viewer.viewport.next_page(cursor, page_count)
@@ -544,7 +544,7 @@ impl RenderEngine {
             cursor = next;
         }
 
-        let mut guard_cursor = viewer.viewport.page;
+        let mut guard_cursor = viewer.viewport.page();
         for _ in 0..PREFETCH_GUARD_DEPTH {
             let next = if guard_forward {
                 viewer.viewport.next_page(guard_cursor, page_count)
@@ -909,7 +909,9 @@ mod tests {
                 .expect("second spread slot anchor should appear in right half");
 
             // Frame 2: advance to odd trailing page (page 3) so right spread slot is vacated.
-            viewer.viewport.page = PageIndex::new(2);
+            viewer
+                .viewport
+                .set_page(PageIndex::new(2), doc.page_count());
             let spread_odd_tail = prepare_ready_scene(&mut engine, &viewer, viewer_area, &rx);
             assert_eq!(spread_odd_tail.scene.slots.len(), 1);
             terminal
@@ -932,7 +934,9 @@ mod tests {
             );
 
             // Frame 3: return to 2-page spread, then Frame 4: switch to centered Single layout.
-            viewer.viewport.page = PageIndex::new(0);
+            viewer
+                .viewport
+                .set_page(PageIndex::new(0), doc.page_count());
             let spread_again = prepare_ready_scene(&mut engine, &viewer, viewer_area, &rx);
             assert_eq!(spread_again.scene.slots.len(), 2);
             terminal
@@ -941,7 +945,7 @@ mod tests {
                 })
                 .expect("frame 3");
 
-            viewer.viewport.layout = LayoutMode::Single;
+            viewer.viewport.set_layout_single(doc.page_count());
             let single_scene = prepare_ready_scene(&mut engine, &viewer, viewer_area, &rx);
             assert_eq!(single_scene.scene.slots.len(), 1);
             terminal
@@ -1021,10 +1025,14 @@ mod tests {
 
         // Render page 0, step 0 -> 1 -> 2 so streak >= 2 queues directional leads for pages 3, 4, 5.
         let _ = prepare_ready_scene(&mut engine, &viewer, viewer_area, &rx);
-        viewer.viewport.page = PageIndex::new(1);
+        viewer
+            .viewport
+            .set_page(PageIndex::new(1), doc.page_count());
         viewer.view_revision += 1;
         let _ = prepare_ready_scene(&mut engine, &viewer, viewer_area, &rx);
-        viewer.viewport.page = PageIndex::new(2);
+        viewer
+            .viewport
+            .set_page(PageIndex::new(2), doc.page_count());
         viewer.view_revision += 1;
         let _ = prepare_ready_scene(&mut engine, &viewer, viewer_area, &rx);
 
@@ -1038,7 +1046,9 @@ mod tests {
         }
 
         // Jump back to page 0 while directional leads for pages 4 & 5 are still queued.
-        viewer.viewport.page = PageIndex::new(0);
+        viewer
+            .viewport
+            .set_page(PageIndex::new(0), doc.page_count());
         viewer.view_revision += 1;
         let _ = engine.prepare_and_dispatch(&viewer, viewer_area, false);
 
@@ -1068,7 +1078,9 @@ mod tests {
         );
 
         // Visiting previously-pruned page 4 must dispatch and complete rendering.
-        viewer.viewport.page = PageIndex::new(4);
+        viewer
+            .viewport
+            .set_page(PageIndex::new(4), doc.page_count());
         viewer.view_revision += 1;
         let page4 = prepare_ready_scene(&mut engine, &viewer, viewer_area, &rx);
         assert!(page4.all_ready);
@@ -1081,9 +1093,11 @@ mod tests {
         let doc = doc_from_text_pages(&["LeftPage", "RightPage", "Empty"]);
         let doc_epoch = doc.epoch();
         let mut viewer = viewer_for_render(&doc, &AppConfig::default());
-        viewer.viewport.layout = LayoutMode::Spread;
-        viewer.viewport.zoom = 2.5;
-        viewer.viewport.pan.cells_x = 30;
+        viewer
+            .viewport
+            .set_layout_spread(None, None, doc.page_count());
+        viewer.viewport.set_zoom(2.5);
+        viewer.viewport.pan_by(30, 0);
 
         let (tx, rx) = mpsc::channel();
         let graphics = GraphicsContext::headless_halfblocks();
@@ -1102,7 +1116,7 @@ mod tests {
             .expect("frame 1");
 
         // Pan left so slot 0 expands into columns previously occupied by slot 1.
-        viewer.viewport.pan.cells_x = 20;
+        viewer.viewport.pan_by(-10, 0);
         viewer.view_revision += 1;
         let panned = prepare_ready_scene(&mut engine, &viewer, viewer_area, &rx);
         terminal
@@ -1128,9 +1142,11 @@ mod tests {
         );
 
         // Drawing loading overlay must mark the image occluded so stepping back re-emits it.
-        viewer.viewport.page = PageIndex::new(2);
-        viewer.viewport.layout = LayoutMode::Single;
-        viewer.viewport.zoom = 1.0;
+        viewer.viewport.set_layout_single(doc.page_count());
+        viewer
+            .viewport
+            .set_page(PageIndex::new(2), doc.page_count());
+        viewer.viewport.set_zoom(1.0);
         viewer.view_revision += 1;
         let pending = engine.prepare_and_dispatch(&viewer, viewer_area, false);
         assert!(pending.any_pending);
@@ -1217,7 +1233,9 @@ mod tests {
             };
 
             // Frame 2: step to uncached p.2 -> "Loading p.2…" without re-emitting p.1.
-            viewer.viewport.page = PageIndex::new(1);
+            viewer
+                .viewport
+                .set_page(PageIndex::new(1), doc.page_count());
             let pending_p2 = engine.prepare_and_dispatch(&viewer, viewer_area, false);
             assert!(pending_p2.any_pending);
             terminal
@@ -1237,7 +1255,9 @@ mod tests {
             );
 
             // Frame 3: rapidly step to uncached p.3 -> still must NOT re-emit stale p.1 underneath!
-            viewer.viewport.page = PageIndex::new(2);
+            viewer
+                .viewport
+                .set_page(PageIndex::new(2), doc.page_count());
             let pending_p3 = engine.prepare_and_dispatch(&viewer, viewer_area, false);
             assert!(pending_p3.any_pending);
             terminal
@@ -1257,7 +1277,9 @@ mod tests {
             );
 
             // Frame 4: return to cached p.1 -> must clear Loading overlay and re-emit p.1.
-            viewer.viewport.page = PageIndex::new(0);
+            viewer
+                .viewport
+                .set_page(PageIndex::new(0), doc.page_count());
             let back_p1 = engine.prepare_and_dispatch(&viewer, viewer_area, false);
             terminal
                 .draw(|f| engine.draw_scene(f, viewer_area, doc_epoch, &back_p1, false))
@@ -1287,7 +1309,9 @@ mod tests {
                 .expect("frame 5");
             assert!(buffer_text(&terminal).contains("ModalPopup"));
 
-            viewer.viewport.page = PageIndex::new(3);
+            viewer
+                .viewport
+                .set_page(PageIndex::new(3), doc.page_count());
             let pending_p4 = engine.prepare_and_dispatch(&viewer, viewer_area, false);
             assert!(pending_p4.any_pending);
             terminal

@@ -16,9 +16,7 @@ use crate::palette::{
 };
 use crate::pdf::{DocEpoch, PdfDocument};
 use crate::search::{Search, SearchEvent, SearchNotice, SearchState};
-use crate::viewport::{
-    LayoutMode, PageIndex, PanOffset, ViewportState, next_zoom_step, prev_zoom_step,
-};
+use crate::viewport::{PageIndex, PanOffset, ViewportState, next_zoom_step, prev_zoom_step};
 
 #[cfg(any(test, feature = "dev-tools"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,15 +110,14 @@ pub struct Viewer {
 
 impl Viewer {
     pub fn new(doc: Arc<PdfDocument>, config: &AppConfig, search: Search) -> Self {
-        let mut viewport = ViewportState {
-            page: config.initial_page,
-            layout: config.initial_layout,
-            spread_direction: config.spread_direction,
-            spread_cover: config.spread_cover,
-            zoom: config.initial_zoom,
-            pan: PanOffset::default(),
-        };
-        viewport.normalize_current_page(doc.page_count());
+        let viewport = ViewportState::new(
+            config.initial_page,
+            config.initial_layout,
+            config.spread_direction,
+            config.spread_cover,
+            config.initial_zoom,
+            doc.page_count(),
+        );
 
         Self {
             doc,
@@ -235,7 +232,7 @@ impl Viewer {
         failure: Option<(DocEpoch, PageIndex, &str)>,
     ) -> bool {
         // Always persist clamped pan back into ViewportState so overshoot never accumulates.
-        self.viewport.pan = effective_pan;
+        self.viewport.reconcile_pan(effective_pan);
         if let Some((epoch, page, msg)) = failure {
             if self.notice.is_none() {
                 self.set_notice(
@@ -391,9 +388,10 @@ impl Viewer {
 
     pub fn on_document_reloaded(&mut self, new_doc: Arc<PdfDocument>, keymap: &Keymap) {
         let old_epoch = self.doc.epoch();
+        let old_page_count = self.doc.page_count();
         self.doc = Arc::clone(&new_doc);
-        self.viewport.normalize_current_page(self.doc.page_count());
-        self.viewport.pan = PanOffset::default();
+        self.viewport
+            .reconcile_page_count(old_page_count, self.doc.page_count());
         self.history.clear();
         self.outline.clear();
         self.clear_notice();
@@ -460,7 +458,7 @@ impl Viewer {
                 let cleared = self.clear_notice();
                 let changed = self
                     .history
-                    .jump_to(self.viewport.page, entry_id)
+                    .jump_to(self.viewport.page(), entry_id)
                     .is_some_and(|target| self.navigate_to(target, NavCause::HistoryMove));
                 Ok((ViewerEffects::redraw_if(changed || cleared), None))
             }
@@ -499,7 +497,7 @@ impl Viewer {
             BoundCommand::NextPage => {
                 let target = self
                     .viewport
-                    .next_page(self.viewport.page, self.doc.page_count());
+                    .next_page(self.viewport.page(), self.doc.page_count());
                 let changed = self.navigate_to(target, NavCause::Step);
                 let cleared = self.clear_notice();
                 Ok((ViewerEffects::redraw_if(changed || cleared), None))
@@ -507,7 +505,7 @@ impl Viewer {
             BoundCommand::PrevPage => {
                 let target = self
                     .viewport
-                    .prev_page(self.viewport.page, self.doc.page_count());
+                    .prev_page(self.viewport.page(), self.doc.page_count());
                 let changed = self.navigate_to(target, NavCause::Step);
                 let cleared = self.clear_notice();
                 Ok((ViewerEffects::redraw_if(changed || cleared), None))
@@ -540,17 +538,15 @@ impl Viewer {
                 }
                 Ok((self.apply_zoom(value), None))
             }
-            BoundCommand::ZoomIn => Ok((self.apply_zoom(next_zoom_step(self.viewport.zoom)), None)),
+            BoundCommand::ZoomIn => {
+                Ok((self.apply_zoom(next_zoom_step(self.viewport.zoom())), None))
+            }
             BoundCommand::ZoomOut => {
-                Ok((self.apply_zoom(prev_zoom_step(self.viewport.zoom)), None))
+                Ok((self.apply_zoom(prev_zoom_step(self.viewport.zoom())), None))
             }
             BoundCommand::ZoomReset => Ok((self.apply_zoom(1.0), None)),
             BoundCommand::Pan { direction, amount } => {
                 let cleared = self.clear_notice();
-                if self.viewport.zoom <= 1.0 {
-                    self.viewport.pan = PanOffset::default();
-                    return Ok((ViewerEffects::redraw_if(cleared), None));
-                }
                 let cells = match amount {
                     PanAmount::DefaultStep => {
                         let min_dim = viewer_area.width.min(viewer_area.height);
@@ -558,28 +554,21 @@ impl Viewer {
                     }
                     PanAmount::Cells(c) => c,
                 };
-                match direction {
-                    PanDirection::Left => {
-                        self.viewport.pan.cells_x = self.viewport.pan.cells_x.saturating_sub(cells);
-                    }
-                    PanDirection::Right => {
-                        self.viewport.pan.cells_x = self.viewport.pan.cells_x.saturating_add(cells);
-                    }
-                    PanDirection::Up => {
-                        self.viewport.pan.cells_y = self.viewport.pan.cells_y.saturating_sub(cells);
-                    }
-                    PanDirection::Down => {
-                        self.viewport.pan.cells_y = self.viewport.pan.cells_y.saturating_add(cells);
-                    }
+                let (dx, dy) = match direction {
+                    PanDirection::Left => (cells.saturating_neg(), 0),
+                    PanDirection::Right => (cells, 0),
+                    PanDirection::Up => (0, cells.saturating_neg()),
+                    PanDirection::Down => (0, cells),
+                };
+                let panned = self.viewport.pan_by(dx, dy);
+                if panned {
+                    self.view_revision += 1;
                 }
-                self.view_revision += 1;
-                Ok((ViewerEffects::REDRAW, None))
+                Ok((ViewerEffects::redraw_if(panned || cleared), None))
             }
             BoundCommand::LayoutSingle => {
                 let cleared = self.clear_notice();
-                let changed = self.viewport.layout != LayoutMode::Single;
-                self.viewport.layout = LayoutMode::Single;
-                self.viewport.normalize_current_page(self.doc.page_count());
+                let changed = self.viewport.set_layout_single(self.doc.page_count());
                 if changed {
                     self.view_revision += 1;
                     self.palette_data_revision += 1;
@@ -588,27 +577,9 @@ impl Viewer {
             }
             BoundCommand::LayoutSpread { direction, cover } => {
                 let cleared = self.clear_notice();
-                let prev = (
-                    self.viewport.layout,
-                    self.viewport.spread_direction,
-                    self.viewport.spread_cover,
-                    self.viewport.page,
-                );
-                self.viewport.layout = LayoutMode::Spread;
-                if let Some(dir) = direction {
-                    self.viewport.spread_direction = dir;
-                }
-                if let Some(cov) = cover {
-                    self.viewport.spread_cover = cov;
-                }
-                self.viewport.normalize_current_page(self.doc.page_count());
-                let changed = prev
-                    != (
-                        self.viewport.layout,
-                        self.viewport.spread_direction,
-                        self.viewport.spread_cover,
-                        self.viewport.page,
-                    );
+                let changed =
+                    self.viewport
+                        .set_layout_spread(direction, cover, self.doc.page_count());
                 if changed {
                     self.view_revision += 1;
                     self.palette_data_revision += 1;
@@ -758,7 +729,7 @@ impl Viewer {
             }
             BoundCommand::HistoryBack => {
                 let cleared = self.clear_notice();
-                let Some(target) = self.history.back(self.viewport.page) else {
+                let Some(target) = self.history.back(self.viewport.page()) else {
                     return Ok((ViewerEffects::redraw_if(cleared), None));
                 };
                 let changed = self.navigate_to(target, NavCause::HistoryMove);
@@ -766,7 +737,7 @@ impl Viewer {
             }
             BoundCommand::HistoryForward => {
                 let cleared = self.clear_notice();
-                let Some(target) = self.history.forward(self.viewport.page) else {
+                let Some(target) = self.history.forward(self.viewport.page()) else {
                     return Ok((ViewerEffects::redraw_if(cleared), None));
                 };
                 let changed = self.navigate_to(target, NavCause::HistoryMove);
@@ -822,20 +793,17 @@ impl Viewer {
     }
 
     fn navigate_to(&mut self, raw_target: PageIndex, cause: NavCause) -> bool {
-        let from = self.viewport.page;
-        let to = self
-            .viewport
-            .normalize_page(raw_target, self.doc.page_count());
-        self.history.record_navigation(from, to, cause.clone());
+        let from = self.viewport.page();
+        let changed = self.viewport.set_page(raw_target, self.doc.page_count());
+        self.history
+            .record_navigation(from, self.viewport.page(), cause.clone());
         self.palette_data_revision += 1;
-        if from == to {
+        if !changed {
             return false;
         }
         if !matches!(cause, NavCause::Search { .. }) {
             self.search.clear_current_hit();
         }
-        self.viewport.page = to;
-        self.viewport.pan = PanOffset::default();
         self.clear_render_notices();
         self.view_revision += 1;
         true

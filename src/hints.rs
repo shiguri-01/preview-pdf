@@ -127,7 +127,7 @@ pub fn paint(slot: &mut PageSlotSpec, hints: &[Hint]) {
     }
     for (rects, fill_rgba) in [
         (links, [255, 203, 45, 50]),
-        (backgrounds, [250, 201, 78, 255]),
+        (backgrounds, [250, 211, 112, 255]),
     ] {
         if !rects.is_empty() {
             spans.push(HighlightSpan {

@@ -497,21 +497,7 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
                         right_segment: right_seg.as_deref(),
                     };
                     draw_chrome(frame, frame_layout, &chrome);
-                    let text_hints = match &viewer.hints {
-                        crate::hints::Hints::Active(hints) if prepared.all_ready => {
-                            render.text_hint_cells().map(|cell| (hints, cell))
-                        }
-                        _ => None,
-                    };
-                    // Repaint the underlying cells both when adding labels and when removing them.
-                    if text_hints.is_some() {
-                        render.invalidate_text_overlay();
-                    }
                     render.draw_scene(frame, frame_layout.viewer, doc_epoch, &prepared, occluded);
-                    if let Some((hints, cell)) = text_hints {
-                        crate::hints::draw_text(frame, &prepared.scene.slots, hints, cell);
-                        render.invalidate_text_overlay();
-                    }
                     if let Some(view) = &palette_view {
                         draw_palette_overlay(frame, frame_layout.viewer, view);
                     }

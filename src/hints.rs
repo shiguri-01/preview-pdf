@@ -146,39 +146,3 @@ pub fn paint(slot: &mut PageSlotSpec, hints: &[Hint]) {
     }
     slot.highlights = PageHighlight::from_spans(slot.page, spans).map(Arc::new);
 }
-
-pub fn draw_text(
-    frame: &mut ratatui::Frame<'_>,
-    slots: &SlotList,
-    hints: &[Hint],
-    cell: (u16, u16),
-) {
-    use ratatui::style::{Color, Modifier, Style};
-    let style = Style::default()
-        .fg(Color::Black)
-        .bg(Color::Yellow)
-        .add_modifier(Modifier::BOLD);
-    for slot in slots.as_slice().into_iter().flatten() {
-        let (v, _, _) = visible(slot);
-        let area = crate::terminal::graphics::aligned_fit_area(
-            slot.display_size,
-            (cell.0.into(), cell.1.into()),
-            slot.target_rect,
-            slot.align,
-        );
-        for hint in hints.iter().filter(|h| h.page == slot.page) {
-            let r = hint.rect;
-            let dx = ((r.x0 - v.x0) / v.width() * f32::from(area.width)) as u16;
-            let dy = (((r.y0 + r.y1) * 0.5 - v.y0) / v.height() * f32::from(area.height)) as u16;
-            let x = area.x + dx.saturating_sub(hint.label.len() as u16);
-            let y = area.y + dy.min(area.height - 1);
-            frame.buffer_mut().set_stringn(
-                x,
-                y,
-                hint.label.to_ascii_uppercase(),
-                usize::from(area.right() - x),
-                style,
-            );
-        }
-    }
-}

@@ -250,15 +250,6 @@ impl RenderEngine {
         visible.contains(event.key.page)
     }
 
-    pub fn invalidate_text_overlay(&mut self) {
-        self.blitter.occlusion = ImageOcclusion::ModalOrReset;
-    }
-
-    pub fn text_hint_cells(&self) -> Option<(u16, u16)> {
-        (self.graphics.picker().protocol_type() == ratatui_image::picker::ProtocolType::Halfblocks)
-            .then(|| self.graphics.cell_px())
-    }
-
     pub fn current_scene(&self, viewer: &Viewer, viewer_area: Rect) -> RenderScene {
         let cell_px = self.graphics.cell_px();
         let max_scale = self.graphics.max_base_render_scale();
@@ -285,9 +276,7 @@ impl RenderEngine {
         }
 
         let mut scene = self.current_scene(viewer, viewer_area);
-        if let crate::hints::Hints::Active(hints) = &viewer.hints
-            && self.text_hint_cells().is_none()
-        {
+        if let crate::hints::Hints::Active(hints) = &viewer.hints {
             for slot in scene.slots.iter_mut() {
                 crate::hints::paint(slot, hints);
             }

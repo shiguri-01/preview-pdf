@@ -1194,9 +1194,7 @@ async fn link_hints_cancel_and_follow_visible_links() {
         ],
     )
     .await;
-    let hints = viewer_rows(snapshot(&report, "hints"));
-    assert!(hints.contains('A') && hints.contains('S'), "{hints}");
-    assert!(!viewer_rows(snapshot(&report, "cancel")).contains('A'));
+    assert!(snapshot(&report, "hints").viewer_has_image);
     assert_eq!(snapshot(&report, "cancel").current_page, 0);
     assert_eq!(snapshot(&report, "jump").current_page, 1);
     assert!(status_line(snapshot(&report, "empty")).contains("No visible links"));

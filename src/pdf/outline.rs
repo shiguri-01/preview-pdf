@@ -26,13 +26,7 @@ pub(super) fn extract_outline_nodes(backend: &Pdf) -> AppResult<Vec<OutlineNode>
         return Ok(Vec::new());
     };
 
-    let page_index = backend
-        .pages()
-        .iter()
-        .enumerate()
-        .filter_map(|(page, pdf_page)| pdf_page.raw().obj_id().map(|id| (id, page)))
-        .collect::<HashMap<_, _>>();
-    let named_destinations = build_named_destination_index(root);
+    let (page_index, named_destinations) = destination_index(backend, root);
     let mut visited = HashSet::new();
 
     Ok(read_outline_siblings(
@@ -70,7 +64,7 @@ fn read_outline_siblings<'a>(
             })
             .unwrap_or_default();
 
-        if let Some(page) = resolve_outline_page(&item, xref, page_index, named_destinations) {
+        if let Some(page) = resolve_link_page(&item, xref, page_index, named_destinations) {
             nodes.push(OutlineNode {
                 title: outline_title(&item),
                 page,
@@ -86,7 +80,7 @@ fn read_outline_siblings<'a>(
     nodes
 }
 
-fn resolve_outline_page<'a>(
+fn resolve_link_page<'a>(
     item: &Dict<'a>,
     xref: &'a hayro::hayro_syntax::xref::XRef,
     page_index: &HashMap<ObjectIdentifier, usize>,
@@ -314,4 +308,83 @@ impl<'a> NamedDestination<'a> {
             Self::Ref(obj_ref) => MaybeRef::Ref(*obj_ref),
         }
     }
+}
+
+fn destination_index<'a>(
+    backend: &Pdf,
+    root: Dict<'a>,
+) -> (
+    HashMap<ObjectIdentifier, usize>,
+    HashMap<Vec<u8>, NamedDestination<'a>>,
+) {
+    let page_index = backend
+        .pages()
+        .iter()
+        .enumerate()
+        .filter_map(|(page, pdf_page)| pdf_page.raw().obj_id().map(|id| (id, page)))
+        .collect::<HashMap<_, _>>();
+    let named_destinations = build_named_destination_index(root);
+    (page_index, named_destinations)
+}
+
+pub(super) fn links(pdf: &Pdf, page: usize) -> Vec<super::Link> {
+    use super::{Link, LinkTarget, PdfRect};
+    use hayro::hayro_interpret::util::TransformExt;
+    use hayro::hayro_syntax::object::dict::keys::{ANNOTS, RECT, SUBTYPE, URI};
+    let Some(page) = pdf.pages().get(page) else {
+        return vec![];
+    };
+    let Some(annotations) = page.raw().get::<Array<'_>>(ANNOTS) else {
+        return vec![];
+    };
+    let xref = pdf.xref();
+    let Some(root) = xref.get::<Dict<'_>>(xref.root_id()) else {
+        return vec![];
+    };
+    let mut index = None;
+    let transform = page.initial_transform(true).to_kurbo();
+    annotations
+        .iter::<Dict<'_>>()
+        .filter_map(|item| {
+            if item.get::<Name<'_>>(SUBTYPE)?.as_str() != "Link" {
+                return None;
+            }
+            let bounds = item.get::<Array<'_>>(RECT)?;
+            let mut coords = bounds.iter::<f32>().map(f64::from);
+            let rect = transform.transform_rect_bbox(
+                kurbo::Rect::new(
+                    coords.next()?,
+                    coords.next()?,
+                    coords.next()?,
+                    coords.next()?,
+                )
+                .abs(),
+            );
+            let target = if let Some(action) = item.get::<Dict<'_>>(A)
+                && action.get::<Name<'_>>(S)?.as_str() == "URI"
+            {
+                let uri = action.get::<hayro::hayro_syntax::object::String<'_>>(URI)?;
+                let url = std::str::from_utf8(uri.as_bytes()).ok()?;
+                if !(url.starts_with("https://") || url.starts_with("http://"))
+                    || url.chars().any(char::is_control)
+                {
+                    return None;
+                }
+                LinkTarget::Url(url.to_owned())
+            } else {
+                let (pages, names) =
+                    index.get_or_insert_with(|| destination_index(pdf, root.clone()));
+                LinkTarget::Page(resolve_link_page(&item, xref, pages, names)?)
+            };
+            Some(Link {
+                rect: PdfRect {
+                    x0: rect.x0 as f32,
+                    y0: rect.y0 as f32,
+                    x1: rect.x1 as f32,
+                    y1: rect.y1 as f32,
+                },
+                target,
+            })
+        })
+        .collect()
 }

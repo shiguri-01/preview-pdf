@@ -497,7 +497,21 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
                         right_segment: right_seg.as_deref(),
                     };
                     draw_chrome(frame, frame_layout, &chrome);
+                    let text_hints = match &viewer.hints {
+                        crate::hints::Hints::Active(hints) if prepared.all_ready => {
+                            render.text_hint_cells().map(|cell| (hints, cell))
+                        }
+                        _ => None,
+                    };
+                    // Repaint the underlying cells both when adding labels and when removing them.
+                    if text_hints.is_some() {
+                        render.invalidate_text_overlay();
+                    }
                     render.draw_scene(frame, frame_layout.viewer, doc_epoch, &prepared, occluded);
+                    if let Some((hints, cell)) = text_hints {
+                        crate::hints::draw_text(frame, &prepared.scene.slots, hints, cell);
+                        render.invalidate_text_overlay();
+                    }
                     if let Some(view) = &palette_view {
                         draw_palette_overlay(frame, frame_layout.viewer, view);
                     }
@@ -594,6 +608,10 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
                     {
                         last_input_at = Some(Instant::now());
                         let effects = viewer.handle_key_event(key, &mut resolver, layout.viewer);
+                        if matches!(viewer.hints, crate::hints::Hints::Requested) {
+                            let scene = render.current_scene(&viewer, layout.viewer);
+                            viewer.show_hints(&scene.slots);
+                        }
                         if apply_effects(
                             effects,
                             &mut dirty,
@@ -608,6 +626,7 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
                         }
                     }
                     Event::Resize(w, h) => {
+                        viewer.hints = Default::default();
                         layout = split_layout(Rect::new(0, 0, w, h));
                         last_input_at = Some(Instant::now());
                         dirty = true;

@@ -77,6 +77,9 @@ impl SlotList {
         }
     }
 
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut PageSlotSpec> {
+        self.items.iter_mut().flatten()
+    }
     pub fn as_slice(&self) -> [Option<&PageSlotSpec>; 2] {
         [self.items[0].as_ref(), self.items[1].as_ref()]
     }

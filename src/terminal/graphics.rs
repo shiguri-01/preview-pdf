@@ -342,7 +342,7 @@ fn preserve_terminal_area(frame: &mut Frame<'_>, area: Rect) {
     }
 }
 
-fn aligned_fit_area(
+pub(crate) fn aligned_fit_area(
     display_px: (u32, u32),
     cell_px: (u32, u32),
     area: Rect,

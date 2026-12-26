@@ -101,6 +101,7 @@ pub struct Viewer {
     search: Search,
     search_prewarmed_epoch: Option<DocEpoch>,
     pub history: JumpHistory,
+    pub hints: crate::hints::Hints,
     pub outline: OutlineCache,
     pub notice: Option<Notice>,
     pub input_history: InputHistory,
@@ -126,6 +127,7 @@ impl Viewer {
             search,
             search_prewarmed_epoch: None,
             history: JumpHistory::default(),
+            hints: Default::default(),
             outline: OutlineCache::default(),
             notice: None,
             input_history: InputHistory::default(),
@@ -315,12 +317,61 @@ impl Viewer {
         .unwrap_or(false)
     }
 
+    pub fn show_hints(&mut self, slots: &crate::render::scene::SlotList) {
+        let hints = crate::hints::collect(&self.doc, slots);
+        if hints.is_empty() {
+            self.hints = Default::default();
+            self.set_notice(
+                NoticeKind::CommandFeedback,
+                NoticeLevel::Warning,
+                "No visible links",
+            );
+        } else {
+            self.hints = crate::hints::Hints::Active(hints);
+        }
+    }
     pub fn handle_key_event(
         &mut self,
         key: KeyEvent,
         resolver: &mut SequenceResolver,
         viewer_area: Rect,
     ) -> ViewerEffects {
+        if let crate::hints::Hints::Active(mut hints) = std::mem::take(&mut self.hints) {
+            use crossterm::event::KeyCode;
+            if let KeyCode::Char(c) = key.code
+                && key.modifiers.is_empty()
+            {
+                hints.retain_mut(|hint| {
+                    if hint.label.starts_with(c) {
+                        hint.label.remove(0);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if let Some(first) = hints.first() {
+                    if first.label.is_empty() {
+                        match &first.target {
+                            crate::pdf::LinkTarget::Page(page) => {
+                                self.navigate_to(PageIndex(*page), NavCause::GotoPage);
+                            }
+                            crate::pdf::LinkTarget::Url(url) => {
+                                if open::that_detached(url).is_err() {
+                                    self.set_notice(
+                                        NoticeKind::CommandFeedback,
+                                        NoticeLevel::Warning,
+                                        "Cannot open URL",
+                                    );
+                                }
+                            }
+                        }
+                    } else {
+                        self.hints = crate::hints::Hints::Active(hints);
+                    }
+                }
+            }
+            return ViewerEffects::REDRAW;
+        }
         let ctx = self.key_context();
         let had_pending = resolver.has_pending();
         match resolver.handle_key(key, &ctx) {
@@ -389,6 +440,7 @@ impl Viewer {
     pub fn on_document_reloaded(&mut self, new_doc: Arc<PdfDocument>, keymap: &Keymap) {
         let old_epoch = self.doc.epoch();
         let old_page_count = self.doc.page_count();
+        self.hints = Default::default();
         self.doc = Arc::clone(&new_doc);
         self.viewport
             .reconcile_page_count(old_page_count, self.doc.page_count());
@@ -745,6 +797,11 @@ impl Viewer {
             }
             BoundCommand::OpenHistory => {
                 self.open_palette(PaletteKind::History, PaletteOpenOptions::default(), keymap)?;
+                Ok((ViewerEffects::REDRAW, None))
+            }
+            BoundCommand::LinkHints => {
+                self.clear_notice();
+                self.hints = crate::hints::Hints::Requested;
                 Ok((ViewerEffects::REDRAW, None))
             }
             BoundCommand::OpenOutline => {

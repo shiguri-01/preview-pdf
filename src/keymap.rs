@@ -863,6 +863,11 @@ fn build_default_keymap() -> Keymap {
         BoundCommand::OpenHelp,
     );
 
+    km.bind_exact(
+        KeyScope::Normal,
+        vec![ShortcutKey::char('f')],
+        BoundCommand::LinkHints,
+    );
     // Normal: page navigation
     km.bind_exact(
         KeyScope::Normal,

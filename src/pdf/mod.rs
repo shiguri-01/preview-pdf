@@ -74,3 +74,14 @@ pub struct TextPage {
     pub glyphs: Vec<TextGlyph>,
     pub dropped_glyphs: usize,
 }
+
+#[derive(Clone, Debug)]
+pub enum LinkTarget {
+    Page(usize),
+    Url(String),
+}
+#[derive(Clone, Debug)]
+pub struct Link {
+    pub rect: PdfRect,
+    pub target: LinkTarget,
+}

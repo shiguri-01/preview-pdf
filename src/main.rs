@@ -5,6 +5,7 @@ mod config;
 #[cfg(feature = "dev-tools")]
 mod dev_tools;
 mod error;
+mod hints;
 mod history;
 mod keymap;
 mod metrics;

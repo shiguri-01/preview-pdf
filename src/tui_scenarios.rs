@@ -1158,3 +1158,46 @@ async fn unzoomed_viewport_fills_vertical_bounds_and_zoom_out_shrinks_image() {
         "expected blank margins above and below 0.50x image; rows={half_rows:?}"
     );
 }
+
+#[tokio::test]
+async fn link_hints_cancel_and_follow_visible_links() {
+    let stream = "BT /F1 24 Tf 64 326 Td (Contents) Tj /F1 16 Tf 0 -56 Td (Introduction) Tj 0 -40 Td (Project website) Tj ET";
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [4 0 R 6 0 R] /Count 2 >>".into(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 320 400] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R /Annots [7 0 R 8 0 R] >>".into(),
+        format!("<< /Length {} >>\nstream\n{stream}\nendstream",stream.len()),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 320 400] >>".into(),
+        "<< /Type /Annot /Subtype /Link /Rect [64 266 152 284] /Dest [6 0 R /Fit] >>".into(),
+        "<< /Type /Annot /Subtype /Link /Rect [64 226 178 244] /A << /S /URI /URI (https://github.com/shiguri-01/preview-pdf) >> >>".into(),
+    ];
+    let bytes = crate::pdf::test_support::build_pdf_from_objects(&objects);
+
+    let pdf = TempPdf(write_temp_pdf("links", &bytes));
+    let doc = pdf.open_backend();
+    assert!(
+        matches!(&doc.links(0)[1].target,crate::pdf::LinkTarget::Url(url) if url.starts_with("https://"))
+    );
+    let report = run_scenario(
+        doc,
+        HeadlessConfig::default(),
+        vec![
+            HeadlessStep::keys("f").expect("show hints"),
+            HeadlessStep::snapshot("hints"),
+            HeadlessStep::keys("<esc>a").expect("cancel hints"),
+            HeadlessStep::snapshot("cancel"),
+            HeadlessStep::keys("fa").expect("follow link"),
+            HeadlessStep::snapshot("jump"),
+            HeadlessStep::keys("f").expect("show hints"),
+            HeadlessStep::snapshot("empty"),
+        ],
+    )
+    .await;
+    let hints = viewer_rows(snapshot(&report, "hints"));
+    assert!(hints.contains('A') && hints.contains('S'), "{hints}");
+    assert!(!viewer_rows(snapshot(&report, "cancel")).contains('A'));
+    assert_eq!(snapshot(&report, "cancel").current_page, 0);
+    assert_eq!(snapshot(&report, "jump").current_page, 1);
+    assert!(status_line(snapshot(&report, "empty")).contains("No visible links"));
+}

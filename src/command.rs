@@ -231,6 +231,7 @@ pub enum CommandId {
     HistoryBack,
     HistoryForward,
     OpenHistory,
+    LinkHints,
     OpenOutline,
     ReloadDocument,
     Quit,
@@ -300,7 +301,7 @@ const ARGS_OPEN_PALETTE: [ArgSpec; 2] = [
     },
 ];
 
-pub static COMMAND_SPECS: [CommandSpec; 35] = [
+pub static COMMAND_SPECS: [CommandSpec; 36] = [
     CommandSpec::user(CommandId::NextPage, "next-page", "Next Page").help(HelpSection::Navigation),
     CommandSpec::user(CommandId::PrevPage, "prev-page", "Previous Page")
         .help(HelpSection::Navigation),
@@ -430,6 +431,7 @@ pub static COMMAND_SPECS: [CommandSpec; 35] = [
     .help(HelpSection::Navigation),
     CommandSpec::user(CommandId::OpenHistory, "history", "Open History")
         .help(HelpSection::Navigation),
+    CommandSpec::user(CommandId::LinkHints, "links", "Follow Link").help(HelpSection::Navigation),
     CommandSpec::user(CommandId::OpenOutline, "outline", "Open Outline")
         .help(HelpSection::Navigation),
     CommandSpec::user(CommandId::ReloadDocument, "reload", "Reload PDF").help(HelpSection::Other),
@@ -479,6 +481,7 @@ pub enum BoundCommand {
     HistoryBack,
     HistoryForward,
     OpenHistory,
+    LinkHints,
     OpenOutline,
     ReloadDocument,
     Quit,
@@ -519,6 +522,7 @@ impl BoundCommand {
             Self::HistoryBack => CommandId::HistoryBack,
             Self::HistoryForward => CommandId::HistoryForward,
             Self::OpenHistory => CommandId::OpenHistory,
+            Self::LinkHints => CommandId::LinkHints,
             Self::OpenOutline => CommandId::OpenOutline,
             Self::ReloadDocument => CommandId::ReloadDocument,
             Self::Quit => CommandId::Quit,
@@ -611,6 +615,7 @@ pub fn parse_command_text(input: &str) -> AppResult<BoundCommand> {
         CommandId::HistoryBack => no_args(name, args_text, BoundCommand::HistoryBack),
         CommandId::HistoryForward => no_args(name, args_text, BoundCommand::HistoryForward),
         CommandId::OpenHistory => no_args(name, args_text, BoundCommand::OpenHistory),
+        CommandId::LinkHints => no_args(name, args_text, BoundCommand::LinkHints),
         CommandId::OpenOutline => no_args(name, args_text, BoundCommand::OpenOutline),
         CommandId::ReloadDocument => no_args(name, args_text, BoundCommand::ReloadDocument),
         CommandId::Quit => no_args(name, args_text, BoundCommand::Quit),

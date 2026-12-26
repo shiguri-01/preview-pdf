@@ -250,6 +250,29 @@ impl RenderEngine {
         visible.contains(event.key.page)
     }
 
+    pub fn invalidate_text_overlay(&mut self) {
+        self.blitter.occlusion = ImageOcclusion::ModalOrReset;
+    }
+
+    pub fn text_hint_cells(&self) -> Option<(u16, u16)> {
+        (self.graphics.picker().protocol_type() == ratatui_image::picker::ProtocolType::Halfblocks)
+            .then(|| self.graphics.cell_px())
+    }
+
+    pub fn current_scene(&self, viewer: &Viewer, viewer_area: Rect) -> RenderScene {
+        let cell_px = self.graphics.cell_px();
+        let max_scale = self.graphics.max_base_render_scale();
+        compute_scene(&SceneRequest {
+            doc: &viewer.doc,
+            viewport_state: &viewer.viewport,
+            target_page: viewer.viewport.page(),
+            viewer_area,
+            cell_px,
+            max_base_render_scale: max_scale,
+            search: viewer.search_state(),
+            pan: viewer.viewport.pan(),
+        })
+    }
     pub fn prepare_and_dispatch(
         &mut self,
         viewer: &Viewer,
@@ -261,19 +284,14 @@ impl RenderEngine {
             self.rebuild_prefetch_plan(viewer);
         }
 
-        let cell_px = self.graphics.cell_px();
-        let max_scale = self.graphics.max_base_render_scale();
-        let scene = compute_scene(&SceneRequest {
-            doc: &viewer.doc,
-            viewport_state: &viewer.viewport,
-            target_page: viewer.viewport.page(),
-            viewer_area,
-            cell_px,
-            max_base_render_scale: max_scale,
-            search: viewer.search_state(),
-            pan: viewer.viewport.pan(),
-        });
-
+        let mut scene = self.current_scene(viewer, viewer_area);
+        if let crate::hints::Hints::Active(hints) = &viewer.hints
+            && self.text_hint_cells().is_none()
+        {
+            for slot in scene.slots.iter_mut() {
+                crate::hints::paint(slot, hints);
+            }
+        }
         let mut all_ready = true;
         let mut any_pending = false;
         let mut any_failed = false;

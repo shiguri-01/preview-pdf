@@ -324,7 +324,7 @@ impl Viewer {
             self.set_notice(
                 NoticeKind::CommandFeedback,
                 NoticeLevel::Warning,
-                "No visible links",
+                "no visible links",
             );
         } else {
             self.hints = crate::hints::Hints::Active(hints);
@@ -360,7 +360,7 @@ impl Viewer {
                                     self.set_notice(
                                         NoticeKind::CommandFeedback,
                                         NoticeLevel::Warning,
-                                        "Cannot open URL",
+                                        "cannot open URL",
                                     );
                                 }
                             }

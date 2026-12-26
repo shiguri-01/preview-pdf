@@ -589,6 +589,41 @@ async fn document_reload_resets_pan_when_displayed_page_is_removed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn zoomed_rtl_spread_shows_unpaired_last_page() {
+    let pdf = TempPdf(write_temp_pdf(
+        "rtl_unpaired_spread",
+        &build_pdf_with_raw_streams(&[
+            PAN_MARKER_PAGE_STREAM,
+            PAN_MARKER_PAGE_STREAM,
+            PAN_MARKER_PAGE_STREAM,
+        ]),
+    ));
+    let steps = vec![
+        HeadlessStep::keys("3G").expect("goto unpaired last page"),
+        HeadlessStep::keys(":zoom 4<enter>").expect("zoom 4x"),
+        HeadlessStep::keys(":pan right 60<enter>").expect("pan right in single mode"),
+        HeadlessStep::keys(":layout-spread rtl<enter>").expect("switch to rtl spread"),
+        HeadlessStep::snapshot("after-rtl-spread"),
+    ];
+    let report = run_scenario(pdf.open_backend(), HeadlessConfig::default(), steps).await;
+
+    let frame = snapshot(&report, "after-rtl-spread");
+    assert_eq!(frame.current_page, 2);
+    assert!(
+        status_line(frame).contains("p.3/3"),
+        "expected p.3/3 in status line, got {:?}",
+        status_line(frame)
+    );
+    assert!((frame.zoom - 4.0).abs() < 0.001);
+    assert!(frame.viewer_has_image);
+    assert!(
+        viewer_rows(frame).contains('▀') || viewer_rows(frame).contains('▄'),
+        "expected occupied page content in zoomed RTL unpaired spread:\n{}",
+        frame.screen
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quit_key_exits_headless_runtime_cleanly() {
     let pdf = TempPdf::text("quit", &["Page One", "Page Two"]);
     let steps = vec![

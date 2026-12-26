@@ -273,25 +273,19 @@ fn compute_spread_scene(
     let left_dims = visible_pages.left.map(side_dim);
     let right_dims = visible_pages.right.map(side_dim);
 
-    let lw = left_dims
-        .or(right_dims)
-        .map(|(_, _, _, d)| d.0)
-        .unwrap_or(1);
-    let rw = right_dims
-        .or(left_dims)
-        .map(|(_, _, _, d)| d.0)
-        .unwrap_or(1);
-    let lh = left_dims
-        .or(right_dims)
-        .map(|(_, _, _, d)| d.1)
-        .unwrap_or(1);
-    let rh = right_dims
-        .or(left_dims)
-        .map(|(_, _, _, d)| d.1)
-        .unwrap_or(1);
-    let gap_px = u32::from(SPREAD_GAP_CELLS).saturating_mul(u32::from(cell_px.0.max(1)));
-    let canvas_w = lw.saturating_add(gap_px).saturating_add(rw);
-    let canvas_h = lh.max(rh);
+    let (canvas_w, canvas_h, left_offset_x, right_offset_x) = match (left_dims, right_dims) {
+        (Some((_, _, _, (lw, lh))), Some((_, _, _, (rw, rh)))) => {
+            let gap_px = u32::from(SPREAD_GAP_CELLS).saturating_mul(u32::from(cell_px.0.max(1)));
+            (
+                lw.saturating_add(gap_px).saturating_add(rw),
+                lh.max(rh),
+                0u32,
+                lw.saturating_add(gap_px),
+            )
+        }
+        (Some((_, _, _, (w, h))), None) | (None, Some((_, _, _, (w, h)))) => (w, h, 0u32, 0u32),
+        (None, None) => (1, 1, 0u32, 0u32),
+    };
 
     let vp_w_px = u32::from(viewer_area.width).saturating_mul(u32::from(cell_px.0.max(1)));
     let vp_h_px = u32::from(viewer_area.height).saturating_mul(u32::from(cell_px.1.max(1)));
@@ -306,7 +300,7 @@ fn compute_spread_scene(
     let mut rendered_areas: [Option<Rect>; 2] = [None, None];
 
     for (slot_i, (info, page_offset_x)) in
-        [(left_dims, 0u32), (right_dims, lw.saturating_add(gap_px))]
+        [(left_dims, left_offset_x), (right_dims, right_offset_x)]
             .into_iter()
             .enumerate()
     {
@@ -371,36 +365,20 @@ fn compute_spread_scene(
 
 fn compute_moving_gap_clears(viewer_area: Rect, areas: [Option<Rect>; 2]) -> Vec<Rect> {
     let mut clears = Vec::new();
+    let mut push_x_strip = |x0: u16, x1: u16| {
+        if x1 > x0 {
+            clears.push(Rect::new(x0, viewer_area.y, x1 - x0, viewer_area.height));
+        }
+    };
     match (areas[0], areas[1]) {
         (Some(left), Some(right)) => {
-            if right.x > left.right() {
-                clears.push(Rect::new(
-                    left.right(),
-                    viewer_area.y,
-                    right.x - left.right(),
-                    viewer_area.height,
-                ));
-            }
+            push_x_strip(viewer_area.x, left.x);
+            push_x_strip(left.right(), right.x);
+            push_x_strip(right.right(), viewer_area.right());
         }
-        (Some(left), None) => {
-            if viewer_area.right() > left.right() {
-                clears.push(Rect::new(
-                    left.right(),
-                    viewer_area.y,
-                    viewer_area.right() - left.right(),
-                    viewer_area.height,
-                ));
-            }
-        }
-        (None, Some(right)) => {
-            if right.x > viewer_area.x {
-                clears.push(Rect::new(
-                    viewer_area.x,
-                    viewer_area.y,
-                    right.x - viewer_area.x,
-                    viewer_area.height,
-                ));
-            }
+        (Some(solo), None) | (None, Some(solo)) => {
+            push_x_strip(viewer_area.x, solo.x);
+            push_x_strip(solo.right(), viewer_area.right());
         }
         (None, None) => clears.push(viewer_area),
     }
@@ -684,6 +662,83 @@ mod tests {
         assert!(
             u64::from(zgw) * u64::from(zgh) <= MAX_RENDER_PIXELS as u64,
             "zoomed giant page {zgw}x{zgh} exceeded pixel budget"
+        );
+    }
+
+    #[test]
+    fn compute_scene_zoomed_unpaired_spread_fits_occupied_page_in_ltr_and_rtl() {
+        let doc = doc_from_text_pages(&["One", "Two", "Three"]);
+        let search = SearchState::default();
+        let viewer_area = Rect::new(0, 0, 100, 29);
+
+        let scenes: Vec<_> = [SpreadDirection::Ltr, SpreadDirection::Rtl]
+            .into_iter()
+            .map(|dir| {
+                let vp = ViewportState::new(
+                    PageIndex::new(2),
+                    LayoutMode::Spread,
+                    dir,
+                    SpreadCover::Paired,
+                    4.0,
+                    doc.page_count(),
+                );
+                let origin = compute_scene(&SceneRequest {
+                    doc: &doc,
+                    viewport_state: &vp,
+                    target_page: PageIndex::new(2),
+                    viewer_area,
+                    cell_px: (8, 16),
+                    max_base_render_scale: 2.5,
+                    search: &search,
+                    pan: PanOffset::default(),
+                });
+                let far_right = compute_scene(&SceneRequest {
+                    doc: &doc,
+                    viewport_state: &vp,
+                    target_page: PageIndex::new(2),
+                    viewer_area,
+                    cell_px: (8, 16),
+                    max_base_render_scale: 2.5,
+                    search: &search,
+                    pan: PanOffset {
+                        cells_x: 10_000,
+                        cells_y: 0,
+                    },
+                });
+                (dir, origin, far_right)
+            })
+            .collect();
+
+        for (dir, origin, far_right) in &scenes {
+            assert_eq!(
+                origin.slots.len(),
+                1,
+                "{dir:?}: unpaired spread at origin must render the occupied page"
+            );
+            assert_eq!(
+                origin.slots.as_slice()[0].expect("slot").page,
+                PageIndex::new(2)
+            );
+            assert_eq!(
+                far_right.slots.len(),
+                1,
+                "{dir:?}: unpaired spread at right pan limit must stay on the occupied page"
+            );
+            assert_eq!(
+                far_right.slots.as_slice()[0].expect("slot").page,
+                PageIndex::new(2)
+            );
+        }
+
+        assert_eq!(scenes[0].1.effective_pan, scenes[1].1.effective_pan);
+        assert_eq!(scenes[0].2.effective_pan, scenes[1].2.effective_pan);
+        assert_eq!(
+            scenes[0].1.slots.as_slice()[0]
+                .expect("ltr slot")
+                .source_crop,
+            scenes[1].1.slots.as_slice()[0]
+                .expect("rtl slot")
+                .source_crop
         );
     }
 }

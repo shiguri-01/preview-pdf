@@ -241,13 +241,6 @@ impl VisiblePages {
         self.anchor == page || self.trailing == Some(page)
     }
 
-    fn all_in(self, other: Self) -> bool {
-        other.contains(self.anchor)
-            && self
-                .trailing
-                .is_none_or(|trailing| other.contains(trailing))
-    }
-
     pub fn format_target(self) -> String {
         match self.trailing {
             Some(trailing) => format!("pp.{}-{}", self.anchor.display(), trailing.display()),
@@ -346,8 +339,7 @@ impl ViewportState {
     pub fn reconcile_page_count(&mut self, old_page_count: usize, new_page_count: usize) {
         let prev_visible = self.visible_pages(old_page_count);
         self.page = self.normalize_page(self.page, new_page_count);
-        let next_visible = self.visible_pages(new_page_count);
-        if !prev_visible.all_in(next_visible) {
+        if self.visible_pages(new_page_count) != prev_visible {
             self.pan = PanOffset::default();
         }
     }
@@ -618,7 +610,7 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_page_count_keeps_pan_iff_all_visible_pages_remain() {
+    fn reconcile_page_count_keeps_pan_iff_visible_pages_are_unchanged() {
         let panned = PanOffset {
             cells_x: 12,
             cells_y: 8,
@@ -646,11 +638,7 @@ mod tests {
                                 assert!(after.anchor.get() < new_count);
                                 assert!(after.trailing.is_none_or(|p| p.get() < new_count));
 
-                                let all_remained = [Some(before.anchor), before.trailing]
-                                    .into_iter()
-                                    .flatten()
-                                    .all(|page| after.contains(page));
-                                let expected_pan = if all_remained {
+                                let expected_pan = if after == before {
                                     panned
                                 } else {
                                     PanOffset::default()

@@ -2,7 +2,6 @@ use crate::pdf::{LinkTarget, PdfDocument, PdfRect};
 use crate::render::scene::{CropRect, PageSlotSpec, SlotList};
 use crate::search::highlight::{HighlightSpan, HighlightStyle, PageHighlight};
 use crate::viewport::PageIndex;
-use font8x8::UnicodeFonts;
 use std::sync::Arc;
 
 #[derive(Default)]
@@ -113,36 +112,40 @@ pub fn paint(slot: &mut PageSlotSpec, hints: &[Hint]) {
             x1: x + w,
             y1: y + h,
         });
-        for (i, c) in hint.label.chars().enumerate() {
-            if let Some(glyph) = font8x8::BASIC_FONTS.get(c.to_ascii_uppercase()) {
-                for (row, bits) in glyph.iter().enumerate() {
-                    for col in 0..8 {
-                        if bits & (1 << col) != 0 {
-                            let x0 = x + (2 + 16 * i + 2 * col) as f32 * sx;
-                            let y0 = y + (2 + 2 * row) as f32 * sy;
-                            ink.push(PdfRect {
-                                x0,
-                                y0,
-                                x1: x0 + 2. * sx,
-                                y1: y0 + 2. * sy,
-                            });
-                        }
-                    }
-                }
-            }
+        for (i, c) in hint.label.bytes().enumerate() {
+            let x0 = x + (2 + 16 * i) as f32 * sx;
+            ink.push(HighlightSpan {
+                style: HighlightStyle::HintGlyph(c.to_ascii_uppercase()),
+                rects: vec![PdfRect {
+                    x0,
+                    y0: y,
+                    x1: x0 + 16. * sx,
+                    y1: y + h,
+                }],
+            });
         }
     }
     for (rects, fill_rgba) in [
         (links, [255, 203, 45, 50]),
-        (backgrounds, [255, 215, 58, 255]),
-        (ink, [22, 22, 26, 255]),
+        (backgrounds, [250, 201, 78, 255]),
     ] {
         if !rects.is_empty() {
             spans.push(HighlightSpan {
                 rects,
-                style: HighlightStyle { fill_rgba },
+                style: HighlightStyle::Fill(fill_rgba),
             });
         }
     }
+    spans.extend(ink);
     slot.highlights = PageHighlight::from_spans(slot.page, spans).map(Arc::new);
+}
+
+// DM Mono Medium at 22 px, A–Z centered in 16 × 20 grayscale masks.
+pub fn glyph(letter: u8, width: u32, height: u32) -> image::GrayImage {
+    const MASKS: &[u8; 26 * 320] = include_bytes!("hints/dm-mono-medium-22.alpha");
+    let start = usize::from(letter - b'A') * 320;
+    let mask =
+        image::ImageBuffer::<image::Luma<u8>, _>::from_raw(16, 20, &MASKS[start..start + 320])
+            .expect("16 by 20 glyph");
+    image::imageops::resize(&mask, width, height, image::imageops::FilterType::Triangle)
 }

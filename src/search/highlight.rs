@@ -6,14 +6,13 @@ use crate::pdf::{PdfRect, TextGlyph};
 use crate::viewport::PageIndex;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct HighlightStyle {
-    pub fill_rgba: [u8; 4],
+pub enum HighlightStyle {
+    Fill([u8; 4]),
+    HintGlyph(u8),
 }
 
 impl HighlightStyle {
-    pub const SEARCH_HIT: Self = Self {
-        fill_rgba: [255, 196, 79, 96],
-    };
+    pub const SEARCH_HIT: Self = Self::Fill([255, 196, 79, 96]);
 }
 
 #[derive(Debug, Clone, PartialEq)]

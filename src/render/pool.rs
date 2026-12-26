@@ -572,12 +572,13 @@ impl<'a> HighlightCanvas<'a> {
     fn draw(&mut self, highlights: &PageHighlight) {
         for span in &highlights.spans {
             for rect in &span.rects {
-                self.draw_rect(*rect, span.style.fill_rgba);
+                self.draw_rect(*rect, span.style);
             }
         }
     }
 
-    fn draw_rect(&mut self, rect: PdfRect, fill: [u8; 4]) {
+    fn draw_rect(&mut self, rect: PdfRect, style: crate::search::highlight::HighlightStyle) {
+        use crate::search::highlight::HighlightStyle;
         let x0 = ((rect.x0 * self.scale_x).floor() - self.origin_x as f32)
             .clamp(0.0, self.width as f32) as usize;
         let y0 = ((rect.y0 * self.scale_y).floor() - self.origin_y as f32)
@@ -590,6 +591,23 @@ impl<'a> HighlightCanvas<'a> {
             return;
         }
 
+        let fill = match style {
+            HighlightStyle::Fill(fill) => fill,
+            HighlightStyle::HintGlyph(letter) => {
+                let mask = crate::hints::glyph(letter, (x1 - x0) as u32, (y1 - y0) as u32);
+                for (x, y, alpha) in mask.enumerate_pixels() {
+                    let offset = ((y0 + y as usize) * self.width as usize + x0 + x as usize) * 4;
+                    let a = u16::from(alpha[0]);
+                    for (channel, ink) in self.pixels[offset..offset + 3]
+                        .iter_mut()
+                        .zip([22u16, 22, 26])
+                    {
+                        *channel = ((u16::from(*channel) * (255 - a) + ink * a) / 255) as u8;
+                    }
+                }
+                return;
+            }
+        };
         let alpha = u16::from(fill[3]);
         let inv_alpha = 255 - alpha;
         let pre_r = u16::from(fill[0]) * alpha;
@@ -892,9 +910,7 @@ mod tests {
                     x1: 80.0,
                     y1: 150.0,
                 }],
-                style: HighlightStyle {
-                    fill_rgba: [255, 0, 0, 255],
-                },
+                style: HighlightStyle::Fill([255, 0, 0, 255]),
             }],
         });
 

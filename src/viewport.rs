@@ -65,15 +65,15 @@ pub enum SpreadCover {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct PanOffset {
-    pub cells_x: i32,
-    pub cells_y: i32,
+    pub cells_x: u32,
+    pub cells_y: u32,
 }
 
 impl PanOffset {
     pub fn clamp_to_pixel_bounds(self, max_x_px: u32, max_y_px: u32, cell_px: (u16, u16)) -> Self {
         Self {
-            cells_x: self.cells_x.clamp(0, max_pan_cells(max_x_px, cell_px.0)),
-            cells_y: self.cells_y.clamp(0, max_pan_cells(max_y_px, cell_px.1)),
+            cells_x: self.cells_x.min(max_pan_cells(max_x_px, cell_px.0)),
+            cells_y: self.cells_y.min(max_pan_cells(max_y_px, cell_px.1)),
         }
     }
 
@@ -85,15 +85,12 @@ impl PanOffset {
     }
 }
 
-fn max_pan_cells(max_px: u32, cell_px: u16) -> i32 {
-    (max_px / u32::from(cell_px.max(1))).min(i32::MAX as u32) as i32
+fn max_pan_cells(max_px: u32, cell_px: u16) -> u32 {
+    max_px / u32::from(cell_px.max(1))
 }
 
-fn pan_cell_origin_px(cells: i32, cell_px: u16, max_px: u32) -> u32 {
-    u32::try_from(cells)
-        .unwrap_or(0)
-        .saturating_mul(u32::from(cell_px.max(1)))
-        .min(max_px)
+fn pan_cell_origin_px(cells: u32, cell_px: u16, max_px: u32) -> u32 {
+    cells.saturating_mul(u32::from(cell_px.max(1))).min(max_px)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -254,12 +251,12 @@ impl VisiblePages {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ViewportState {
-    pub page: PageIndex,
-    pub layout: LayoutMode,
-    pub spread_direction: SpreadDirection,
-    pub spread_cover: SpreadCover,
-    pub zoom: f32,
-    pub pan: PanOffset,
+    page: PageIndex,
+    layout: LayoutMode,
+    spread_direction: SpreadDirection,
+    spread_cover: SpreadCover,
+    zoom: f32,
+    pan: PanOffset,
 }
 
 impl Default for ViewportState {
@@ -276,7 +273,39 @@ impl Default for ViewportState {
 }
 
 impl ViewportState {
-    pub fn normalize_page(&self, page: PageIndex, page_count: usize) -> PageIndex {
+    pub fn new(
+        page: PageIndex,
+        layout: LayoutMode,
+        spread_direction: SpreadDirection,
+        spread_cover: SpreadCover,
+        zoom: f32,
+        page_count: usize,
+    ) -> Self {
+        let mut state = Self {
+            page: PageIndex(0),
+            layout,
+            spread_direction,
+            spread_cover,
+            zoom: clamp_zoom(zoom),
+            pan: PanOffset::default(),
+        };
+        state.page = state.normalize_page(page, page_count);
+        state
+    }
+
+    pub const fn page(&self) -> PageIndex {
+        self.page
+    }
+
+    pub const fn zoom(&self) -> f32 {
+        self.zoom
+    }
+
+    pub const fn pan(&self) -> PanOffset {
+        self.pan
+    }
+
+    fn normalize_page(&self, page: PageIndex, page_count: usize) -> PageIndex {
         if page_count == 0 {
             return PageIndex(0);
         }
@@ -297,10 +326,65 @@ impl ViewportState {
         PageIndex(normalized)
     }
 
-    pub fn normalize_current_page(&mut self, page_count: usize) -> bool {
-        let normalized = self.normalize_page(self.page, page_count);
-        let changed = normalized != self.page;
+    pub fn set_page(&mut self, page: PageIndex, page_count: usize) -> bool {
+        let normalized = self.normalize_page(page, page_count);
+        if normalized == self.page {
+            return false;
+        }
         self.page = normalized;
+        self.pan = PanOffset::default();
+        true
+    }
+
+    pub fn reconcile_page_count(&mut self, old_page_count: usize, new_page_count: usize) {
+        let prev_visible = self.visible_pages(old_page_count);
+        self.page = self.normalize_page(self.page, new_page_count);
+        if self.visible_pages(new_page_count) != prev_visible {
+            self.pan = PanOffset::default();
+        }
+    }
+
+    pub fn set_layout_single(&mut self, page_count: usize) -> bool {
+        let prev = (self.layout, self.page);
+        self.layout = LayoutMode::Single;
+        self.page = self.normalize_page(self.page, page_count);
+        let changed = prev != (self.layout, self.page);
+        if changed {
+            self.pan = PanOffset::default();
+        }
+        changed
+    }
+
+    pub fn set_layout_spread(
+        &mut self,
+        direction: Option<SpreadDirection>,
+        cover: Option<SpreadCover>,
+        page_count: usize,
+    ) -> bool {
+        let prev = (
+            self.layout,
+            self.spread_direction,
+            self.spread_cover,
+            self.page,
+        );
+        self.layout = LayoutMode::Spread;
+        if let Some(dir) = direction {
+            self.spread_direction = dir;
+        }
+        if let Some(cov) = cover {
+            self.spread_cover = cov;
+        }
+        self.page = self.normalize_page(self.page, page_count);
+        let changed = prev
+            != (
+                self.layout,
+                self.spread_direction,
+                self.spread_cover,
+                self.page,
+            );
+        if changed {
+            self.pan = PanOffset::default();
+        }
         changed
     }
 
@@ -407,6 +491,30 @@ impl ViewportState {
         }
         true
     }
+
+    pub fn pan_by(&mut self, dx: i32, dy: i32) -> bool {
+        if self.zoom <= 1.0 {
+            self.pan = PanOffset::default();
+            return false;
+        }
+        let next = PanOffset {
+            cells_x: self.pan.cells_x.saturating_add_signed(dx),
+            cells_y: self.pan.cells_y.saturating_add_signed(dy),
+        };
+        if next == self.pan {
+            return false;
+        }
+        self.pan = next;
+        true
+    }
+
+    pub fn reconcile_pan(&mut self, effective_pan: PanOffset) {
+        self.pan = if self.zoom <= 1.0 {
+            PanOffset::default()
+        } else {
+            effective_pan
+        };
+    }
 }
 
 #[cfg(test)]
@@ -414,7 +522,7 @@ mod tests {
     use ratatui::layout::Rect;
 
     use super::{
-        LayoutMode, PageIndex, SpreadCover, SpreadDirection, ViewportState, clamp_zoom,
+        LayoutMode, PageIndex, PanOffset, SpreadCover, SpreadDirection, ViewportState, clamp_zoom,
         compute_display_pixels, compute_target_scale,
     };
 
@@ -499,5 +607,149 @@ mod tests {
         assert_eq!(state.next_page(PageIndex(1), 8), PageIndex(3));
         assert_eq!(state.prev_page(PageIndex(3), 8), PageIndex(1));
         assert_eq!(state.prev_page(PageIndex(1), 8), PageIndex(0));
+    }
+
+    #[test]
+    fn reconcile_page_count_keeps_pan_iff_visible_pages_are_unchanged() {
+        let panned = PanOffset {
+            cells_x: 12,
+            cells_y: 8,
+        };
+        for layout in [LayoutMode::Single, LayoutMode::Spread] {
+            for dir in [SpreadDirection::Ltr, SpreadDirection::Rtl] {
+                for cover in [SpreadCover::Paired, SpreadCover::Cover] {
+                    for old_count in 1..=6 {
+                        for new_count in 1..=6 {
+                            for start in 0..old_count {
+                                let mut state = ViewportState::new(
+                                    PageIndex(start),
+                                    layout,
+                                    dir,
+                                    cover,
+                                    2.0,
+                                    old_count,
+                                );
+                                assert!(state.pan_by(12, 8));
+                                let before = state.visible_pages(old_count);
+
+                                state.reconcile_page_count(old_count, new_count);
+                                let after = state.visible_pages(new_count);
+
+                                assert!(after.anchor.get() < new_count);
+                                assert!(after.trailing.is_none_or(|p| p.get() < new_count));
+
+                                let expected_pan = if after == before {
+                                    panned
+                                } else {
+                                    PanOffset::default()
+                                };
+                                assert_eq!(
+                                    state.pan(),
+                                    expected_pan,
+                                    "layout={layout:?} dir={dir:?} cover={cover:?} {old_count}->{new_count} start={start}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn viewport_transitions_maintain_pan_invariants() {
+        let panned = PanOffset {
+            cells_x: 12,
+            cells_y: 8,
+        };
+
+        // Layout transitions reset pan iff configuration or page changes.
+        for layout in [LayoutMode::Single, LayoutMode::Spread] {
+            for dir in [SpreadDirection::Ltr, SpreadDirection::Rtl] {
+                for cover in [SpreadCover::Paired, SpreadCover::Cover] {
+                    for page_count in 1..=4 {
+                        for start in 0..page_count {
+                            let mut to_single = ViewportState::new(
+                                PageIndex(start),
+                                layout,
+                                dir,
+                                cover,
+                                2.0,
+                                page_count,
+                            );
+                            to_single.pan_by(12, 8);
+                            let changed = to_single.set_layout_single(page_count);
+                            assert_eq!(changed, layout != LayoutMode::Single);
+                            assert_eq!(
+                                to_single.pan(),
+                                if changed {
+                                    PanOffset::default()
+                                } else {
+                                    panned
+                                }
+                            );
+
+                            for next_dir in
+                                [None, Some(SpreadDirection::Ltr), Some(SpreadDirection::Rtl)]
+                            {
+                                for next_cover in
+                                    [None, Some(SpreadCover::Paired), Some(SpreadCover::Cover)]
+                                {
+                                    let mut to_spread = ViewportState::new(
+                                        PageIndex(start),
+                                        layout,
+                                        dir,
+                                        cover,
+                                        2.0,
+                                        page_count,
+                                    );
+                                    to_spread.pan_by(12, 8);
+                                    let changed = to_spread
+                                        .set_layout_spread(next_dir, next_cover, page_count);
+                                    let expected_changed = layout != LayoutMode::Spread
+                                        || next_dir.is_some_and(|d| d != dir)
+                                        || next_cover.is_some_and(|c| c != cover);
+                                    assert_eq!(changed, expected_changed);
+                                    assert_eq!(
+                                        to_spread.pan(),
+                                        if changed {
+                                            PanOffset::default()
+                                        } else {
+                                            panned
+                                        }
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Page navigation resets pan iff the normalized page changes.
+        let mut state = ViewportState::new(
+            PageIndex(2),
+            LayoutMode::Single,
+            SpreadDirection::Ltr,
+            SpreadCover::Paired,
+            2.0,
+            4,
+        );
+        assert!(state.pan_by(12, 8));
+        assert!(!state.set_page(PageIndex(2), 4));
+        assert_eq!(state.pan(), panned);
+        assert!(state.set_page(PageIndex(0), 4));
+        assert_eq!(state.pan(), PanOffset::default());
+
+        // Zoom <= 1.0 resets pan and disables panning; zoom > 1.0 preserves pan.
+        assert!(!state.pan_by(0, 0));
+        assert!(state.pan_by(12, 8));
+        assert!(state.set_zoom(3.0));
+        assert_eq!(state.pan(), panned);
+        assert!(state.set_zoom(1.0));
+        assert_eq!(state.pan(), PanOffset::default());
+        assert!(!state.pan_by(10, 5));
+        state.reconcile_pan(panned);
+        assert_eq!(state.pan(), PanOffset::default());
     }
 }

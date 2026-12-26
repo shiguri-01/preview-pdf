@@ -141,11 +141,8 @@ pub fn paint(slot: &mut PageSlotSpec, hints: &[Hint]) {
 }
 
 // DM Mono Medium at 22 px, A–Z centered in 16 × 20 grayscale masks.
-pub fn glyph(letter: u8, width: u32, height: u32) -> image::GrayImage {
+pub fn glyph(letter: u8) -> &'static [u8] {
     const MASKS: &[u8; 26 * 320] = include_bytes!("hints/dm-mono-medium-22.alpha");
     let start = usize::from(letter - b'A') * 320;
-    let mask =
-        image::ImageBuffer::<image::Luma<u8>, _>::from_raw(16, 20, &MASKS[start..start + 320])
-            .expect("16 by 20 glyph");
-    image::imageops::resize(&mask, width, height, image::imageops::FilterType::Triangle)
+    &MASKS[start..start + 320]
 }

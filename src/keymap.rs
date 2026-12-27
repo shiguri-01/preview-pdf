@@ -666,17 +666,10 @@ struct ExactMatch {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum KeyResolution {
-    Dispatch(BoundCommand),
+    Dispatch(BoundCommand, ShortcutKey),
     Pending,
     Cleared,
     Unbound(KeyEvent),
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum TimeoutResolution {
-    NotDue,
-    Cleared,
-    Dispatch(BoundCommand, ShortcutKey),
 }
 
 pub struct SequenceResolver {
@@ -739,20 +732,17 @@ impl SequenceResolver {
         }
     }
 
-    pub fn flush_timeout(&mut self, ctx: &KeyContext) -> TimeoutResolution {
-        let Some(deadline) = self.deadline() else {
-            return TimeoutResolution::NotDue;
-        };
-        if Instant::now() < deadline {
-            return TimeoutResolution::NotDue;
+    pub fn flush_timeout(&mut self, ctx: &KeyContext) -> Option<KeyResolution> {
+        if Instant::now() < self.deadline()? {
+            return None;
         }
         let last = self.pending_keys.last().copied();
         let matched = self.keymap.match_exact(&self.pending_keys, ctx);
         self.clear();
-        match (matched.command, last) {
-            (Some(cmd), Some(key)) => TimeoutResolution::Dispatch(cmd, key),
-            _ => TimeoutResolution::Cleared,
-        }
+        Some(match (matched.command, last) {
+            (Some(cmd), Some(key)) => KeyResolution::Dispatch(cmd, key),
+            _ => KeyResolution::Cleared,
+        })
     }
 
     pub fn handle_key(&mut self, event: KeyEvent, ctx: &KeyContext) -> KeyResolution {
@@ -802,9 +792,10 @@ impl SequenceResolver {
         if let Some(count) = self.pending_count {
             if self.keymap.match_numeric_goto(key, ctx) {
                 self.clear();
-                return KeyResolution::Dispatch(BoundCommand::GotoPage(PageIndex::new(
-                    count.saturating_sub(1) as usize,
-                )));
+                return KeyResolution::Dispatch(
+                    BoundCommand::GotoPage(PageIndex::new(count.saturating_sub(1) as usize)),
+                    key,
+                );
             }
             self.clear();
             // Fall through to resolve the key normally without the aborted count.
@@ -815,7 +806,7 @@ impl SequenceResolver {
         match (matched.command, matched.has_longer_prefix) {
             (Some(cmd), false) => {
                 self.clear();
-                KeyResolution::Dispatch(cmd)
+                KeyResolution::Dispatch(cmd, key)
             }
             (_, true) => {
                 self.started_at = Some(Instant::now());
@@ -1136,7 +1127,7 @@ mod tests {
         );
         assert_eq!(
             resolver.handle_key(key(KeyCode::Char('g'), KeyModifiers::NONE), &normal),
-            KeyResolution::Dispatch(BoundCommand::FirstPage)
+            KeyResolution::Dispatch(BoundCommand::FirstPage, ShortcutKey::char('g'))
         );
 
         assert_eq!(
@@ -1153,7 +1144,10 @@ mod tests {
         );
         assert_eq!(
             resolver.handle_key(key(KeyCode::Char('G'), KeyModifiers::SHIFT), &normal),
-            KeyResolution::Dispatch(BoundCommand::GotoPage(PageIndex::new(41)))
+            KeyResolution::Dispatch(
+                BoundCommand::GotoPage(PageIndex::new(41)),
+                ShortcutKey::char('G')
+            )
         );
 
         assert_eq!(
@@ -1173,7 +1167,7 @@ mod tests {
         );
         assert_eq!(
             resolver.handle_key(key(KeyCode::Char('j'), KeyModifiers::NONE), &normal),
-            KeyResolution::Dispatch(BoundCommand::NextPage)
+            KeyResolution::Dispatch(BoundCommand::NextPage, ShortcutKey::char('j'))
         );
 
         // Switching surface context clears pending state before resolving the next key.
@@ -1188,7 +1182,7 @@ mod tests {
         };
         assert_eq!(
             resolver.handle_key(key(KeyCode::Esc, KeyModifiers::NONE), &help),
-            KeyResolution::Dispatch(BoundCommand::CloseHelp)
+            KeyResolution::Dispatch(BoundCommand::CloseHelp, ShortcutKey::key(KeyCode::Esc))
         );
     }
 
@@ -1280,17 +1274,17 @@ mod tests {
 
         let mut resolver = SequenceResolver::new(km, Duration::ZERO);
         let normal = normal_ctx(false);
-        assert_eq!(
-            resolver.flush_timeout(&normal),
-            super::TimeoutResolution::NotDue
-        );
+        assert_eq!(resolver.flush_timeout(&normal), None);
         assert_eq!(
             resolver.handle_key(key(KeyCode::Char('g'), KeyModifiers::NONE), &normal),
             KeyResolution::Pending
         );
         assert_eq!(
             resolver.flush_timeout(&normal),
-            super::TimeoutResolution::Dispatch(BoundCommand::NextPage, ShortcutKey::char('g'))
+            Some(KeyResolution::Dispatch(
+                BoundCommand::NextPage,
+                ShortcutKey::char('g')
+            ))
         );
         assert!(!resolver.has_pending());
 
@@ -1300,7 +1294,7 @@ mod tests {
         );
         assert_eq!(
             resolver.flush_timeout(&normal),
-            super::TimeoutResolution::Cleared
+            Some(KeyResolution::Cleared)
         );
         assert!(!resolver.has_pending());
     }
@@ -1336,7 +1330,10 @@ mod tests {
         );
         assert_eq!(
             resolver.handle_key(key(KeyCode::Char('G'), KeyModifiers::SHIFT), &normal),
-            KeyResolution::Dispatch(BoundCommand::GotoPage(PageIndex::new(1)))
+            KeyResolution::Dispatch(
+                BoundCommand::GotoPage(PageIndex::new(1)),
+                ShortcutKey::char('G')
+            )
         );
     }
 }

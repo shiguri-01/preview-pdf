@@ -12,7 +12,6 @@ use crate::hints::{Hint, HintInput, HintSession};
 use crate::history::{JumpHistory, LinkLabel, NavCause};
 use crate::keymap::{
     KeyContext, KeyResolution, Keymap, SequenceResolver, ShortcutKey, SurfaceMode,
-    normalize_key_event,
 };
 use crate::outline::OutlineCache;
 use crate::palette::{
@@ -86,22 +85,16 @@ impl ViewerEffects {
         quit: false,
     };
     pub const REDRAW: Self = Self {
-        link: None,
         redraw: true,
-        reload_document: false,
-        quit: false,
+        ..Self::NONE
     };
     pub const RELOAD: Self = Self {
-        link: None,
-        redraw: false,
         reload_document: true,
-        quit: false,
+        ..Self::NONE
     };
     pub const QUIT: Self = Self {
-        link: None,
-        redraw: false,
-        reload_document: false,
         quit: true,
+        ..Self::NONE
     };
 
     const fn redraw_if(changed: bool) -> Self {
@@ -116,6 +109,13 @@ impl ViewerEffects {
             self.link = other.link;
         }
     }
+}
+
+#[derive(Clone, Copy)]
+pub struct CommandContext<'a> {
+    pub keymap: &'a Keymap,
+    pub viewer_area: Rect,
+    pub trigger: Option<ShortcutKey>,
 }
 
 pub struct Viewer {
@@ -383,37 +383,25 @@ impl Viewer {
         }
     }
 
-    pub fn dispatch_key_command(
+    pub fn handle_resolution(
         &mut self,
-        cmd: BoundCommand,
-        trigger: Option<ShortcutKey>,
+        resolution: KeyResolution,
         resolver: &mut SequenceResolver,
         viewer_area: Rect,
     ) -> ViewerEffects {
-        let mut effects = self.apply(Action::Command(cmd), resolver.keymap(), viewer_area);
-        if let Some(LinkEffect::Show(key)) = &mut effects.link {
-            *key = trigger;
-        }
-        resolver.reconcile(&self.key_context());
-        effects
-    }
-
-    pub fn handle_key_event(
-        &mut self,
-        key: KeyEvent,
-        resolver: &mut SequenceResolver,
-        viewer_area: Rect,
-    ) -> ViewerEffects {
-        let ctx = self.key_context();
-        let had_pending = resolver.has_pending();
-        let mut effects = match resolver.handle_key(key, &ctx) {
-            KeyResolution::Dispatch(cmd) => {
-                self.dispatch_key_command(cmd, normalize_key_event(key), resolver, viewer_area)
-            }
+        let effects = match resolution {
+            KeyResolution::Dispatch(cmd, key) => self.apply(
+                Action::Command(cmd),
+                CommandContext {
+                    keymap: resolver.keymap(),
+                    viewer_area,
+                    trigger: Some(key),
+                },
+            ),
             KeyResolution::Pending | KeyResolution::Cleared => ViewerEffects::REDRAW,
-            KeyResolution::Unbound(raw_key) => self.handle_unbound_key(raw_key, resolver.keymap()),
+            KeyResolution::Unbound(key) => self.handle_unbound_key(key, resolver.keymap()),
         };
-        effects.redraw |= had_pending;
+        resolver.reconcile(&self.key_context());
         effects
     }
 
@@ -499,12 +487,12 @@ impl Viewer {
         self.sync_overlay(keymap);
     }
 
-    pub fn apply(&mut self, action: Action, keymap: &Keymap, viewer_area: Rect) -> ViewerEffects {
+    pub fn apply(&mut self, action: Action, context: CommandContext<'_>) -> ViewerEffects {
         let mut effects = ViewerEffects::NONE;
         let mut next = Some(action);
 
         while let Some(current) = next.take() {
-            match self.apply_single(current, keymap, viewer_area) {
+            match self.apply_single(current, context) {
                 Ok((step_effects, follow_up)) => {
                     effects.merge(step_effects);
                     next = follow_up;
@@ -532,8 +520,7 @@ impl Viewer {
     fn apply_single(
         &mut self,
         action: Action,
-        keymap: &Keymap,
-        viewer_area: Rect,
+        context: CommandContext<'_>,
     ) -> AppResult<(ViewerEffects, Option<Action>)> {
         match action {
             Action::SubmitSearch { query, matcher } => {
@@ -565,7 +552,7 @@ impl Viewer {
                 let changed = self.navigate_to(page, NavCause::Outline { title });
                 Ok((ViewerEffects::redraw_if(changed || cleared), None))
             }
-            Action::Command(cmd) => self.apply_command(cmd, keymap, viewer_area),
+            Action::Command(cmd) => self.apply_command(cmd, context),
         }
     }
 
@@ -581,8 +568,11 @@ impl Viewer {
     fn apply_command(
         &mut self,
         cmd: BoundCommand,
-        keymap: &Keymap,
-        viewer_area: Rect,
+        CommandContext {
+            keymap,
+            viewer_area,
+            trigger,
+        }: CommandContext<'_>,
     ) -> AppResult<(ViewerEffects, Option<Action>)> {
         if cmd.spec().requires_search && !self.search_state().is_active() {
             return Err(AppError::invalid_argument(format!(
@@ -850,7 +840,7 @@ impl Viewer {
                 self.overlay = Overlay::None;
                 Ok((
                     ViewerEffects {
-                        link: Some(LinkEffect::Show(None)),
+                        link: Some(LinkEffect::Show(trigger)),
                         ..ViewerEffects::REDRAW
                     },
                     None,

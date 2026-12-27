@@ -15,9 +15,9 @@ use ratatui::layout::Rect;
 use crate::command::Action;
 use crate::config::{AppConfig, GraphicsProtocol};
 use crate::error::{AppError, AppResult};
+use crate::keymap::SequenceResolver;
 #[cfg(any(test, feature = "dev-tools"))]
 use crate::keymap::parse_key_sequence;
-use crate::keymap::{SequenceResolver, TimeoutResolution};
 #[cfg(any(test, feature = "dev-tools"))]
 use crate::metrics::PerfStats;
 use crate::metrics::RedrawReason;
@@ -646,7 +646,11 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
                         if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
                     {
                         last_input_at = Some(Instant::now());
-                        let effects = viewer.handle_key_event(key, &mut resolver, layout.viewer);
+                        let pending = resolver.has_pending();
+                        let resolution = resolver.handle_key(key, &viewer.key_context());
+                        let mut effects =
+                            viewer.handle_resolution(resolution, &mut resolver, layout.viewer);
+                        effects.redraw |= pending;
                         if apply_effects(
                             effects,
                             &mut viewer,
@@ -685,7 +689,14 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
                 }
                 #[cfg(any(test, feature = "dev-tools"))]
                 RuntimeEvent::Action(action) => {
-                    let effects = viewer.apply(action, resolver.keymap(), layout.viewer);
+                    let effects = viewer.apply(
+                        action,
+                        crate::viewer::CommandContext {
+                            keymap: resolver.keymap(),
+                            viewer_area: layout.viewer,
+                            trigger: None,
+                        },
+                    );
                     resolver.reconcile(&viewer.key_context());
                     if apply_effects(
                         effects,
@@ -781,27 +792,19 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
             break driver.on_break()?;
         }
 
-        match resolver.flush_timeout(&viewer.key_context()) {
-            TimeoutResolution::NotDue => {}
-            TimeoutResolution::Cleared => {
-                dirty = true;
-                render.perf.record_redraw(RedrawReason::Timer);
-            }
-            TimeoutResolution::Dispatch(cmd, key) => {
-                let mut effects =
-                    viewer.dispatch_key_command(cmd, Some(key), &mut resolver, layout.viewer);
-                effects.redraw = true;
-                if apply_effects(
-                    effects,
-                    &mut viewer,
-                    &mut render,
-                    layout.viewer,
-                    &mut dirty,
-                    &mut reload,
-                    RedrawReason::Timer,
-                ) {
-                    break driver.on_break()?;
-                }
+        if let Some(resolution) = resolver.flush_timeout(&viewer.key_context()) {
+            let mut effects = viewer.handle_resolution(resolution, &mut resolver, layout.viewer);
+            effects.redraw = true;
+            if apply_effects(
+                effects,
+                &mut viewer,
+                &mut render,
+                layout.viewer,
+                &mut dirty,
+                &mut reload,
+                RedrawReason::Timer,
+            ) {
+                break driver.on_break()?;
             }
         }
         if reload.take_due_retry(Instant::now())

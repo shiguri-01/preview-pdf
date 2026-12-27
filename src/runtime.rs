@@ -11,13 +11,16 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use ratatui::layout::Rect;
 
+#[cfg(any(test, feature = "dev-tools"))]
 use crate::command::Action;
 use crate::config::{AppConfig, GraphicsProtocol};
 use crate::error::{AppError, AppResult};
+use crate::keymap::SequenceResolver;
 #[cfg(any(test, feature = "dev-tools"))]
 use crate::keymap::parse_key_sequence;
-use crate::keymap::{SequenceResolver, TimeoutResolution};
-use crate::metrics::{PerfStats, RedrawReason};
+#[cfg(any(test, feature = "dev-tools"))]
+use crate::metrics::PerfStats;
+use crate::metrics::RedrawReason;
 use crate::pdf::{InputSource, PdfDocument};
 use crate::render::RenderEngine;
 use crate::render::pool::{EncodeComplete, RasterComplete, RenderWorkerSink};
@@ -53,6 +56,8 @@ pub enum RuntimeEvent {
     RasterComplete(RasterComplete),
     EncodeComplete(EncodeComplete),
     Search(SearchEvent),
+    LinkLabelReady,
+    UrlOpenFailed,
 }
 
 #[derive(Clone)]
@@ -446,6 +451,53 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
     };
 
     let mut reload = ReloadState::new();
+    let label_worker = Arc::new(tokio::sync::Semaphore::new(1));
+    let apply_effects = |effects: ViewerEffects,
+                         viewer: &mut Viewer,
+                         render: &mut RenderEngine,
+                         area: Rect,
+                         dirty: &mut bool,
+                         reload: &mut ReloadState,
+                         reason: RedrawReason| {
+        use crate::viewer::LinkEffect;
+        match effects.link {
+            Some(LinkEffect::Show(trigger)) => {
+                let scene = render.current_scene(viewer, area);
+                viewer.show_hints(&scene.slots, trigger);
+            }
+            Some(LinkEffect::ReadLabel { page, rect, label }) => {
+                let tx = tx.clone();
+                let doc = viewer.doc.clone();
+                let worker = label_worker.clone();
+                viewer.pending_labels += 1;
+                tokio::spawn(async move {
+                    let _permit = worker.acquire().await;
+                    if Arc::strong_count(&label) > 1 {
+                        let text =
+                            tokio::task::spawn_blocking(move || doc.link_text(page.get(), rect))
+                                .await
+                                .unwrap_or_default();
+                        let _ = label.set(text);
+                    }
+                    let _ = tx.send(RuntimeEvent::LinkLabelReady);
+                });
+            }
+            Some(LinkEffect::Open(url)) if interactive_io => {
+                launch_url(tx.clone(), move || open::that_detached(url));
+            }
+            _ => {}
+        }
+        if effects.redraw {
+            *dirty = true;
+            render.perf.record_redraw(reason);
+        }
+        if effects.reload_document
+            && let Some(path) = viewer.doc.path()
+        {
+            reload.request(true, path, &tx);
+        }
+        effects.quit
+    };
     let mut dirty = true;
     let mut last_input_at: Option<Instant> = None;
 
@@ -537,6 +589,7 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
                 && !dirty
                 && rx.is_empty()
                 && !reload.is_busy()
+                && viewer.pending_labels == 0
                 && !viewer.search_state().is_in_progress(),
         };
         #[cfg(not(any(test, feature = "dev-tools")))]
@@ -593,14 +646,18 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
                         if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
                     {
                         last_input_at = Some(Instant::now());
-                        let effects = viewer.handle_key_event(key, &mut resolver, layout.viewer);
+                        let pending = resolver.has_pending();
+                        let resolution = resolver.handle_key(key, &viewer.key_context());
+                        let mut effects =
+                            viewer.handle_resolution(resolution, &mut resolver, layout.viewer);
+                        effects.redraw |= pending;
                         if apply_effects(
                             effects,
+                            &mut viewer,
+                            &mut render,
+                            layout.viewer,
                             &mut dirty,
                             &mut reload,
-                            &viewer.doc,
-                            &tx,
-                            &mut render.perf,
                             RedrawReason::Input,
                         ) {
                             should_break = true;
@@ -608,6 +665,7 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
                         }
                     }
                     Event::Resize(w, h) => {
+                        viewer.cancel_hints();
                         layout = split_layout(Rect::new(0, 0, w, h));
                         last_input_at = Some(Instant::now());
                         dirty = true;
@@ -615,6 +673,15 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
                     }
                     _ => {}
                 },
+                RuntimeEvent::UrlOpenFailed => {
+                    viewer.set_notice(
+                        NoticeKind::CommandFeedback,
+                        NoticeLevel::Warning,
+                        "cannot open URL",
+                    );
+                    dirty = true;
+                    render.perf.record_redraw(RedrawReason::AppEvent);
+                }
                 RuntimeEvent::InputError(msg) => {
                     viewer.set_notice(NoticeKind::CommandFeedback, NoticeLevel::Error, msg);
                     dirty = true;
@@ -622,15 +689,22 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
                 }
                 #[cfg(any(test, feature = "dev-tools"))]
                 RuntimeEvent::Action(action) => {
-                    let effects = viewer.apply(action, resolver.keymap(), layout.viewer);
+                    let effects = viewer.apply(
+                        action,
+                        crate::viewer::CommandContext {
+                            keymap: resolver.keymap(),
+                            viewer_area: layout.viewer,
+                            trigger: None,
+                        },
+                    );
                     resolver.reconcile(&viewer.key_context());
                     if apply_effects(
                         effects,
+                        &mut viewer,
+                        &mut render,
+                        layout.viewer,
                         &mut dirty,
                         &mut reload,
-                        &viewer.doc,
-                        &tx,
-                        &mut render.perf,
                         RedrawReason::Command,
                     ) {
                         should_break = true;
@@ -700,6 +774,11 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
                         render.perf.record_redraw(RedrawReason::RenderComplete);
                     }
                 }
+                RuntimeEvent::LinkLabelReady => {
+                    viewer.pending_labels -= 1;
+                    viewer.palette_data_revision += 1;
+                    dirty = true;
+                }
                 RuntimeEvent::Search(sev) => {
                     if viewer.handle_search_event(sev, resolver.keymap()) {
                         dirty = true;
@@ -713,28 +792,19 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
             break driver.on_break()?;
         }
 
-        match resolver.flush_timeout(&viewer.key_context()) {
-            TimeoutResolution::NotDue => {}
-            TimeoutResolution::Cleared => {
-                dirty = true;
-                render.perf.record_redraw(RedrawReason::Timer);
-            }
-            TimeoutResolution::Dispatch(cmd) => {
-                let mut effects =
-                    viewer.apply(Action::Command(cmd), resolver.keymap(), layout.viewer);
-                resolver.reconcile(&viewer.key_context());
-                effects.redraw = true;
-                if apply_effects(
-                    effects,
-                    &mut dirty,
-                    &mut reload,
-                    &viewer.doc,
-                    &tx,
-                    &mut render.perf,
-                    RedrawReason::Timer,
-                ) {
-                    break driver.on_break()?;
-                }
+        if let Some(resolution) = resolver.flush_timeout(&viewer.key_context()) {
+            let mut effects = viewer.handle_resolution(resolution, &mut resolver, layout.viewer);
+            effects.redraw = true;
+            if apply_effects(
+                effects,
+                &mut viewer,
+                &mut render,
+                layout.viewer,
+                &mut dirty,
+                &mut reload,
+                RedrawReason::Timer,
+            ) {
+                break driver.on_break()?;
             }
         }
         if reload.take_due_retry(Instant::now())
@@ -750,25 +820,15 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
     Ok(output)
 }
 
-fn apply_effects(
-    effects: ViewerEffects,
-    dirty: &mut bool,
-    reload: &mut ReloadState,
-    doc: &PdfDocument,
-    tx: &UnboundedSender<RuntimeEvent>,
-    perf: &mut PerfStats,
-    reason: RedrawReason,
-) -> bool {
-    if effects.redraw {
-        *dirty = true;
-        perf.record_redraw(reason);
-    }
-    if effects.reload_document
-        && let Some(path) = doc.path()
-    {
-        reload.request(true, path, tx);
-    }
-    effects.quit
+fn launch_url(
+    tx: UnboundedSender<RuntimeEvent>,
+    open: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+) {
+    tokio::task::spawn_blocking(move || {
+        if open().is_err() {
+            let _ = tx.send(RuntimeEvent::UrlOpenFailed);
+        }
+    });
 }
 
 fn spawn_input_task(tx: UnboundedSender<RuntimeEvent>) -> tokio::task::JoinHandle<()> {
@@ -1069,6 +1129,26 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{MAX_RELOAD_RETRIES, ReloadState};
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn url_launch_runs_off_the_event_loop_and_reports_failure() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (worker, thread_id) = tokio::sync::oneshot::channel();
+        super::launch_url(tx, move || {
+            worker
+                .send(std::thread::current().id())
+                .expect("record launcher thread");
+            Err(std::io::Error::other("no browser"))
+        });
+        assert_ne!(
+            thread_id.await.expect("launcher ran"),
+            std::thread::current().id()
+        );
+        assert!(matches!(
+            rx.recv().await,
+            Some(super::RuntimeEvent::UrlOpenFailed)
+        ));
+    }
 
     #[test]
     fn reload_state_caps_retries_at_max_and_resets_after_exhaustion_or_success() {

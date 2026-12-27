@@ -8,8 +8,11 @@ use crate::command::{
 };
 use crate::config::AppConfig;
 use crate::error::{AppError, AppResult};
-use crate::history::{JumpHistory, NavCause};
-use crate::keymap::{KeyContext, KeyResolution, Keymap, SequenceResolver, SurfaceMode};
+use crate::hints::{Hint, HintInput, HintSession};
+use crate::history::{JumpHistory, LinkLabel, NavCause};
+use crate::keymap::{
+    KeyContext, KeyResolution, Keymap, SequenceResolver, ShortcutKey, SurfaceMode,
+};
 use crate::outline::OutlineCache;
 use crate::palette::{
     InputHistory, PaletteReadView, PaletteSession, PaletteSubmitEffect, PaletteView,
@@ -21,6 +24,7 @@ use crate::viewport::{PageIndex, PanOffset, ViewportState, next_zoom_step, prev_
 #[cfg(any(test, feature = "dev-tools"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
+    Links,
     Normal,
     Palette,
     Help,
@@ -49,13 +53,25 @@ pub struct Notice {
 }
 
 pub enum Overlay {
+    Links(HintSession),
     None,
     Help { scroll: usize },
     Palette(Box<PaletteSession>),
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug)]
+pub enum LinkEffect {
+    Show(Option<ShortcutKey>),
+    ReadLabel {
+        page: PageIndex,
+        rect: crate::pdf::PdfRect,
+        label: LinkLabel,
+    },
+    Open(String),
+}
+#[derive(Debug, Default)]
 pub struct ViewerEffects {
+    pub link: Option<LinkEffect>,
     pub redraw: bool,
     pub reload_document: bool,
     pub quit: bool,
@@ -63,24 +79,22 @@ pub struct ViewerEffects {
 
 impl ViewerEffects {
     pub const NONE: Self = Self {
+        link: None,
         redraw: false,
         reload_document: false,
         quit: false,
     };
     pub const REDRAW: Self = Self {
         redraw: true,
-        reload_document: false,
-        quit: false,
+        ..Self::NONE
     };
     pub const RELOAD: Self = Self {
-        redraw: false,
         reload_document: true,
-        quit: false,
+        ..Self::NONE
     };
     pub const QUIT: Self = Self {
-        redraw: false,
-        reload_document: false,
         quit: true,
+        ..Self::NONE
     };
 
     const fn redraw_if(changed: bool) -> Self {
@@ -91,7 +105,17 @@ impl ViewerEffects {
         self.redraw |= other.redraw;
         self.reload_document |= other.reload_document;
         self.quit |= other.quit;
+        if other.link.is_some() {
+            self.link = other.link;
+        }
     }
+}
+
+#[derive(Clone, Copy)]
+pub struct CommandContext<'a> {
+    pub keymap: &'a Keymap,
+    pub viewer_area: Rect,
+    pub trigger: Option<ShortcutKey>,
 }
 
 pub struct Viewer {
@@ -101,6 +125,7 @@ pub struct Viewer {
     search: Search,
     search_prewarmed_epoch: Option<DocEpoch>,
     pub history: JumpHistory,
+    pub pending_labels: usize,
     pub outline: OutlineCache,
     pub notice: Option<Notice>,
     pub input_history: InputHistory,
@@ -126,6 +151,7 @@ impl Viewer {
             search,
             search_prewarmed_epoch: None,
             history: JumpHistory::default(),
+            pending_labels: 0,
             outline: OutlineCache::default(),
             notice: None,
             input_history: InputHistory::default(),
@@ -149,6 +175,7 @@ impl Viewer {
     #[cfg(any(test, feature = "dev-tools"))]
     pub fn mode(&self) -> Mode {
         match &self.overlay {
+            Overlay::Links(_) => Mode::Links,
             Overlay::None => Mode::Normal,
             Overlay::Help { .. } => Mode::Help,
             Overlay::Palette(_) => Mode::Palette,
@@ -162,6 +189,7 @@ impl Viewer {
 
     pub fn key_context(&self) -> KeyContext {
         let (surface, palette_input_empty) = match &self.overlay {
+            Overlay::Links(_) => (SurfaceMode::Links, true),
             Overlay::None => (SurfaceMode::Normal, true),
             Overlay::Help { .. } => (SurfaceMode::Help, true),
             Overlay::Palette(session) => {
@@ -315,33 +343,90 @@ impl Viewer {
         .unwrap_or(false)
     }
 
-    pub fn handle_key_event(
+    pub fn cancel_hints(&mut self) {
+        if matches!(self.overlay, Overlay::Links(_)) {
+            self.overlay = Overlay::None;
+        }
+    }
+    pub fn show_hints(
         &mut self,
-        key: KeyEvent,
+        slots: &crate::render::scene::SlotList,
+        trigger: Option<ShortcutKey>,
+    ) {
+        match HintSession::new(&self.doc, slots, trigger) {
+            Ok(hints) => self.overlay = Overlay::Links(hints),
+            Err(message) => {
+                self.set_notice(NoticeKind::CommandFeedback, NoticeLevel::Warning, message)
+            }
+        }
+    }
+
+    fn follow_hint(&mut self, hint: Hint) -> ViewerEffects {
+        self.overlay = Overlay::None;
+        let link = match hint.target {
+            crate::pdf::LinkTarget::Page(page) => {
+                let text = LinkLabel::default();
+                if !self.navigate_to(PageIndex(page), NavCause::Link { text: text.clone() }) {
+                    return ViewerEffects::REDRAW;
+                }
+                LinkEffect::ReadLabel {
+                    page: hint.page,
+                    rect: hint.annotation,
+                    label: text,
+                }
+            }
+            crate::pdf::LinkTarget::Url(url) => LinkEffect::Open(url),
+        };
+        ViewerEffects {
+            link: Some(link),
+            ..ViewerEffects::REDRAW
+        }
+    }
+
+    pub fn handle_resolution(
+        &mut self,
+        resolution: KeyResolution,
         resolver: &mut SequenceResolver,
         viewer_area: Rect,
     ) -> ViewerEffects {
-        let ctx = self.key_context();
-        let had_pending = resolver.has_pending();
-        match resolver.handle_key(key, &ctx) {
-            KeyResolution::Dispatch(cmd) => {
-                let mut effects = self.apply(Action::Command(cmd), resolver.keymap(), viewer_area);
-                let next_ctx = self.key_context();
-                resolver.reconcile(&next_ctx);
-                effects.redraw |= had_pending;
-                effects
-            }
+        let effects = match resolution {
+            KeyResolution::Dispatch(cmd, key) => self.apply(
+                Action::Command(cmd),
+                CommandContext {
+                    keymap: resolver.keymap(),
+                    viewer_area,
+                    trigger: Some(key),
+                },
+            ),
             KeyResolution::Pending | KeyResolution::Cleared => ViewerEffects::REDRAW,
-            KeyResolution::Unbound(raw_key) => {
+            KeyResolution::Unbound(key) => self.handle_unbound_key(key, resolver.keymap()),
+        };
+        resolver.reconcile(&self.key_context());
+        effects
+    }
+
+    fn handle_unbound_key(&mut self, raw_key: KeyEvent, keymap: &Keymap) -> ViewerEffects {
+        match &mut self.overlay {
+            Overlay::None | Overlay::Help { .. } => ViewerEffects::NONE,
+            Overlay::Links(session) => match session.handle_key(raw_key) {
+                HintInput::Ignored => ViewerEffects::NONE,
+                HintInput::Narrowed => ViewerEffects::REDRAW,
+                HintInput::Cancelled => {
+                    self.cancel_hints();
+                    ViewerEffects::REDRAW
+                }
+                HintInput::Selected(hint) => self.follow_hint(hint),
+            },
+            Overlay::Palette(_) => {
                 let changed = self
-                    .with_palette_mut(resolver.keymap(), |session, read_view| {
+                    .with_palette_mut(keymap, |session, read_view| {
                         session.handle_text_key(raw_key, read_view)
                     })
                     .unwrap_or(false);
                 if changed {
                     self.clear_notice();
                 }
-                ViewerEffects::redraw_if(changed || had_pending)
+                ViewerEffects::redraw_if(changed)
             }
         }
     }
@@ -389,6 +474,7 @@ impl Viewer {
     pub fn on_document_reloaded(&mut self, new_doc: Arc<PdfDocument>, keymap: &Keymap) {
         let old_epoch = self.doc.epoch();
         let old_page_count = self.doc.page_count();
+        self.cancel_hints();
         self.doc = Arc::clone(&new_doc);
         self.viewport
             .reconcile_page_count(old_page_count, self.doc.page_count());
@@ -401,12 +487,12 @@ impl Viewer {
         self.sync_overlay(keymap);
     }
 
-    pub fn apply(&mut self, action: Action, keymap: &Keymap, viewer_area: Rect) -> ViewerEffects {
+    pub fn apply(&mut self, action: Action, context: CommandContext<'_>) -> ViewerEffects {
         let mut effects = ViewerEffects::NONE;
         let mut next = Some(action);
 
         while let Some(current) = next.take() {
-            match self.apply_single(current, keymap, viewer_area) {
+            match self.apply_single(current, context) {
                 Ok((step_effects, follow_up)) => {
                     effects.merge(step_effects);
                     next = follow_up;
@@ -434,8 +520,7 @@ impl Viewer {
     fn apply_single(
         &mut self,
         action: Action,
-        keymap: &Keymap,
-        viewer_area: Rect,
+        context: CommandContext<'_>,
     ) -> AppResult<(ViewerEffects, Option<Action>)> {
         match action {
             Action::SubmitSearch { query, matcher } => {
@@ -467,7 +552,7 @@ impl Viewer {
                 let changed = self.navigate_to(page, NavCause::Outline { title });
                 Ok((ViewerEffects::redraw_if(changed || cleared), None))
             }
-            Action::Command(cmd) => self.apply_command(cmd, keymap, viewer_area),
+            Action::Command(cmd) => self.apply_command(cmd, context),
         }
     }
 
@@ -483,8 +568,11 @@ impl Viewer {
     fn apply_command(
         &mut self,
         cmd: BoundCommand,
-        keymap: &Keymap,
-        viewer_area: Rect,
+        CommandContext {
+            keymap,
+            viewer_area,
+            trigger,
+        }: CommandContext<'_>,
     ) -> AppResult<(ViewerEffects, Option<Action>)> {
         if cmd.spec().requires_search && !self.search_state().is_active() {
             return Err(AppError::invalid_argument(format!(
@@ -746,6 +834,17 @@ impl Viewer {
             BoundCommand::OpenHistory => {
                 self.open_palette(PaletteKind::History, PaletteOpenOptions::default(), keymap)?;
                 Ok((ViewerEffects::REDRAW, None))
+            }
+            BoundCommand::LinkHints => {
+                self.clear_notice();
+                self.overlay = Overlay::None;
+                Ok((
+                    ViewerEffects {
+                        link: Some(LinkEffect::Show(trigger)),
+                        ..ViewerEffects::REDRAW
+                    },
+                    None,
+                ))
             }
             BoundCommand::OpenOutline => {
                 self.open_palette(PaletteKind::Outline, PaletteOpenOptions::default(), keymap)?;

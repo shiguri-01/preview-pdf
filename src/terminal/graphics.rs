@@ -366,7 +366,7 @@ fn aligned_fit_area(
     Rect::new(x, y, width, height)
 }
 
-fn resize_rgba_to(frame: RgbaPixels<'_>, dst_w: u32, dst_h: u32) -> AppResult<Vec<u8>> {
+pub(crate) fn resize_rgba_to(frame: RgbaPixels<'_>, dst_w: u32, dst_h: u32) -> AppResult<Vec<u8>> {
     if frame.width == dst_w && frame.height == dst_h {
         return Ok(frame.pixels.into_owned());
     }

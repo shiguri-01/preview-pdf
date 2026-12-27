@@ -730,6 +730,8 @@ fn history_candidate(entry: &HistoryViewEntry) -> PaletteCandidate {
 
 fn history_reason_text(entry: &HistoryViewEntry) -> String {
     match &entry.label {
+        HistoryLabel::Link(text) if text.is_empty() => "@link".to_string(),
+        HistoryLabel::Link(text) => format!("@{text}"),
         HistoryLabel::Search(query) => format!("/{query}"),
         HistoryLabel::Outline(title) => format!("#{title}"),
         HistoryLabel::Goto(label) => (*label).to_string(),

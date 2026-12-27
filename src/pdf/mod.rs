@@ -1,5 +1,7 @@
+mod destination;
 mod document;
 mod encoding;
+mod links;
 mod outline;
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -73,4 +75,15 @@ pub struct TextPage {
     pub height_pt: f32,
     pub glyphs: Vec<TextGlyph>,
     pub dropped_glyphs: usize,
+}
+
+#[derive(Clone, Debug)]
+pub enum LinkTarget {
+    Page(usize),
+    Url(String),
+}
+#[derive(Clone, Debug)]
+pub struct Link {
+    pub rect: PdfRect,
+    pub target: LinkTarget,
 }

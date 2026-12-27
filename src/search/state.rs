@@ -4,8 +4,8 @@ use crate::pdf::{DocEpoch, PdfDocument, PdfRect};
 use crate::viewport::{PageIndex, VisiblePages};
 
 use super::SearchMatcherKind;
-use super::highlight::{HighlightSpan, HighlightStyle, PageHighlight};
 use super::worker::{SearchEventSink, SearchWorker};
+use crate::render::highlight::{HighlightSpan, HighlightStyle, PageHighlight};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchOccurrence {

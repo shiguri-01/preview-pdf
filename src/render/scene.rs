@@ -2,8 +2,9 @@ use std::sync::Arc;
 
 use ratatui::layout::Rect;
 
-use crate::pdf::{DocEpoch, PdfDocument};
-use crate::search::{PageHighlight, SearchState};
+use crate::pdf::{DocEpoch, PdfDocument, PdfRect};
+use crate::render::highlight::PageHighlight;
+use crate::search::SearchState;
 use crate::terminal::HorizontalAlign;
 use crate::viewport::{
     DEFAULT_PAGE_SIZE_PT, LayoutMode, PageIndex, PanOffset, QuantizedScale, SPREAD_GAP_CELLS,
@@ -25,6 +26,21 @@ pub enum CropRect {
     },
 }
 
+impl CropRect {
+    /// Crop origin and full page size, both in display pixels.
+    pub fn display_geometry(self, display_size: (u32, u32)) -> ((u32, u32), (u32, u32)) {
+        match self {
+            Self::Full => ((0, 0), display_size),
+            Self::Region {
+                x,
+                y,
+                page_width,
+                page_height,
+            } => ((x, y), (page_width, page_height)),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PageSlotSpec {
     pub page: PageIndex,
@@ -38,6 +54,26 @@ pub struct PageSlotSpec {
 }
 
 impl PageSlotSpec {
+    pub fn points_per_pixel(&self) -> (f32, f32) {
+        let (_, (w, h)) = self.source_crop.display_geometry(self.display_size);
+        (
+            self.page_pt.0 / w.max(1) as f32,
+            self.page_pt.1 / h.max(1) as f32,
+        )
+    }
+
+    pub fn visible_rect(&self) -> PdfRect {
+        let ((x, y), _) = self.source_crop.display_geometry(self.display_size);
+        let (w, h) = self.display_size;
+        let (sx, sy) = self.points_per_pixel();
+        PdfRect {
+            x0: x as f32 * sx,
+            y0: y as f32 * sy,
+            x1: (x + w) as f32 * sx,
+            y1: (y + h) as f32 * sy,
+        }
+    }
+
     pub fn raster_key(&self, doc: &PdfDocument) -> RasterKey {
         RasterKey {
             epoch: doc.epoch(),
@@ -77,6 +113,9 @@ impl SlotList {
         }
     }
 
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut PageSlotSpec> {
+        self.items.iter_mut().flatten()
+    }
     pub fn as_slice(&self) -> [Option<&PageSlotSpec>; 2] {
         [self.items[0].as_ref(), self.items[1].as_ref()]
     }

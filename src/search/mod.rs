@@ -10,6 +10,5 @@ pub enum SearchMatcherKind {
     ContainsSensitive,
 }
 
-pub use highlight::PageHighlight;
 pub use state::{Search, SearchEvent, SearchNotice, SearchState};
 pub use worker::SearchEventSink;

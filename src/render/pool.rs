@@ -9,7 +9,7 @@ use ratatui_image::picker::Picker;
 
 use crate::error::AppResult;
 use crate::pdf::{DocEpoch, PdfDocument, PdfRect, RgbaFrame};
-use crate::search::PageHighlight;
+use crate::render::highlight::PageHighlight;
 use crate::terminal::{EncodedSlot, HorizontalAlign, RgbaPixels, encode_slot_protocol};
 
 use super::cache::{RasterKey, SlotEncodeKey};
@@ -421,7 +421,7 @@ fn encode_worker_loop(
 }
 
 fn process_encode_task(task: &EncodeTask) -> AppResult<EncodedSlot> {
-    let source = prepare_encode_pixels(task);
+    let source = prepare_encode_pixels(task)?;
     encode_slot_protocol(
         &task.picker,
         source,
@@ -431,7 +431,7 @@ fn process_encode_task(task: &EncodeTask) -> AppResult<EncodedSlot> {
     )
 }
 
-fn prepare_encode_pixels<'a>(task: &'a EncodeTask) -> RgbaPixels<'a> {
+fn prepare_encode_pixels<'a>(task: &'a EncodeTask) -> AppResult<RgbaPixels<'a>> {
     let frame = &task.frame;
     let active_highlights = task
         .highlights
@@ -439,19 +439,35 @@ fn prepare_encode_pixels<'a>(task: &'a EncodeTask) -> RgbaPixels<'a> {
         .filter(|hl| !hl.spans.is_empty() && task.page_pt.0 > 0.0 && task.page_pt.1 > 0.0);
     let window = CropWindow::from_crop(frame, task.key.source_crop, task.key.display_size);
 
-    if window.is_full_frame(frame) && active_highlights.is_none() {
-        return RgbaPixels::borrowed(frame.width, frame.height, &frame.pixels);
-    }
-
-    let mut pixels = if window.is_full_frame(frame) {
-        frame.pixels.clone()
+    let source = if window.is_full_frame(frame) {
+        RgbaPixels::borrowed(frame.width, frame.height, &frame.pixels)
     } else {
-        window.crop_pixels(frame)
+        RgbaPixels::owned(window.out_w, window.out_h, window.crop_pixels(frame))
     };
-    if let Some(hl) = active_highlights {
-        HighlightCanvas::new(&mut pixels, &window, frame, task.page_pt).draw(hl);
+    let Some(hl) = active_highlights else {
+        return Ok(source);
+    };
+    if hl.requires_display_resolution() {
+        // Composite hints at display resolution so the page resampler never filters their edges.
+        let (width, height) = task.key.display_size;
+        let ((origin_x, origin_y), (pw, ph)) =
+            task.key.source_crop.display_geometry(task.key.display_size);
+        let mut pixels = crate::terminal::graphics::resize_rgba_to(source, width, height)?;
+        HighlightCanvas {
+            pixels: &mut pixels,
+            width,
+            height,
+            origin_x,
+            origin_y,
+            scale_x: pw as f32 / task.page_pt.0,
+            scale_y: ph as f32 / task.page_pt.1,
+        }
+        .draw(hl);
+        return Ok(RgbaPixels::owned(width, height, pixels));
     }
-    RgbaPixels::owned(window.out_w, window.out_h, pixels)
+    let mut pixels = source.pixels.into_owned();
+    HighlightCanvas::new(&mut pixels, &window, frame, task.page_pt).draw(hl);
+    Ok(RgbaPixels::owned(window.out_w, window.out_h, pixels))
 }
 
 struct CropWindow {
@@ -572,12 +588,13 @@ impl<'a> HighlightCanvas<'a> {
     fn draw(&mut self, highlights: &PageHighlight) {
         for span in &highlights.spans {
             for rect in &span.rects {
-                self.draw_rect(*rect, span.style.fill_rgba);
+                self.draw_rect(*rect, span.style);
             }
         }
     }
 
-    fn draw_rect(&mut self, rect: PdfRect, fill: [u8; 4]) {
+    fn draw_rect(&mut self, rect: PdfRect, style: crate::render::highlight::HighlightStyle) {
+        use crate::render::highlight::HighlightStyle;
         let x0 = ((rect.x0 * self.scale_x).floor() - self.origin_x as f32)
             .clamp(0.0, self.width as f32) as usize;
         let y0 = ((rect.y0 * self.scale_y).floor() - self.origin_y as f32)
@@ -590,6 +607,31 @@ impl<'a> HighlightCanvas<'a> {
             return;
         }
 
+        let fill = match style {
+            HighlightStyle::Fill(fill) => fill,
+            HighlightStyle::HintGlyph(letter) => {
+                let left = (rect.x0 * self.scale_x).round() as i64 - i64::from(self.origin_x);
+                let top = (rect.y0 * self.scale_y).round() as i64 - i64::from(self.origin_y);
+                for (i, &alpha) in crate::hints::glyph(letter).iter().enumerate() {
+                    let x = left + (i % 16) as i64;
+                    let y = top + (i / 16) as i64;
+                    if !(0..i64::from(self.width)).contains(&x)
+                        || !(0..i64::from(self.height)).contains(&y)
+                    {
+                        continue;
+                    }
+                    let offset = (y as usize * self.width as usize + x as usize) * 4;
+                    let a = u16::from(alpha);
+                    for (channel, ink) in self.pixels[offset..offset + 3]
+                        .iter_mut()
+                        .zip([22u16, 22, 26])
+                    {
+                        *channel = ((u16::from(*channel) * (255 - a) + ink * a) / 255) as u8;
+                    }
+                }
+                return;
+            }
+        };
         let alpha = u16::from(fill[3]);
         let inv_alpha = 255 - alpha;
         let pre_r = u16::from(fill[0]) * alpha;
@@ -862,9 +904,9 @@ mod tests {
         use ratatui::layout::Rect;
 
         use crate::pdf::{PdfRect, RgbaFrame};
+        use crate::render::highlight::PageHighlight;
+        use crate::render::highlight::{HighlightSpan, HighlightStyle};
         use crate::render::scene::CropRect;
-        use crate::search::PageHighlight;
-        use crate::search::highlight::{HighlightSpan, HighlightStyle};
         use crate::terminal::{GraphicsContext, HorizontalAlign};
 
         use super::{EncodeTask, SlotEncodeKey, prepare_encode_pixels};
@@ -892,9 +934,7 @@ mod tests {
                     x1: 80.0,
                     y1: 150.0,
                 }],
-                style: HighlightStyle {
-                    fill_rgba: [255, 0, 0, 255],
-                },
+                style: HighlightStyle::Fill([255, 0, 0, 255]),
             }],
         });
 
@@ -924,7 +964,7 @@ mod tests {
             generation: 1,
             enqueued_at: Instant::now(),
         };
-        let out = prepare_encode_pixels(&upscaled_task);
+        let out = prepare_encode_pixels(&upscaled_task).expect("prepare display pixels");
         assert_eq!((out.width, out.height), (50, 100));
         let px = |x: u32, y: u32| -> [u8; 4] {
             let i = ((y * out.width + x) * 4) as usize;
@@ -954,7 +994,7 @@ mod tests {
             },
             ..upscaled_task
         };
-        let out_down = prepare_encode_pixels(&downscaled_task);
+        let out_down = prepare_encode_pixels(&downscaled_task).expect("prepare display pixels");
         assert_eq!((out_down.width, out_down.height), (50, 100));
         let px_down = |x: u32, y: u32| -> [u8; 4] {
             let i = ((y * out_down.width + x) * 4) as usize;
@@ -967,5 +1007,45 @@ mod tests {
         };
         assert_eq!(px_down(10, 20), [0, 0, 255, 255]);
         assert_eq!(px_down(25, 45), [255, 0, 0, 255]);
+
+        // The same 16x20 display glyph must be identical at different PDF raster scales.
+        let render_hint = |scale: u32| {
+            let mut task = EncodeTask {
+                frame: Arc::new(RgbaFrame {
+                    width: 50 * scale,
+                    height: 100 * scale,
+                    pixels: vec![255; (50 * 100 * 4 * scale * scale) as usize],
+                }),
+                picker: Arc::clone(&picker),
+                highlights: PageHighlight::from_spans(
+                    PageIndex::new(0),
+                    vec![HighlightSpan {
+                        rects: vec![PdfRect {
+                            x0: 58.5,
+                            y0: 120.5,
+                            x1: 90.5,
+                            y1: 160.5,
+                        }],
+                        style: HighlightStyle::HintGlyph(b'W'),
+                    }],
+                )
+                .map(Arc::new),
+                ..downscaled_task
+            };
+            task.key.highlight_stamp = task.highlights.as_ref().map(|h| h.stamp);
+            let pixels = prepare_encode_pixels(&task).expect("prepare display pixels");
+            crate::terminal::graphics::resize_rgba_to(pixels, 25, 50).expect("display pixels")
+        };
+        let native = render_hint(1);
+        let enlarged = render_hint(2);
+        assert!(native.iter().any(|&v| v < 40));
+        assert_eq!(
+            native
+                .iter()
+                .zip(enlarged)
+                .filter(|(a, b)| **a != *b)
+                .count(),
+            0
+        );
     }
 }

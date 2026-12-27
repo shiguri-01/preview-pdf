@@ -1164,7 +1164,7 @@ async fn link_hints_only_include_annotations_visible_on_screen() {
     let bytes = crate::pdf::test_support::build_pdf_from_objects(&[
         "<< /Type /Catalog /Pages 2 0 R >>".into(),
         "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 320 400] >>".into(),
-        "<< /Type /Page /Parent 2 0 R /Annots [5 0 R 6 0 R 7 0 R] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /Annots [5 0 R null 6 0 R 999 0 R 7 0 R] >>".into(),
         "<< /Type /Page /Parent 2 0 R >>".into(),
         "<< /Subtype /Link /F 2 /Rect [20 300 80 320] /Dest [3 0 R /Fit] >>".into(),
         "<< /Subtype /Link /F 36 /Rect [20 200 80 220] /A << /S /URI /URI (https://example.org) >> >>".into(),

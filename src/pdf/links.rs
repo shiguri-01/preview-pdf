@@ -2,7 +2,7 @@ use super::destination::{destination_index, resolve_link_page};
 use hayro::hayro_syntax::{
     Pdf,
     object::{
-        Array, Dict, Name,
+        Array, Dict, MaybeRef, Name, Object,
         dict::keys::{A, ANNOTS, F, RECT, S, SUBTYPE, URI},
     },
 };
@@ -27,8 +27,14 @@ pub(super) fn links(pdf: &Pdf, page: usize) -> Vec<super::Link> {
     let mut index = None;
     let transform = page.initial_transform(true).to_kurbo();
     annotations
-        .iter::<Dict<'_>>()
-        .filter_map(|item| {
+        .raw_iter()
+        .filter_map(|entry| {
+            // Resolve each annotation independently so a missing object cannot end iteration.
+            let item = match entry {
+                MaybeRef::Ref(id) => xref.get::<Dict<'_>>(id.into())?,
+                MaybeRef::NotRef(Object::Dict(dict)) => dict,
+                _ => return None,
+            };
             if item.get::<Name<'_>>(SUBTYPE)?.as_str() != "Link" {
                 return None;
             }

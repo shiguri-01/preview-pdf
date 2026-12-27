@@ -57,6 +57,7 @@ pub enum RuntimeEvent {
     EncodeComplete(EncodeComplete),
     Search(SearchEvent),
     LinkLabelReady,
+    UrlOpenFailed,
 }
 
 #[derive(Clone)]
@@ -482,13 +483,7 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
                 });
             }
             Some(LinkEffect::Open(url)) if interactive_io => {
-                if open::that_detached(url).is_err() {
-                    viewer.set_notice(
-                        NoticeKind::CommandFeedback,
-                        NoticeLevel::Warning,
-                        "cannot open URL",
-                    );
-                }
+                launch_url(tx.clone(), move || open::that_detached(url));
             }
             _ => {}
         }
@@ -674,6 +669,15 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
                     }
                     _ => {}
                 },
+                RuntimeEvent::UrlOpenFailed => {
+                    viewer.set_notice(
+                        NoticeKind::CommandFeedback,
+                        NoticeLevel::Warning,
+                        "cannot open URL",
+                    );
+                    dirty = true;
+                    render.perf.record_redraw(RedrawReason::AppEvent);
+                }
                 RuntimeEvent::InputError(msg) => {
                     viewer.set_notice(NoticeKind::CommandFeedback, NoticeLevel::Error, msg);
                     dirty = true;
@@ -811,6 +815,17 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
         handle.abort();
     }
     Ok(output)
+}
+
+fn launch_url(
+    tx: UnboundedSender<RuntimeEvent>,
+    open: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+) {
+    tokio::task::spawn_blocking(move || {
+        if open().is_err() {
+            let _ = tx.send(RuntimeEvent::UrlOpenFailed);
+        }
+    });
 }
 
 fn spawn_input_task(tx: UnboundedSender<RuntimeEvent>) -> tokio::task::JoinHandle<()> {
@@ -1111,6 +1126,26 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{MAX_RELOAD_RETRIES, ReloadState};
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn url_launch_runs_off_the_event_loop_and_reports_failure() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (worker, thread_id) = tokio::sync::oneshot::channel();
+        super::launch_url(tx, move || {
+            worker
+                .send(std::thread::current().id())
+                .expect("record launcher thread");
+            Err(std::io::Error::other("no browser"))
+        });
+        assert_ne!(
+            thread_id.await.expect("launcher ran"),
+            std::thread::current().id()
+        );
+        assert!(matches!(
+            rx.recv().await,
+            Some(super::RuntimeEvent::UrlOpenFailed)
+        ));
+    }
 
     #[test]
     fn reload_state_caps_retries_at_max_and_resets_after_exhaustion_or_success() {

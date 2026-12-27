@@ -1189,6 +1189,11 @@ async fn link_hints_cancel_and_follow_visible_links() {
             HeadlessStep::snapshot("cancel"),
             HeadlessStep::keys("fa").expect("follow link"),
             HeadlessStep::snapshot("jump"),
+            HeadlessStep::keys("<c-o>").expect("return to source"),
+            HeadlessStep::snapshot("source"),
+            HeadlessStep::keys("<c-i>:history<enter>").expect("show history after going forward"),
+            HeadlessStep::snapshot("link-history"),
+            HeadlessStep::keys("<esc>").expect("close history"),
             HeadlessStep::keys("f").expect("show hints"),
             HeadlessStep::snapshot("empty"),
         ],
@@ -1197,5 +1202,14 @@ async fn link_hints_cancel_and_follow_visible_links() {
     assert!(snapshot(&report, "hints").viewer_has_image);
     assert_eq!(snapshot(&report, "cancel").current_page, 0);
     assert_eq!(snapshot(&report, "jump").current_page, 1);
+    assert_eq!(snapshot(&report, "source").current_page, 0);
+    let history = snapshot(&report, "link-history");
+    assert_eq!(history.current_page, 1);
+    assert!(
+        history
+            .screen
+            .lines()
+            .any(|line| line.contains("link from p.1") && line.contains("p.2"))
+    );
     assert!(status_line(snapshot(&report, "empty")).contains("notice: no visible links"));
 }

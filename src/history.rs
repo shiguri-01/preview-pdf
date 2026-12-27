@@ -10,6 +10,7 @@ pub enum NavCause {
     FirstPage,
     LastPage,
     GotoPage,
+    Link { source: PageIndex },
     Search { query: String },
     Outline { title: String },
     HistoryMove,
@@ -21,11 +22,13 @@ pub enum HistoryLabel {
     Goto(&'static str),
     Search(String),
     Outline(String),
+    Link(PageIndex),
 }
 
 impl HistoryLabel {
     fn from_cause(cause: &NavCause) -> Self {
         match cause {
+            NavCause::Link { source } => Self::Link(*source),
             NavCause::FirstPage => Self::Goto("first-page"),
             NavCause::LastPage => Self::Goto("last-page"),
             NavCause::Search { query } if !query.is_empty() => Self::Search(query.clone()),
@@ -83,6 +86,7 @@ impl JumpHistory {
             }
             NavCause::FirstPage
             | NavCause::LastPage
+            | NavCause::Link { .. }
             | NavCause::GotoPage
             | NavCause::Search { .. }
             | NavCause::Outline { .. } => {

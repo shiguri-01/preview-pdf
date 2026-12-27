@@ -14,7 +14,7 @@ pub enum Hints {
 pub struct Hint {
     pub label: String,
     pub target: LinkTarget,
-    page: PageIndex,
+    pub page: PageIndex,
     rect: PdfRect,
 }
 

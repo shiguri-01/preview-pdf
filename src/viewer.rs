@@ -353,7 +353,10 @@ impl Viewer {
                     if first.label.is_empty() {
                         match &first.target {
                             crate::pdf::LinkTarget::Page(page) => {
-                                self.navigate_to(PageIndex(*page), NavCause::GotoPage);
+                                self.navigate_to(
+                                    PageIndex(*page),
+                                    NavCause::Link { source: first.page },
+                                );
                             }
                             crate::pdf::LinkTarget::Url(url) => {
                                 if open::that_detached(url).is_err() {

@@ -1160,8 +1160,8 @@ async fn unzoomed_viewport_fills_vertical_bounds_and_zoom_out_shrinks_image() {
 }
 
 #[tokio::test]
-async fn link_hints_cancel_and_follow_visible_links() {
-    let stream = "BT /F1 24 Tf 64 326 Td (Examples) Tj /F1 16 Tf -42 -56 Td (See ) Tj (1...10) Tj ( for details.) Tj 42 -40 Td (Project website) Tj ET";
+async fn following_a_link_hint_records_the_link_text_and_destination_in_history() {
+    let stream = "BT /F1 24 Tf 64 326 Td (Examples) Tj /F1 16 Tf -42 -56 Td (See Figure 2.1 for details.) Tj 42 -40 Td (Project website) Tj ET";
     let objects = [
         "<< /Type /Catalog /Pages 2 0 R >>".into(),
         "<< /Type /Pages /Kids [4 0 R 6 0 R] /Count 2 >>".into(),
@@ -1169,7 +1169,7 @@ async fn link_hints_cancel_and_follow_visible_links() {
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 320 400] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R /Annots [7 0 R 8 0 R] >>".into(),
         format!("<< /Length {} >>\nstream\n{stream}\nendstream",stream.len()),
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 320 400] >>".into(),
-        "<< /Type /Annot /Subtype /Link /Rect [55 266 95 284] /Dest [6 0 R /Fit] >>".into(),
+        "<< /Type /Annot /Subtype /Link /Rect [55 266 124 284] /Dest [6 0 R /Fit] >>".into(),
         "<< /Type /Annot /Subtype /Link /Rect [64 226 178 244] /A << /S /URI /URI (https://github.com/shiguri-01/preview-pdf) >> >>".into(),
     ];
     let bytes = crate::pdf::test_support::build_pdf_from_objects(&objects);
@@ -1206,8 +1206,13 @@ async fn link_hints_cancel_and_follow_visible_links() {
     let history = snapshot(&report, "link-history");
     assert_eq!(history.current_page, 1);
 
-    assert!(history.screen.lines().any(|line| line.contains("→ 1...10")
-        && !line.contains("details")
-        && line.contains("p.2")));
+    assert!(
+        history.screen.lines().any(|line| {
+            let row = line.split_whitespace().collect::<Vec<_>>().join(" ");
+            row.contains("→ Figure 2.1 p.2")
+        }),
+        "expected only the linked phrase and destination in history:\n{}",
+        history.screen
+    );
     assert!(status_line(snapshot(&report, "empty")).contains("notice: no visible links"));
 }

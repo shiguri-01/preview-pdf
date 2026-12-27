@@ -450,15 +450,8 @@ fn prepare_encode_pixels<'a>(task: &'a EncodeTask) -> AppResult<RgbaPixels<'a>> 
     if hl.requires_display_resolution() {
         // Composite hints at display resolution so the page resampler never filters their edges.
         let (width, height) = task.key.display_size;
-        let (origin_x, origin_y, pw, ph) = match task.key.source_crop {
-            CropRect::Full => (0, 0, width, height),
-            CropRect::Region {
-                x,
-                y,
-                page_width,
-                page_height,
-            } => (x, y, page_width, page_height),
-        };
+        let ((origin_x, origin_y), (pw, ph)) =
+            task.key.source_crop.display_geometry(task.key.display_size);
         let mut pixels = crate::terminal::graphics::resize_rgba_to(source, width, height)?;
         HighlightCanvas {
             pixels: &mut pixels,

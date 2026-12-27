@@ -1,7 +1,7 @@
 use crate::keymap::{ShortcutKey, normalize_key_event};
 use crate::pdf::{LinkTarget, PdfDocument, PdfRect};
 use crate::render::highlight::{HighlightSpan, HighlightStyle, PageHighlight};
-use crate::render::scene::{CropRect, PageSlotSpec, SlotList};
+use crate::render::scene::{PageSlotSpec, SlotList};
 use crate::viewport::PageIndex;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use std::sync::Arc;
@@ -16,30 +16,6 @@ pub struct Hint {
     badge: PdfRect,
 }
 
-fn visible(slot: &PageSlotSpec) -> (PdfRect, f32, f32) {
-    let (w, h) = slot.display_size;
-    let (x, y, pw, ph) = match slot.source_crop {
-        CropRect::Full => (0, 0, w, h),
-        CropRect::Region {
-            x,
-            y,
-            page_width,
-            page_height,
-        } => (x, y, page_width, page_height),
-    };
-    let sx = slot.page_pt.0 / pw.max(1) as f32;
-    let sy = slot.page_pt.1 / ph.max(1) as f32;
-    (
-        PdfRect {
-            x0: x as f32 * sx,
-            y0: y as f32 * sy,
-            x1: (x + w) as f32 * sx,
-            y1: (y + h) as f32 * sy,
-        },
-        sx,
-        sy,
-    )
-}
 pub struct HintSession {
     hints: Vec<Hint>,
     previous: Option<ShortcutKey>,
@@ -60,7 +36,7 @@ impl HintSession {
     ) -> Result<Self, &'static str> {
         let mut hints = vec![];
         for slot in slots.as_slice().into_iter().flatten() {
-            let (v, _, _) = visible(slot);
+            let v = slot.visible_rect();
             let mut links = doc.links(slot.page.get());
             links.sort_by(|a, b| {
                 a.rect
@@ -173,7 +149,8 @@ fn assign_labels(hints: &mut [Hint], trigger: Option<ShortcutKey>) {
 // Keep the natural anchor whenever possible. Search nearby columns first
 // so adjacent lines can share the margin without obscuring each other.
 fn place_labels(slot: &PageSlotSpec, hints: &mut [Hint]) -> bool {
-    let (v, sx, sy) = visible(slot);
+    let v = slot.visible_rect();
+    let (sx, sy) = slot.points_per_pixel();
     let (width, height) = slot.display_size;
     let mut placed: Vec<(u32, u32)> = Vec::new();
     for hint in hints.iter_mut().filter(|h| h.page == slot.page) {
@@ -246,7 +223,7 @@ fn label_position(
 }
 
 fn paint(slot: &mut PageSlotSpec, hints: &[Hint]) {
-    let (_, sx, _) = visible(slot);
+    let (sx, _) = slot.points_per_pixel();
     let mut spans = slot
         .highlights
         .as_ref()
@@ -297,6 +274,7 @@ pub fn glyph(letter: u8) -> &'static [u8] {
 
 #[test]
 fn adjacent_links_have_separate_labels() {
+    use crate::render::scene::CropRect;
     use crate::terminal::HorizontalAlign;
     use crate::viewport::QuantizedScale;
     let page = PageIndex(0);

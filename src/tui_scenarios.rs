@@ -1164,35 +1164,39 @@ async fn link_hints_only_include_annotations_visible_on_screen() {
     let bytes = crate::pdf::test_support::build_pdf_from_objects(&[
         "<< /Type /Catalog /Pages 2 0 R >>".into(),
         "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 320 400] >>".into(),
-        "<< /Type /Page /Parent 2 0 R /Annots [5 0 R null 6 0 R 999 0 R 7 0 R] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /Annots [5 0 R null 6 0 R 999 0 R 7 0 R 8 0 R] >>".into(),
         "<< /Type /Page /Parent 2 0 R >>".into(),
         "<< /Subtype /Link /F 2 /Rect [20 300 80 320] /Dest [3 0 R /Fit] >>".into(),
-        "<< /Subtype /Link /F 36 /Rect [20 200 80 220] /A << /S /URI /URI (https://example.org) >> >>".into(),
+        "<< /Subtype /Link /F 36 /Rect [20 200 80 220] /A << /S /URI /URI (https://example.org/hidden) >> >>".into(),
         "<< /Subtype /Link /F 4 /Rect [20 100 80 120] /Dest [4 0 R /Fit] >>".into(),
+        "<< /Subtype /Link /Rect [20 50 80 70] /A << /S /URI /URI (https://example.org) >> >>".into(),
     ]);
     let pdf = TempPdf(write_temp_pdf("visible-links", &bytes));
     let doc = pdf.open_backend();
-    assert_eq!(doc.links(0).len(), 1);
+    assert_eq!(doc.links(0).len(), 2);
+    assert!(
+        matches!(&doc.links(0)[1].target, crate::pdf::LinkTarget::Url(url) if url == "https://example.org")
+    );
     let report = run_scenario(
         doc,
         HeadlessConfig::default(),
-        vec![HeadlessStep::keys("fa").expect("follow the first visible link")],
+        vec![HeadlessStep::keys("faf").expect("follow first link and request hints on empty page")],
     )
     .await;
     assert_eq!(report.final_frame.current_page, 1);
+    assert!(status_line(&report.final_frame).contains("notice: no visible links"));
 }
 
 fn linked_document() -> Arc<PdfDocument> {
-    let stream = "BT /F1 24 Tf 64 326 Td (Examples) Tj /F1 16 Tf -42 -56 Td (See Figure 2.1 for details.) Tj 42 -40 Td (Project website) Tj ET";
+    let stream = "BT /F1 24 Tf 64 326 Td (Examples) Tj /F1 16 Tf -42 -56 Td (See Figure 2.1 for details.) Tj ET";
     let objects = [
         "<< /Type /Catalog /Pages 2 0 R >>".into(),
         "<< /Type /Pages /Kids [4 0 R 6 0 R] /Count 2 >>".into(),
         "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 320 400] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R /Annots [7 0 R 8 0 R] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 320 400] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R /Annots [7 0 R] >>".into(),
         format!("<< /Length {} >>\nstream\n{stream}\nendstream",stream.len()),
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 320 400] >>".into(),
         "<< /Type /Annot /Subtype /Link /Rect [55 266 124 284] /Dest [6 0 R /Fit] >>".into(),
-        "<< /Type /Annot /Subtype /Link /Rect [64 226 178 244] /A << /S /URI /URI (https://github.com/shiguri-01/preview-pdf) >> >>".into(),
     ];
     let bytes = crate::pdf::test_support::build_pdf_from_objects(&objects);
 
@@ -1239,27 +1243,9 @@ async fn multi_key_hints_take_input_independently_of_normal_shortcuts() {
 }
 
 #[tokio::test]
-async fn link_hints_wait_for_a_distinct_key_press() {
-    let mut repeat = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE);
-    repeat.kind = crossterm::event::KeyEventKind::Repeat;
-    let report = run_scenario(
-        linked_document(),
-        HeadlessConfig::default(),
-        vec![
-            HeadlessStep::keys("f").expect("show links"),
-            HeadlessStep::Key(repeat),
-            HeadlessStep::keys("f").expect("held key reported as a press"),
-            HeadlessStep::snapshot("awaiting-selection"),
-            HeadlessStep::keys("a").expect("choose first link"),
-        ],
-    )
-    .await;
-    assert_eq!(snapshot(&report, "awaiting-selection").mode, Mode::Links);
-    assert_eq!(report.final_frame.current_page, 1);
-}
-
-#[tokio::test]
 async fn link_hints_use_the_last_key_of_the_invoking_binding() {
+    let mut repeat = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE);
+    repeat.kind = crossterm::event::KeyEventKind::Repeat;
     let mut partial = PartialConfig::default();
     partial
         .keymap_patches
@@ -1270,6 +1256,7 @@ async fn link_hints_use_the_last_key_of_the_invoking_binding() {
         HeadlessConfig::default(),
         vec![
             HeadlessStep::keys("zaaa").expect("hold final key"),
+            HeadlessStep::Key(repeat),
             HeadlessStep::snapshot("waiting"),
             HeadlessStep::keys("s").expect("follow first link"),
         ],
@@ -1305,18 +1292,10 @@ async fn link_hints_accept_selection_after_an_ambiguous_binding_times_out() {
 
 #[tokio::test]
 async fn following_a_link_hint_records_the_link_text_and_destination_in_history() {
-    let doc = linked_document();
-    assert!(
-        matches!(&doc.links(0)[1].target,crate::pdf::LinkTarget::Url(url) if url.starts_with("https://"))
-    );
     let report = run_scenario(
-        doc,
+        linked_document(),
         HeadlessConfig::default(),
         vec![
-            HeadlessStep::keys("f").expect("show hints"),
-            HeadlessStep::snapshot("hints"),
-            HeadlessStep::keys("<esc>a").expect("cancel hints"),
-            HeadlessStep::snapshot("cancel"),
             HeadlessStep::keys("fa").expect("follow link"),
             HeadlessStep::snapshot("jump"),
             HeadlessStep::keys("<c-o>").expect("return to source"),
@@ -1324,15 +1303,9 @@ async fn following_a_link_hint_records_the_link_text_and_destination_in_history(
             HeadlessStep::keys("<c-i>:history<enter>").expect("show history after going forward"),
             HeadlessStep::keys("@").expect("filter history by link prefix"),
             HeadlessStep::snapshot("link-history"),
-            HeadlessStep::keys("<esc>").expect("close history"),
-            HeadlessStep::keys("f").expect("show hints"),
-            HeadlessStep::snapshot("empty"),
         ],
     )
     .await;
-    assert_eq!(snapshot(&report, "hints").mode, Mode::Links);
-    assert_eq!(snapshot(&report, "cancel").mode, Mode::Normal);
-    assert_eq!(snapshot(&report, "cancel").current_page, 0);
     assert_eq!(snapshot(&report, "jump").current_page, 1);
     assert_eq!(snapshot(&report, "source").current_page, 0);
     let history = snapshot(&report, "link-history");
@@ -1346,5 +1319,4 @@ async fn following_a_link_hint_records_the_link_text_and_destination_in_history(
         "expected only the linked phrase and destination in history:\n{}",
         history.screen
     );
-    assert!(status_line(snapshot(&report, "empty")).contains("notice: no visible links"));
 }

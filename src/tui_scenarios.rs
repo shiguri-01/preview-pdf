@@ -1209,7 +1209,7 @@ async fn link_hints_cancel_and_follow_visible_links() {
         history
             .screen
             .lines()
-            .any(|line| line.contains("link from p.1") && line.contains("p.2"))
+            .any(|line| line.contains("→ Introduction") && line.contains("p.2"))
     );
     assert!(status_line(snapshot(&report, "empty")).contains("notice: no visible links"));
 }

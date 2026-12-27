@@ -14,8 +14,60 @@ pub enum Hints {
 pub struct Hint {
     pub label: String,
     pub target: LinkTarget,
-    pub page: PageIndex,
+    page: PageIndex,
+    annotation: PdfRect,
     rect: PdfRect,
+}
+
+impl Hint {
+    pub fn link_text(&self, doc: &PdfDocument) -> String {
+        let Ok(page) = doc
+            .text_extract_context()
+            .extract_text_page(self.page.get())
+        else {
+            return String::new();
+        };
+        let r = self.annotation;
+        let mut glyphs = page
+            .glyphs
+            .into_iter()
+            .filter_map(|g| {
+                let b = g.bbox?;
+                let x = (b.x0 + b.x1) * 0.5;
+                let y = (b.y0 + b.y1) * 0.5;
+                ((r.x0..=r.x1).contains(&x) && (r.y0..=r.y1).contains(&y) && !g.ch.is_control())
+                    .then_some((b, g.ch))
+            })
+            .collect::<Vec<_>>();
+        // A single-line TOC entry may store its title, leaders and page number out of order.
+        let single_line = glyphs.iter().any(|(b, _)| b.height() > r.height() * 0.5);
+        if single_line {
+            glyphs.sort_by(|a, b| a.0.x0.total_cmp(&b.0.x0));
+        }
+        let mut text = String::new();
+        let mut right = None;
+        let space_width = glyphs
+            .iter()
+            .map(|(b, _)| b.height())
+            .fold(0.0_f32, f32::max)
+            * 0.32;
+        for (b, ch) in glyphs {
+            if right.is_some_and(|x| b.x0 - x > space_width) && !text.ends_with(' ') {
+                text.push(' ');
+            }
+            right = Some(b.x1);
+            text.push(ch);
+        }
+        if let Some((title, tail)) = text.split_once("...")
+            && tail
+                .chars()
+                .all(|ch| ch == '.' || ch.is_whitespace() || ch.is_ascii_digit())
+        {
+            text = title.trim_end().to_string();
+        }
+        text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        text
+    }
 }
 
 fn visible(slot: &PageSlotSpec) -> (PdfRect, f32, f32) {
@@ -64,6 +116,7 @@ pub fn collect(doc: &PdfDocument, slots: &SlotList) -> Vec<Hint> {
             if rect.width() > 0. && rect.height() > 0. {
                 hints.push(Hint {
                     page: slot.page,
+                    annotation: link.rect,
                     rect,
                     target: link.target,
                     label: String::new(),

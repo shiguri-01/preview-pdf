@@ -355,7 +355,9 @@ impl Viewer {
                             crate::pdf::LinkTarget::Page(page) => {
                                 self.navigate_to(
                                     PageIndex(*page),
-                                    NavCause::Link { source: first.page },
+                                    NavCause::Link {
+                                        text: first.link_text(&self.doc),
+                                    },
                                 );
                             }
                             crate::pdf::LinkTarget::Url(url) => {

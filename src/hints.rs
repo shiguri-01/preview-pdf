@@ -1,3 +1,4 @@
+use crate::keymap::{ShortcutKey, normalize_key_event};
 use crate::pdf::{LinkTarget, PdfDocument, PdfRect};
 use crate::render::highlight::{HighlightSpan, HighlightStyle, PageHighlight};
 use crate::render::scene::{CropRect, PageSlotSpec, SlotList};
@@ -41,6 +42,7 @@ fn visible(slot: &PageSlotSpec) -> (PdfRect, f32, f32) {
 }
 pub struct HintSession {
     hints: Vec<Hint>,
+    previous: Option<ShortcutKey>,
 }
 
 pub enum HintInput {
@@ -51,7 +53,11 @@ pub enum HintInput {
 }
 
 impl HintSession {
-    pub fn new(doc: &PdfDocument, slots: &SlotList) -> Result<Self, &'static str> {
+    pub fn new(
+        doc: &PdfDocument,
+        slots: &SlotList,
+        trigger: Option<ShortcutKey>,
+    ) -> Result<Self, &'static str> {
         let mut hints = vec![];
         for slot in slots.as_slice().into_iter().flatten() {
             let (v, _, _) = visible(slot);
@@ -82,19 +88,7 @@ impl HintSession {
                 }
             }
         }
-        let keys = b"asdfghjklqwertyuiopzxcvbnm";
-        let digits = hints
-            .len()
-            .saturating_sub(1)
-            .checked_ilog(keys.len())
-            .unwrap_or(0)
-            + 1;
-        for (mut i, hint) in hints.iter_mut().enumerate() {
-            for _ in 0..digits {
-                hint.label.insert(0, keys[i % keys.len()] as char);
-                i /= keys.len();
-            }
-        }
+        assign_labels(&mut hints, trigger);
         for slot in slots.as_slice().into_iter().flatten() {
             if !place_labels(slot, &mut hints) {
                 return Err("zoom in to show link hints");
@@ -103,11 +97,21 @@ impl HintSession {
         if hints.is_empty() {
             return Err("no visible links");
         }
-        Ok(Self { hints })
+        Ok(Self {
+            hints,
+            previous: trigger,
+        })
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> HintInput {
-        if key.kind != KeyEventKind::Press {
+        if key.code == KeyCode::Esc {
+            return HintInput::Cancelled;
+        }
+        if key.kind != KeyEventKind::Press
+            || self
+                .previous
+                .is_some_and(|previous| normalize_key_event(key) == Some(previous))
+        {
             return HintInput::Ignored;
         }
         let KeyCode::Char(c) = key.code else {
@@ -116,6 +120,7 @@ impl HintSession {
         if !key.modifiers.is_empty() {
             return HintInput::Cancelled;
         }
+        self.previous = Some(ShortcutKey::char(c));
         self.hints.retain_mut(|hint| {
             if !hint.label.starts_with(c) {
                 return false;
@@ -130,8 +135,38 @@ impl HintSession {
             Some(_) => HintInput::Narrowed,
         }
     }
+
     pub fn paint(&self, slot: &mut PageSlotSpec) {
         paint(slot, &self.hints);
+    }
+}
+
+// A held key can arrive as ordinary presses. Each position excludes the
+// preceding key, including the shortcut that opened the hints.
+fn assign_labels(hints: &mut [Hint], trigger: Option<ShortcutKey>) {
+    const KEYS: &str = "asdfghjklqwertyuiopzxcvbnm";
+    let first = KEYS
+        .chars()
+        .filter(|&c| Some(ShortcutKey::char(c)) != trigger)
+        .collect::<Vec<_>>();
+    let radix = KEYS.len() - 1;
+    let mut stride = 1;
+    while hints.len().saturating_sub(1) / stride >= first.len() {
+        stride *= radix;
+    }
+    for (index, hint) in hints.iter_mut().enumerate() {
+        let mut step = stride;
+        let mut c = first[index / step];
+        hint.label.push(c);
+        while step > 1 {
+            step /= radix;
+            c = KEYS
+                .chars()
+                .filter(|&next| next != c)
+                .nth(index / step % radix)
+                .expect("digit fits reduced alphabet");
+            hint.label.push(c);
+        }
     }
 }
 

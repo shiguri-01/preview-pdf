@@ -676,7 +676,7 @@ pub enum KeyResolution {
 pub enum TimeoutResolution {
     NotDue,
     Cleared,
-    Dispatch(BoundCommand),
+    Dispatch(BoundCommand, ShortcutKey),
 }
 
 pub struct SequenceResolver {
@@ -746,9 +746,12 @@ impl SequenceResolver {
         if Instant::now() < deadline {
             return TimeoutResolution::NotDue;
         }
-        match self.flush_pending(ctx) {
-            Some(cmd) => TimeoutResolution::Dispatch(cmd),
-            None => TimeoutResolution::Cleared,
+        let last = self.pending_keys.last().copied();
+        let matched = self.keymap.match_exact(&self.pending_keys, ctx);
+        self.clear();
+        match (matched.command, last) {
+            (Some(cmd), Some(key)) => TimeoutResolution::Dispatch(cmd, key),
+            _ => TimeoutResolution::Cleared,
         }
     }
 
@@ -828,16 +831,6 @@ impl SequenceResolver {
                 KeyResolution::Unbound(event)
             }
         }
-    }
-
-    fn flush_pending(&mut self, ctx: &KeyContext) -> Option<BoundCommand> {
-        if self.pending_keys.is_empty() {
-            self.clear();
-            return None;
-        }
-        let matched = self.keymap.match_exact(&self.pending_keys, ctx);
-        self.clear();
-        matched.command
     }
 }
 
@@ -1297,7 +1290,7 @@ mod tests {
         );
         assert_eq!(
             resolver.flush_timeout(&normal),
-            super::TimeoutResolution::Dispatch(BoundCommand::NextPage)
+            super::TimeoutResolution::Dispatch(BoundCommand::NextPage, ShortcutKey::char('g'))
         );
         assert!(!resolver.has_pending());
 

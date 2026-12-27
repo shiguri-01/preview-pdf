@@ -11,6 +11,7 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use ratatui::layout::Rect;
 
+#[cfg(any(test, feature = "dev-tools"))]
 use crate::command::Action;
 use crate::config::{AppConfig, GraphicsProtocol};
 use crate::error::{AppError, AppResult};
@@ -459,9 +460,9 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
                          reason: RedrawReason| {
         use crate::viewer::LinkEffect;
         match effects.link {
-            Some(LinkEffect::Show) => {
+            Some(LinkEffect::Show(trigger)) => {
                 let scene = render.current_scene(viewer, area);
-                viewer.show_hints(&scene.slots);
+                viewer.show_hints(&scene.slots, trigger);
             }
             Some(LinkEffect::ReadLabel { page, rect, label }) => {
                 let tx = tx.clone();
@@ -782,10 +783,9 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
                 dirty = true;
                 render.perf.record_redraw(RedrawReason::Timer);
             }
-            TimeoutResolution::Dispatch(cmd) => {
+            TimeoutResolution::Dispatch(cmd, key) => {
                 let mut effects =
-                    viewer.apply(Action::Command(cmd), resolver.keymap(), layout.viewer);
-                resolver.reconcile(&viewer.key_context());
+                    viewer.dispatch_key_command(cmd, Some(key), &mut resolver, layout.viewer);
                 effects.redraw = true;
                 if apply_effects(
                     effects,

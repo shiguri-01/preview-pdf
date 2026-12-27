@@ -10,7 +10,10 @@ use crate::config::AppConfig;
 use crate::error::{AppError, AppResult};
 use crate::hints::{Hint, HintInput, HintSession};
 use crate::history::{JumpHistory, LinkLabel, NavCause};
-use crate::keymap::{KeyContext, KeyResolution, Keymap, SequenceResolver, SurfaceMode};
+use crate::keymap::{
+    KeyContext, KeyResolution, Keymap, SequenceResolver, ShortcutKey, SurfaceMode,
+    normalize_key_event,
+};
 use crate::outline::OutlineCache;
 use crate::palette::{
     InputHistory, PaletteReadView, PaletteSession, PaletteSubmitEffect, PaletteView,
@@ -59,7 +62,7 @@ pub enum Overlay {
 
 #[derive(Debug)]
 pub enum LinkEffect {
-    Show,
+    Show(Option<ShortcutKey>),
     ReadLabel {
         page: PageIndex,
         rect: crate::pdf::PdfRect,
@@ -345,8 +348,12 @@ impl Viewer {
             self.overlay = Overlay::None;
         }
     }
-    pub fn show_hints(&mut self, slots: &crate::render::scene::SlotList) {
-        match HintSession::new(&self.doc, slots) {
+    pub fn show_hints(
+        &mut self,
+        slots: &crate::render::scene::SlotList,
+        trigger: Option<ShortcutKey>,
+    ) {
+        match HintSession::new(&self.doc, slots, trigger) {
             Ok(hints) => self.overlay = Overlay::Links(hints),
             Err(message) => {
                 self.set_notice(NoticeKind::CommandFeedback, NoticeLevel::Warning, message)
@@ -376,6 +383,21 @@ impl Viewer {
         }
     }
 
+    pub fn dispatch_key_command(
+        &mut self,
+        cmd: BoundCommand,
+        trigger: Option<ShortcutKey>,
+        resolver: &mut SequenceResolver,
+        viewer_area: Rect,
+    ) -> ViewerEffects {
+        let mut effects = self.apply(Action::Command(cmd), resolver.keymap(), viewer_area);
+        if let Some(LinkEffect::Show(key)) = &mut effects.link {
+            *key = trigger;
+        }
+        resolver.reconcile(&self.key_context());
+        effects
+    }
+
     pub fn handle_key_event(
         &mut self,
         key: KeyEvent,
@@ -386,10 +408,7 @@ impl Viewer {
         let had_pending = resolver.has_pending();
         let mut effects = match resolver.handle_key(key, &ctx) {
             KeyResolution::Dispatch(cmd) => {
-                let effects = self.apply(Action::Command(cmd), resolver.keymap(), viewer_area);
-                let next_ctx = self.key_context();
-                resolver.reconcile(&next_ctx);
-                effects
+                self.dispatch_key_command(cmd, normalize_key_event(key), resolver, viewer_area)
             }
             KeyResolution::Pending | KeyResolution::Cleared => ViewerEffects::REDRAW,
             KeyResolution::Unbound(raw_key) => self.handle_unbound_key(raw_key, resolver.keymap()),
@@ -831,7 +850,7 @@ impl Viewer {
                 self.overlay = Overlay::None;
                 Ok((
                     ViewerEffects {
-                        link: Some(LinkEffect::Show),
+                        link: Some(LinkEffect::Show(None)),
                         ..ViewerEffects::REDRAW
                     },
                     None,

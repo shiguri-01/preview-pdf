@@ -1200,11 +1200,11 @@ async fn multi_key_hints_take_input_independently_of_normal_shortcuts() {
         pdf.open_backend(),
         HeadlessConfig::default(),
         vec![
-            HeadlessStep::keys("fa").expect("narrow hints"),
+            HeadlessStep::keys("ffaaa").expect("hold the opening key and first hint character"),
             HeadlessStep::snapshot("partial"),
             HeadlessStep::keys("<esc>").expect("cancel partial input"),
             HeadlessStep::snapshot("cancelled"),
-            HeadlessStep::keys("fag").expect("choose hint ag"),
+            HeadlessStep::keys("faag").expect("choose hint ag"),
         ],
     )
     .await;
@@ -1225,12 +1225,35 @@ async fn link_hints_wait_for_a_distinct_key_press() {
         vec![
             HeadlessStep::keys("f").expect("show links"),
             HeadlessStep::Key(repeat),
+            HeadlessStep::keys("f").expect("held key reported as a press"),
             HeadlessStep::snapshot("awaiting-selection"),
             HeadlessStep::keys("a").expect("choose first link"),
         ],
     )
     .await;
     assert_eq!(snapshot(&report, "awaiting-selection").mode, Mode::Links);
+    assert_eq!(report.final_frame.current_page, 1);
+}
+
+#[tokio::test]
+async fn link_hints_use_the_last_key_of_the_invoking_binding() {
+    let mut partial = PartialConfig::default();
+    partial
+        .keymap_patches
+        .push(parse_keymap_patch("normal", "za", Some("links")).expect("bind za"));
+    let report = run_headless(
+        linked_document(),
+        partial.resolve().expect("config"),
+        HeadlessConfig::default(),
+        vec![
+            HeadlessStep::keys("zaaa").expect("hold final key"),
+            HeadlessStep::snapshot("waiting"),
+            HeadlessStep::keys("s").expect("follow first link"),
+        ],
+    )
+    .await
+    .expect("run scenario");
+    assert_eq!(snapshot(&report, "waiting").mode, Mode::Links);
     assert_eq!(report.final_frame.current_page, 1);
 }
 
@@ -1248,6 +1271,7 @@ async fn link_hints_accept_selection_after_an_ambiguous_binding_times_out() {
         HeadlessConfig::default(),
         vec![
             HeadlessStep::keys("f").expect("show links"),
+            HeadlessStep::keys("f").expect("hold the key after timeout"),
             HeadlessStep::keys("a").expect("choose first link"),
         ],
     )

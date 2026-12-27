@@ -1192,6 +1192,7 @@ async fn following_a_link_hint_records_the_link_text_and_destination_in_history(
             HeadlessStep::keys("<c-o>").expect("return to source"),
             HeadlessStep::snapshot("source"),
             HeadlessStep::keys("<c-i>:history<enter>").expect("show history after going forward"),
+            HeadlessStep::keys("@").expect("filter history by link prefix"),
             HeadlessStep::snapshot("link-history"),
             HeadlessStep::keys("<esc>").expect("close history"),
             HeadlessStep::keys("f").expect("show hints"),
@@ -1209,7 +1210,7 @@ async fn following_a_link_hint_records_the_link_text_and_destination_in_history(
     assert!(
         history.screen.lines().any(|line| {
             let row = line.split_whitespace().collect::<Vec<_>>().join(" ");
-            row.contains("→ Figure 2.1 p.2")
+            row.contains("@Figure 2.1 p.2")
         }),
         "expected only the linked phrase and destination in history:\n{}",
         history.screen

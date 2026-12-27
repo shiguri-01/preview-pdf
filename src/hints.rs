@@ -28,44 +28,36 @@ impl Hint {
             return String::new();
         };
         let r = self.annotation;
-        let mut glyphs = page
-            .glyphs
-            .into_iter()
-            .filter_map(|g| {
-                let b = g.bbox?;
-                let x = (b.x0 + b.x1) * 0.5;
-                let y = (b.y0 + b.y1) * 0.5;
-                ((r.x0..=r.x1).contains(&x) && (r.y0..=r.y1).contains(&y) && !g.ch.is_control())
-                    .then_some((b, g.ch))
-            })
-            .collect::<Vec<_>>();
-        // A single-line TOC entry may store its title, leaders and page number out of order.
-        let single_line = glyphs.iter().any(|(b, _)| b.height() > r.height() * 0.5);
-        if single_line {
-            glyphs.sort_by(|a, b| a.0.x0.total_cmp(&b.0.x0));
+        let mut selected = Vec::new();
+        let mut space = false;
+        for glyph in page.glyphs {
+            if glyph.ch.is_whitespace() {
+                space = true;
+                continue;
+            }
+            let Some(b) = glyph.bbox else { continue };
+            let x = (b.x0 + b.x1) * 0.5;
+            let y = (b.y0 + b.y1) * 0.5;
+            if !(r.x0..=r.x1).contains(&x) || !(r.y0..=r.y1).contains(&y) || glyph.ch.is_control() {
+                continue;
+            }
+            selected.push((b, glyph.ch, space));
+            space = false;
+        }
+        // PDF content streams can draw fragments of a line in any order.
+        if selected
+            .iter()
+            .any(|(b, _, _)| b.height() > r.height() * 0.5)
+        {
+            selected.sort_by(|a, b| a.0.x0.total_cmp(&b.0.x0));
         }
         let mut text = String::new();
-        let mut right = None;
-        let space_width = glyphs
-            .iter()
-            .map(|(b, _)| b.height())
-            .fold(0.0_f32, f32::max)
-            * 0.32;
-        for (b, ch) in glyphs {
-            if right.is_some_and(|x| b.x0 - x > space_width) && !text.ends_with(' ') {
+        for (_, ch, space) in selected {
+            if space && !text.is_empty() {
                 text.push(' ');
             }
-            right = Some(b.x1);
             text.push(ch);
         }
-        if let Some((title, tail)) = text.split_once("...")
-            && tail
-                .chars()
-                .all(|ch| ch == '.' || ch.is_whitespace() || ch.is_ascii_digit())
-        {
-            text = title.trim_end().to_string();
-        }
-        text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         text
     }
 }

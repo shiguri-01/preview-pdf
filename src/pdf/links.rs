@@ -3,13 +3,17 @@ use hayro::hayro_syntax::{
     Pdf,
     object::{
         Array, Dict, Name,
-        dict::keys::{A, S},
+        dict::keys::{A, ANNOTS, F, RECT, S, SUBTYPE, URI},
     },
 };
+
+const HIDDEN: i32 = 1 << 1;
+const NO_VIEW: i32 = 1 << 5;
+
 pub(super) fn links(pdf: &Pdf, page: usize) -> Vec<super::Link> {
     use super::{Link, LinkTarget, PdfRect};
     use hayro::hayro_interpret::util::TransformExt;
-    use hayro::hayro_syntax::object::dict::keys::{ANNOTS, RECT, SUBTYPE, URI};
+
     let Some(page) = pdf.pages().get(page) else {
         return vec![];
     };
@@ -26,6 +30,10 @@ pub(super) fn links(pdf: &Pdf, page: usize) -> Vec<super::Link> {
         .iter::<Dict<'_>>()
         .filter_map(|item| {
             if item.get::<Name<'_>>(SUBTYPE)?.as_str() != "Link" {
+                return None;
+            }
+            let flags = item.get::<i32>(F).unwrap_or_default();
+            if flags & (HIDDEN | NO_VIEW) != 0 {
                 return None;
             }
             let bounds = item.get::<Array<'_>>(RECT)?;

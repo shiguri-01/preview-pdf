@@ -1159,6 +1159,29 @@ async fn unzoomed_viewport_fills_vertical_bounds_and_zoom_out_shrinks_image() {
     );
 }
 
+#[tokio::test]
+async fn link_hints_only_include_annotations_visible_on_screen() {
+    let bytes = crate::pdf::test_support::build_pdf_from_objects(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 320 400] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /Annots [5 0 R 6 0 R 7 0 R] >>".into(),
+        "<< /Type /Page /Parent 2 0 R >>".into(),
+        "<< /Subtype /Link /F 2 /Rect [20 300 80 320] /Dest [3 0 R /Fit] >>".into(),
+        "<< /Subtype /Link /F 36 /Rect [20 200 80 220] /A << /S /URI /URI (https://example.org) >> >>".into(),
+        "<< /Subtype /Link /F 4 /Rect [20 100 80 120] /Dest [4 0 R /Fit] >>".into(),
+    ]);
+    let pdf = TempPdf(write_temp_pdf("visible-links", &bytes));
+    let doc = pdf.open_backend();
+    assert_eq!(doc.links(0).len(), 1);
+    let report = run_scenario(
+        doc,
+        HeadlessConfig::default(),
+        vec![HeadlessStep::keys("fa").expect("follow the first visible link")],
+    )
+    .await;
+    assert_eq!(report.final_frame.current_page, 1);
+}
+
 fn linked_document() -> Arc<PdfDocument> {
     let stream = "BT /F1 24 Tf 64 326 Td (Examples) Tj /F1 16 Tf -42 -56 Td (See Figure 2.1 for details.) Tj 42 -40 Td (Project website) Tj ET";
     let objects = [

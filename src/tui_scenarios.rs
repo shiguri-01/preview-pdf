@@ -1178,6 +1178,44 @@ fn linked_document() -> Arc<PdfDocument> {
 }
 
 #[tokio::test]
+async fn multi_key_hints_take_input_independently_of_normal_shortcuts() {
+    let links = (0..27)
+        .map(|i| {
+            let y = 750 - 26 * i;
+            format!(
+                "<< /Subtype /Link /Rect [50 {y} 100 {}] /Dest [4 0 R /Fit] >>",
+                y + 16
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let bytes = crate::pdf::test_support::build_pdf_from_objects(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 400 800] >>".into(),
+        format!("<< /Type /Page /Parent 2 0 R /Annots [{links}] >>"),
+        "<< /Type /Page /Parent 2 0 R >>".into(),
+    ]);
+    let pdf = TempPdf(write_temp_pdf("many-links", &bytes));
+    let report = run_scenario(
+        pdf.open_backend(),
+        HeadlessConfig::default(),
+        vec![
+            HeadlessStep::keys("fa").expect("narrow hints"),
+            HeadlessStep::snapshot("partial"),
+            HeadlessStep::keys("<esc>").expect("cancel partial input"),
+            HeadlessStep::snapshot("cancelled"),
+            HeadlessStep::keys("fag").expect("choose hint ag"),
+        ],
+    )
+    .await;
+    assert_eq!(snapshot(&report, "partial").mode, Mode::Links);
+    assert_eq!(snapshot(&report, "cancelled").mode, Mode::Normal);
+    assert_eq!(snapshot(&report, "cancelled").current_page, 0);
+    assert_eq!(report.final_frame.current_page, 1);
+    assert_eq!(report.final_frame.mode, Mode::Normal);
+}
+
+#[tokio::test]
 async fn link_hints_wait_for_a_distinct_key_press() {
     let mut repeat = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE);
     repeat.kind = crossterm::event::KeyEventKind::Repeat;

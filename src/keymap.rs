@@ -666,8 +666,6 @@ struct ExactMatch {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum KeyResolution {
-    Hint(Option<char>),
-    Ignored,
     Dispatch(BoundCommand),
     Pending,
     Cleared,
@@ -756,15 +754,6 @@ impl SequenceResolver {
 
     pub fn handle_key(&mut self, event: KeyEvent, ctx: &KeyContext) -> KeyResolution {
         self.reconcile(ctx);
-        if ctx.surface == SurfaceMode::Links {
-            if event.kind != crossterm::event::KeyEventKind::Press {
-                return KeyResolution::Ignored;
-            }
-            return KeyResolution::Hint(match event.code {
-                KeyCode::Char(c) if event.modifiers.is_empty() => Some(c),
-                _ => None,
-            });
-        }
         let Some(key) = normalize_key_event(event) else {
             return KeyResolution::Unbound(event);
         };

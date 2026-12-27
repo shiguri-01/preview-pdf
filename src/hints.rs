@@ -2,11 +2,12 @@ use crate::pdf::{LinkTarget, PdfDocument, PdfRect};
 use crate::render::highlight::{HighlightSpan, HighlightStyle, PageHighlight};
 use crate::render::scene::{CropRect, PageSlotSpec, SlotList};
 use crate::viewport::PageIndex;
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use std::sync::Arc;
 
 #[derive(Debug)]
 pub struct Hint {
-    pub label: String,
+    label: String,
     pub target: LinkTarget,
     pub page: PageIndex,
     pub annotation: PdfRect,
@@ -38,59 +39,100 @@ fn visible(slot: &PageSlotSpec) -> (PdfRect, f32, f32) {
         sy,
     )
 }
-pub fn collect(doc: &PdfDocument, slots: &SlotList) -> Result<Vec<Hint>, &'static str> {
-    let mut hints = vec![];
-    for slot in slots.as_slice().into_iter().flatten() {
-        let (v, _, _) = visible(slot);
-        let mut links = doc.links(slot.page.get());
-        links.sort_by(|a, b| {
-            a.rect
-                .y0
-                .total_cmp(&b.rect.y0)
-                .then(a.rect.x0.total_cmp(&b.rect.x0))
-        });
-        for link in links {
-            let r = link.rect;
-            let rect = PdfRect {
-                x0: r.x0.max(v.x0),
-                y0: r.y0.max(v.y0),
-                x1: r.x1.min(v.x1),
-                y1: r.y1.min(v.y1),
-            };
-            if rect.width() > 0. && rect.height() > 0. {
-                hints.push(Hint {
-                    page: slot.page,
-                    annotation: link.rect,
-                    badge: rect,
-                    rect,
-                    target: link.target,
-                    label: String::new(),
-                });
+pub struct HintSession {
+    hints: Vec<Hint>,
+}
+
+pub enum HintInput {
+    Ignored,
+    Narrowed,
+    Cancelled,
+    Selected(Hint),
+}
+
+impl HintSession {
+    pub fn new(doc: &PdfDocument, slots: &SlotList) -> Result<Self, &'static str> {
+        let mut hints = vec![];
+        for slot in slots.as_slice().into_iter().flatten() {
+            let (v, _, _) = visible(slot);
+            let mut links = doc.links(slot.page.get());
+            links.sort_by(|a, b| {
+                a.rect
+                    .y0
+                    .total_cmp(&b.rect.y0)
+                    .then(a.rect.x0.total_cmp(&b.rect.x0))
+            });
+            for link in links {
+                let r = link.rect;
+                let rect = PdfRect {
+                    x0: r.x0.max(v.x0),
+                    y0: r.y0.max(v.y0),
+                    x1: r.x1.min(v.x1),
+                    y1: r.y1.min(v.y1),
+                };
+                if rect.width() > 0. && rect.height() > 0. {
+                    hints.push(Hint {
+                        page: slot.page,
+                        annotation: link.rect,
+                        badge: rect,
+                        rect,
+                        target: link.target,
+                        label: String::new(),
+                    });
+                }
             }
         }
+        let keys = b"asdfghjklqwertyuiopzxcvbnm";
+        let digits = hints
+            .len()
+            .saturating_sub(1)
+            .checked_ilog(keys.len())
+            .unwrap_or(0)
+            + 1;
+        for (mut i, hint) in hints.iter_mut().enumerate() {
+            for _ in 0..digits {
+                hint.label.insert(0, keys[i % keys.len()] as char);
+                i /= keys.len();
+            }
+        }
+        for slot in slots.as_slice().into_iter().flatten() {
+            if !place_labels(slot, &mut hints) {
+                return Err("zoom in to show link hints");
+            }
+        }
+        if hints.is_empty() {
+            return Err("no visible links");
+        }
+        Ok(Self { hints })
     }
-    let keys = b"asdfghjklqwertyuiopzxcvbnm";
-    let digits = hints
-        .len()
-        .saturating_sub(1)
-        .checked_ilog(keys.len())
-        .unwrap_or(0)
-        + 1;
-    for (mut i, hint) in hints.iter_mut().enumerate() {
-        for _ in 0..digits {
-            hint.label.insert(0, keys[i % keys.len()] as char);
-            i /= keys.len();
+
+    pub fn handle_key(&mut self, key: KeyEvent) -> HintInput {
+        if key.kind != KeyEventKind::Press {
+            return HintInput::Ignored;
+        }
+        let KeyCode::Char(c) = key.code else {
+            return HintInput::Cancelled;
+        };
+        if !key.modifiers.is_empty() {
+            return HintInput::Cancelled;
+        }
+        self.hints.retain_mut(|hint| {
+            if !hint.label.starts_with(c) {
+                return false;
+            }
+            hint.label.remove(0);
+            true
+        });
+        // Equal-length labels make a complete match unambiguous.
+        match self.hints.first() {
+            None => HintInput::Cancelled,
+            Some(first) if first.label.is_empty() => HintInput::Selected(self.hints.swap_remove(0)),
+            Some(_) => HintInput::Narrowed,
         }
     }
-    for slot in slots.as_slice().into_iter().flatten() {
-        if !place_labels(slot, &mut hints) {
-            return Err("zoom in to show link hints");
-        }
+    pub fn paint(&self, slot: &mut PageSlotSpec) {
+        paint(slot, &self.hints);
     }
-    if hints.is_empty() {
-        return Err("no visible links");
-    }
-    Ok(hints)
 }
 
 // Keep the natural anchor whenever possible. Search nearby columns first
@@ -168,7 +210,7 @@ fn label_position(
     best.map(|(_, x, y)| (x, y))
 }
 
-pub fn paint(slot: &mut PageSlotSpec, hints: &[Hint]) {
+fn paint(slot: &mut PageSlotSpec, hints: &[Hint]) {
     let (_, sx, _) = visible(slot);
     let mut spans = slot
         .highlights

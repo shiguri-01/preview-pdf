@@ -8,6 +8,7 @@ use crate::command::{
 };
 use crate::config::AppConfig;
 use crate::error::{AppError, AppResult};
+use crate::hints::{Hint, HintInput, HintSession};
 use crate::history::{JumpHistory, LinkLabel, NavCause};
 use crate::keymap::{KeyContext, KeyResolution, Keymap, SequenceResolver, SurfaceMode};
 use crate::outline::OutlineCache;
@@ -50,7 +51,7 @@ pub struct Notice {
 }
 
 pub enum Overlay {
-    Links(Vec<crate::hints::Hint>),
+    Links(HintSession),
     None,
     Help { scroll: usize },
     Palette(Box<PaletteSession>),
@@ -345,7 +346,7 @@ impl Viewer {
         }
     }
     pub fn show_hints(&mut self, slots: &crate::render::scene::SlotList) {
-        match crate::hints::collect(&self.doc, slots) {
+        match HintSession::new(&self.doc, slots) {
             Ok(hints) => self.overlay = Overlay::Links(hints),
             Err(message) => {
                 self.set_notice(NoticeKind::CommandFeedback, NoticeLevel::Warning, message)
@@ -353,26 +354,8 @@ impl Viewer {
         }
     }
 
-    fn select_hint(&mut self, key: Option<char>) -> ViewerEffects {
-        let Overlay::Links(hints) = &mut self.overlay else {
-            return ViewerEffects::NONE;
-        };
-        hints.retain_mut(|hint| {
-            if key.is_some_and(|c| hint.label.starts_with(c)) {
-                hint.label.remove(0);
-                true
-            } else {
-                false
-            }
-        });
-        if hints.first().is_some_and(|h| !h.label.is_empty()) {
-            return ViewerEffects::REDRAW;
-        }
-        let selected = hints.pop();
+    fn follow_hint(&mut self, hint: Hint) -> ViewerEffects {
         self.overlay = Overlay::None;
-        let Some(hint) = selected else {
-            return ViewerEffects::REDRAW;
-        };
         let link = match hint.target {
             crate::pdf::LinkTarget::Page(page) => {
                 let text = LinkLabel::default();
@@ -401,27 +384,42 @@ impl Viewer {
     ) -> ViewerEffects {
         let ctx = self.key_context();
         let had_pending = resolver.has_pending();
-        match resolver.handle_key(key, &ctx) {
-            KeyResolution::Ignored => ViewerEffects::NONE,
-            KeyResolution::Hint(key) => self.select_hint(key),
+        let mut effects = match resolver.handle_key(key, &ctx) {
             KeyResolution::Dispatch(cmd) => {
-                let mut effects = self.apply(Action::Command(cmd), resolver.keymap(), viewer_area);
+                let effects = self.apply(Action::Command(cmd), resolver.keymap(), viewer_area);
                 let next_ctx = self.key_context();
                 resolver.reconcile(&next_ctx);
-                effects.redraw |= had_pending;
                 effects
             }
             KeyResolution::Pending | KeyResolution::Cleared => ViewerEffects::REDRAW,
-            KeyResolution::Unbound(raw_key) => {
+            KeyResolution::Unbound(raw_key) => self.handle_unbound_key(raw_key, resolver.keymap()),
+        };
+        effects.redraw |= had_pending;
+        effects
+    }
+
+    fn handle_unbound_key(&mut self, raw_key: KeyEvent, keymap: &Keymap) -> ViewerEffects {
+        match &mut self.overlay {
+            Overlay::None | Overlay::Help { .. } => ViewerEffects::NONE,
+            Overlay::Links(session) => match session.handle_key(raw_key) {
+                HintInput::Ignored => ViewerEffects::NONE,
+                HintInput::Narrowed => ViewerEffects::REDRAW,
+                HintInput::Cancelled => {
+                    self.cancel_hints();
+                    ViewerEffects::REDRAW
+                }
+                HintInput::Selected(hint) => self.follow_hint(hint),
+            },
+            Overlay::Palette(_) => {
                 let changed = self
-                    .with_palette_mut(resolver.keymap(), |session, read_view| {
+                    .with_palette_mut(keymap, |session, read_view| {
                         session.handle_text_key(raw_key, read_view)
                     })
                     .unwrap_or(false);
                 if changed {
                     self.clear_notice();
                 }
-                ViewerEffects::redraw_if(changed || had_pending)
+                ViewerEffects::redraw_if(changed)
             }
         }
     }

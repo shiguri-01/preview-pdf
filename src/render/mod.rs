@@ -279,7 +279,7 @@ impl RenderEngine {
         let mut scene = self.current_scene(viewer, viewer_area);
         if let crate::viewer::Overlay::Links(hints) = &viewer.overlay {
             for slot in scene.slots.iter_mut() {
-                crate::hints::paint(slot, hints);
+                hints.paint(slot);
             }
         }
         let mut all_ready = true;

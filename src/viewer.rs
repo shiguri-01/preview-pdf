@@ -8,7 +8,7 @@ use crate::command::{
 };
 use crate::config::AppConfig;
 use crate::error::{AppError, AppResult};
-use crate::history::{JumpHistory, NavCause};
+use crate::history::{JumpHistory, LinkLabel, NavCause};
 use crate::keymap::{KeyContext, KeyResolution, Keymap, SequenceResolver, SurfaceMode};
 use crate::outline::OutlineCache;
 use crate::palette::{
@@ -21,6 +21,7 @@ use crate::viewport::{PageIndex, PanOffset, ViewportState, next_zoom_step, prev_
 #[cfg(any(test, feature = "dev-tools"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
+    Links,
     Normal,
     Palette,
     Help,
@@ -49,13 +50,25 @@ pub struct Notice {
 }
 
 pub enum Overlay {
+    Links(Vec<crate::hints::Hint>),
     None,
     Help { scroll: usize },
     Palette(Box<PaletteSession>),
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug)]
+pub enum LinkEffect {
+    Show,
+    ReadLabel {
+        page: PageIndex,
+        rect: crate::pdf::PdfRect,
+        label: LinkLabel,
+    },
+    Open(String),
+}
+#[derive(Debug, Default)]
 pub struct ViewerEffects {
+    pub link: Option<LinkEffect>,
     pub redraw: bool,
     pub reload_document: bool,
     pub quit: bool,
@@ -63,21 +76,25 @@ pub struct ViewerEffects {
 
 impl ViewerEffects {
     pub const NONE: Self = Self {
+        link: None,
         redraw: false,
         reload_document: false,
         quit: false,
     };
     pub const REDRAW: Self = Self {
+        link: None,
         redraw: true,
         reload_document: false,
         quit: false,
     };
     pub const RELOAD: Self = Self {
+        link: None,
         redraw: false,
         reload_document: true,
         quit: false,
     };
     pub const QUIT: Self = Self {
+        link: None,
         redraw: false,
         reload_document: false,
         quit: true,
@@ -91,6 +108,9 @@ impl ViewerEffects {
         self.redraw |= other.redraw;
         self.reload_document |= other.reload_document;
         self.quit |= other.quit;
+        if other.link.is_some() {
+            self.link = other.link;
+        }
     }
 }
 
@@ -101,7 +121,7 @@ pub struct Viewer {
     search: Search,
     search_prewarmed_epoch: Option<DocEpoch>,
     pub history: JumpHistory,
-    pub hints: crate::hints::Hints,
+    pub pending_labels: usize,
     pub outline: OutlineCache,
     pub notice: Option<Notice>,
     pub input_history: InputHistory,
@@ -127,7 +147,7 @@ impl Viewer {
             search,
             search_prewarmed_epoch: None,
             history: JumpHistory::default(),
-            hints: Default::default(),
+            pending_labels: 0,
             outline: OutlineCache::default(),
             notice: None,
             input_history: InputHistory::default(),
@@ -151,6 +171,7 @@ impl Viewer {
     #[cfg(any(test, feature = "dev-tools"))]
     pub fn mode(&self) -> Mode {
         match &self.overlay {
+            Overlay::Links(_) => Mode::Links,
             Overlay::None => Mode::Normal,
             Overlay::Help { .. } => Mode::Help,
             Overlay::Palette(_) => Mode::Palette,
@@ -164,6 +185,7 @@ impl Viewer {
 
     pub fn key_context(&self) -> KeyContext {
         let (surface, palette_input_empty) = match &self.overlay {
+            Overlay::Links(_) => (SurfaceMode::Links, true),
             Overlay::None => (SurfaceMode::Normal, true),
             Overlay::Help { .. } => (SurfaceMode::Help, true),
             Overlay::Palette(session) => {
@@ -317,69 +339,71 @@ impl Viewer {
         .unwrap_or(false)
     }
 
-    pub fn show_hints(&mut self, slots: &crate::render::scene::SlotList) {
-        let hints = crate::hints::collect(&self.doc, slots);
-        if hints.is_empty() {
-            self.hints = Default::default();
-            self.set_notice(
-                NoticeKind::CommandFeedback,
-                NoticeLevel::Warning,
-                "no visible links",
-            );
-        } else {
-            self.hints = crate::hints::Hints::Active(hints);
+    pub fn cancel_hints(&mut self) {
+        if matches!(self.overlay, Overlay::Links(_)) {
+            self.overlay = Overlay::None;
         }
     }
+    pub fn show_hints(&mut self, slots: &crate::render::scene::SlotList) {
+        match crate::hints::collect(&self.doc, slots) {
+            Ok(hints) => self.overlay = Overlay::Links(hints),
+            Err(message) => {
+                self.set_notice(NoticeKind::CommandFeedback, NoticeLevel::Warning, message)
+            }
+        }
+    }
+
+    fn select_hint(&mut self, key: Option<char>) -> ViewerEffects {
+        let Overlay::Links(hints) = &mut self.overlay else {
+            return ViewerEffects::NONE;
+        };
+        hints.retain_mut(|hint| {
+            if key.is_some_and(|c| hint.label.starts_with(c)) {
+                hint.label.remove(0);
+                true
+            } else {
+                false
+            }
+        });
+        if hints.first().is_some_and(|h| !h.label.is_empty()) {
+            return ViewerEffects::REDRAW;
+        }
+        let selected = hints.pop();
+        self.overlay = Overlay::None;
+        let Some(hint) = selected else {
+            return ViewerEffects::REDRAW;
+        };
+        let link = match hint.target {
+            crate::pdf::LinkTarget::Page(page) => {
+                let text = LinkLabel::default();
+                if !self.navigate_to(PageIndex(page), NavCause::Link { text: text.clone() }) {
+                    return ViewerEffects::REDRAW;
+                }
+                LinkEffect::ReadLabel {
+                    page: hint.page,
+                    rect: hint.annotation,
+                    label: text,
+                }
+            }
+            crate::pdf::LinkTarget::Url(url) => LinkEffect::Open(url),
+        };
+        ViewerEffects {
+            link: Some(link),
+            ..ViewerEffects::REDRAW
+        }
+    }
+
     pub fn handle_key_event(
         &mut self,
         key: KeyEvent,
         resolver: &mut SequenceResolver,
         viewer_area: Rect,
     ) -> ViewerEffects {
-        if let crate::hints::Hints::Active(mut hints) = std::mem::take(&mut self.hints) {
-            use crossterm::event::KeyCode;
-            if let KeyCode::Char(c) = key.code
-                && key.modifiers.is_empty()
-            {
-                hints.retain_mut(|hint| {
-                    if hint.label.starts_with(c) {
-                        hint.label.remove(0);
-                        true
-                    } else {
-                        false
-                    }
-                });
-                if let Some(first) = hints.first() {
-                    if first.label.is_empty() {
-                        match &first.target {
-                            crate::pdf::LinkTarget::Page(page) => {
-                                self.navigate_to(
-                                    PageIndex(*page),
-                                    NavCause::Link {
-                                        text: first.link_text(&self.doc),
-                                    },
-                                );
-                            }
-                            crate::pdf::LinkTarget::Url(url) => {
-                                if open::that_detached(url).is_err() {
-                                    self.set_notice(
-                                        NoticeKind::CommandFeedback,
-                                        NoticeLevel::Warning,
-                                        "cannot open URL",
-                                    );
-                                }
-                            }
-                        }
-                    } else {
-                        self.hints = crate::hints::Hints::Active(hints);
-                    }
-                }
-            }
-            return ViewerEffects::REDRAW;
-        }
         let ctx = self.key_context();
         let had_pending = resolver.has_pending();
         match resolver.handle_key(key, &ctx) {
+            KeyResolution::Ignored => ViewerEffects::NONE,
+            KeyResolution::Hint(key) => self.select_hint(key),
             KeyResolution::Dispatch(cmd) => {
                 let mut effects = self.apply(Action::Command(cmd), resolver.keymap(), viewer_area);
                 let next_ctx = self.key_context();
@@ -445,7 +469,7 @@ impl Viewer {
     pub fn on_document_reloaded(&mut self, new_doc: Arc<PdfDocument>, keymap: &Keymap) {
         let old_epoch = self.doc.epoch();
         let old_page_count = self.doc.page_count();
-        self.hints = Default::default();
+        self.cancel_hints();
         self.doc = Arc::clone(&new_doc);
         self.viewport
             .reconcile_page_count(old_page_count, self.doc.page_count());
@@ -806,8 +830,14 @@ impl Viewer {
             }
             BoundCommand::LinkHints => {
                 self.clear_notice();
-                self.hints = crate::hints::Hints::Requested;
-                Ok((ViewerEffects::REDRAW, None))
+                self.overlay = Overlay::None;
+                Ok((
+                    ViewerEffects {
+                        link: Some(LinkEffect::Show),
+                        ..ViewerEffects::REDRAW
+                    },
+                    None,
+                ))
             }
             BoundCommand::OpenOutline => {
                 self.open_palette(PaletteKind::Outline, PaletteOpenOptions::default(), keymap)?;

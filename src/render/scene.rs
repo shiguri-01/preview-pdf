@@ -3,7 +3,8 @@ use std::sync::Arc;
 use ratatui::layout::Rect;
 
 use crate::pdf::{DocEpoch, PdfDocument};
-use crate::search::{PageHighlight, SearchState};
+use crate::render::highlight::PageHighlight;
+use crate::search::SearchState;
 use crate::terminal::HorizontalAlign;
 use crate::viewport::{
     DEFAULT_PAGE_SIZE_PT, LayoutMode, PageIndex, PanOffset, QuantizedScale, SPREAD_GAP_CELLS,

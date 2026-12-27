@@ -2,6 +2,8 @@ use std::collections::VecDeque;
 
 use crate::viewport::PageIndex;
 
+pub type LinkLabel = std::sync::Arc<std::sync::OnceLock<String>>;
+
 const HISTORY_CAPACITY: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -10,7 +12,7 @@ pub enum NavCause {
     FirstPage,
     LastPage,
     GotoPage,
-    Link { text: String },
+    Link { text: LinkLabel },
     Search { query: String },
     Outline { title: String },
     HistoryMove,
@@ -28,7 +30,7 @@ pub enum HistoryLabel {
 impl HistoryLabel {
     fn from_cause(cause: &NavCause) -> Self {
         match cause {
-            NavCause::Link { text } => Self::Link(text.clone()),
+            NavCause::Link { text } => Self::Link(text.get().cloned().unwrap_or_default()),
             NavCause::FirstPage => Self::Goto("first-page"),
             NavCause::LastPage => Self::Goto("last-page"),
             NavCause::Search { query } if !query.is_empty() => Self::Search(query.clone()),

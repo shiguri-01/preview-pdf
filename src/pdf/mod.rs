@@ -1,5 +1,7 @@
+mod destination;
 mod document;
 mod encoding;
+mod links;
 mod outline;
 #[cfg(test)]
 pub(crate) mod test_support;

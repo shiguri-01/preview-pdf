@@ -1159,8 +1159,7 @@ async fn unzoomed_viewport_fills_vertical_bounds_and_zoom_out_shrinks_image() {
     );
 }
 
-#[tokio::test]
-async fn following_a_link_hint_records_the_link_text_and_destination_in_history() {
+fn linked_document() -> Arc<PdfDocument> {
     let stream = "BT /F1 24 Tf 64 326 Td (Examples) Tj /F1 16 Tf -42 -56 Td (See Figure 2.1 for details.) Tj 42 -40 Td (Project website) Tj ET";
     let objects = [
         "<< /Type /Catalog /Pages 2 0 R >>".into(),
@@ -1175,7 +1174,53 @@ async fn following_a_link_hint_records_the_link_text_and_destination_in_history(
     let bytes = crate::pdf::test_support::build_pdf_from_objects(&objects);
 
     let pdf = TempPdf(write_temp_pdf("links", &bytes));
-    let doc = pdf.open_backend();
+    pdf.open_backend()
+}
+
+#[tokio::test]
+async fn link_hints_wait_for_a_distinct_key_press() {
+    let mut repeat = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE);
+    repeat.kind = crossterm::event::KeyEventKind::Repeat;
+    let report = run_scenario(
+        linked_document(),
+        HeadlessConfig::default(),
+        vec![
+            HeadlessStep::keys("f").expect("show links"),
+            HeadlessStep::Key(repeat),
+            HeadlessStep::snapshot("awaiting-selection"),
+            HeadlessStep::keys("a").expect("choose first link"),
+        ],
+    )
+    .await;
+    assert_eq!(snapshot(&report, "awaiting-selection").mode, Mode::Links);
+    assert_eq!(report.final_frame.current_page, 1);
+}
+
+#[tokio::test]
+async fn link_hints_accept_selection_after_an_ambiguous_binding_times_out() {
+    let mut partial = PartialConfig::default();
+    partial
+        .keymap_patches
+        .push(parse_keymap_patch("normal", "ff", Some("first-page")).expect("bind ff"));
+    let mut config = partial.resolve().expect("resolve bindings");
+    config.sequence_timeout = Duration::ZERO;
+    let report = run_headless(
+        linked_document(),
+        config,
+        HeadlessConfig::default(),
+        vec![
+            HeadlessStep::keys("f").expect("show links"),
+            HeadlessStep::keys("a").expect("choose first link"),
+        ],
+    )
+    .await
+    .expect("run scenario");
+    assert_eq!(report.final_frame.current_page, 1);
+}
+
+#[tokio::test]
+async fn following_a_link_hint_records_the_link_text_and_destination_in_history() {
+    let doc = linked_document();
     assert!(
         matches!(&doc.links(0)[1].target,crate::pdf::LinkTarget::Url(url) if url.starts_with("https://"))
     );
@@ -1200,7 +1245,8 @@ async fn following_a_link_hint_records_the_link_text_and_destination_in_history(
         ],
     )
     .await;
-    assert!(snapshot(&report, "hints").viewer_has_image);
+    assert_eq!(snapshot(&report, "hints").mode, Mode::Links);
+    assert_eq!(snapshot(&report, "cancel").mode, Mode::Normal);
     assert_eq!(snapshot(&report, "cancel").current_page, 0);
     assert_eq!(snapshot(&report, "jump").current_page, 1);
     assert_eq!(snapshot(&report, "source").current_page, 0);

@@ -17,7 +17,9 @@ use crate::error::{AppError, AppResult};
 #[cfg(any(test, feature = "dev-tools"))]
 use crate::keymap::parse_key_sequence;
 use crate::keymap::{SequenceResolver, TimeoutResolution};
-use crate::metrics::{PerfStats, RedrawReason};
+#[cfg(any(test, feature = "dev-tools"))]
+use crate::metrics::PerfStats;
+use crate::metrics::RedrawReason;
 use crate::pdf::{InputSource, PdfDocument};
 use crate::render::RenderEngine;
 use crate::render::pool::{EncodeComplete, RasterComplete, RenderWorkerSink};
@@ -53,6 +55,7 @@ pub enum RuntimeEvent {
     RasterComplete(RasterComplete),
     EncodeComplete(EncodeComplete),
     Search(SearchEvent),
+    LinkLabelReady,
 }
 
 #[derive(Clone)]
@@ -446,6 +449,59 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
     };
 
     let mut reload = ReloadState::new();
+    let label_worker = Arc::new(tokio::sync::Semaphore::new(1));
+    let apply_effects = |effects: ViewerEffects,
+                         viewer: &mut Viewer,
+                         render: &mut RenderEngine,
+                         area: Rect,
+                         dirty: &mut bool,
+                         reload: &mut ReloadState,
+                         reason: RedrawReason| {
+        use crate::viewer::LinkEffect;
+        match effects.link {
+            Some(LinkEffect::Show) => {
+                let scene = render.current_scene(viewer, area);
+                viewer.show_hints(&scene.slots);
+            }
+            Some(LinkEffect::ReadLabel { page, rect, label }) => {
+                let tx = tx.clone();
+                let doc = viewer.doc.clone();
+                let worker = label_worker.clone();
+                viewer.pending_labels += 1;
+                tokio::spawn(async move {
+                    let _permit = worker.acquire().await;
+                    if Arc::strong_count(&label) > 1 {
+                        let text =
+                            tokio::task::spawn_blocking(move || doc.link_text(page.get(), rect))
+                                .await
+                                .unwrap_or_default();
+                        let _ = label.set(text);
+                    }
+                    let _ = tx.send(RuntimeEvent::LinkLabelReady);
+                });
+            }
+            Some(LinkEffect::Open(url)) if interactive_io => {
+                if open::that_detached(url).is_err() {
+                    viewer.set_notice(
+                        NoticeKind::CommandFeedback,
+                        NoticeLevel::Warning,
+                        "cannot open URL",
+                    );
+                }
+            }
+            _ => {}
+        }
+        if effects.redraw {
+            *dirty = true;
+            render.perf.record_redraw(reason);
+        }
+        if effects.reload_document
+            && let Some(path) = viewer.doc.path()
+        {
+            reload.request(true, path, &tx);
+        }
+        effects.quit
+    };
     let mut dirty = true;
     let mut last_input_at: Option<Instant> = None;
 
@@ -537,6 +593,7 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
                 && !dirty
                 && rx.is_empty()
                 && !reload.is_busy()
+                && viewer.pending_labels == 0
                 && !viewer.search_state().is_in_progress(),
         };
         #[cfg(not(any(test, feature = "dev-tools")))]
@@ -594,17 +651,13 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
                     {
                         last_input_at = Some(Instant::now());
                         let effects = viewer.handle_key_event(key, &mut resolver, layout.viewer);
-                        if matches!(viewer.hints, crate::hints::Hints::Requested) {
-                            let scene = render.current_scene(&viewer, layout.viewer);
-                            viewer.show_hints(&scene.slots);
-                        }
                         if apply_effects(
                             effects,
+                            &mut viewer,
+                            &mut render,
+                            layout.viewer,
                             &mut dirty,
                             &mut reload,
-                            &viewer.doc,
-                            &tx,
-                            &mut render.perf,
                             RedrawReason::Input,
                         ) {
                             should_break = true;
@@ -612,7 +665,7 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
                         }
                     }
                     Event::Resize(w, h) => {
-                        viewer.hints = Default::default();
+                        viewer.cancel_hints();
                         layout = split_layout(Rect::new(0, 0, w, h));
                         last_input_at = Some(Instant::now());
                         dirty = true;
@@ -631,11 +684,11 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
                     resolver.reconcile(&viewer.key_context());
                     if apply_effects(
                         effects,
+                        &mut viewer,
+                        &mut render,
+                        layout.viewer,
                         &mut dirty,
                         &mut reload,
-                        &viewer.doc,
-                        &tx,
-                        &mut render.perf,
                         RedrawReason::Command,
                     ) {
                         should_break = true;
@@ -705,6 +758,11 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
                         render.perf.record_redraw(RedrawReason::RenderComplete);
                     }
                 }
+                RuntimeEvent::LinkLabelReady => {
+                    viewer.pending_labels -= 1;
+                    viewer.palette_data_revision += 1;
+                    dirty = true;
+                }
                 RuntimeEvent::Search(sev) => {
                     if viewer.handle_search_event(sev, resolver.keymap()) {
                         dirty = true;
@@ -731,11 +789,11 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
                 effects.redraw = true;
                 if apply_effects(
                     effects,
+                    &mut viewer,
+                    &mut render,
+                    layout.viewer,
                     &mut dirty,
                     &mut reload,
-                    &viewer.doc,
-                    &tx,
-                    &mut render.perf,
                     RedrawReason::Timer,
                 ) {
                     break driver.on_break()?;
@@ -753,27 +811,6 @@ async fn run_with_surface<S: TerminalSurface, D: RuntimeDriver>(
         handle.abort();
     }
     Ok(output)
-}
-
-fn apply_effects(
-    effects: ViewerEffects,
-    dirty: &mut bool,
-    reload: &mut ReloadState,
-    doc: &PdfDocument,
-    tx: &UnboundedSender<RuntimeEvent>,
-    perf: &mut PerfStats,
-    reason: RedrawReason,
-) -> bool {
-    if effects.redraw {
-        *dirty = true;
-        perf.record_redraw(reason);
-    }
-    if effects.reload_document
-        && let Some(path) = doc.path()
-    {
-        reload.request(true, path, tx);
-    }
-    effects.quit
 }
 
 fn spawn_input_task(tx: UnboundedSender<RuntimeEvent>) -> tokio::task::JoinHandle<()> {

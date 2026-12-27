@@ -217,7 +217,7 @@ impl PdfDocument {
     }
 
     pub fn links(&self, page: usize) -> Vec<super::Link> {
-        super::outline::links(&self.pdf, page)
+        super::links::links(&self.pdf, page)
     }
     pub fn extract_outline(&self) -> AppResult<Vec<OutlineNode>> {
         extract_outline_nodes(&self.pdf)

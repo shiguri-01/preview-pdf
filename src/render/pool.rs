@@ -9,7 +9,7 @@ use ratatui_image::picker::Picker;
 
 use crate::error::AppResult;
 use crate::pdf::{DocEpoch, PdfDocument, PdfRect, RgbaFrame};
-use crate::search::PageHighlight;
+use crate::render::highlight::PageHighlight;
 use crate::terminal::{EncodedSlot, HorizontalAlign, RgbaPixels, encode_slot_protocol};
 
 use super::cache::{RasterKey, SlotEncodeKey};
@@ -439,22 +439,15 @@ fn prepare_encode_pixels<'a>(task: &'a EncodeTask) -> AppResult<RgbaPixels<'a>> 
         .filter(|hl| !hl.spans.is_empty() && task.page_pt.0 > 0.0 && task.page_pt.1 > 0.0);
     let window = CropWindow::from_crop(frame, task.key.source_crop, task.key.display_size);
 
-    if window.is_full_frame(frame) && active_highlights.is_none() {
-        return Ok(RgbaPixels::borrowed(
-            frame.width,
-            frame.height,
-            &frame.pixels,
-        ));
-    }
-
-    if let Some(hl) = active_highlights
-        && hl.spans.iter().any(|s| {
-            matches!(
-                s.style,
-                crate::search::highlight::HighlightStyle::HintGlyph(_)
-            )
-        })
-    {
+    let source = if window.is_full_frame(frame) {
+        RgbaPixels::borrowed(frame.width, frame.height, &frame.pixels)
+    } else {
+        RgbaPixels::owned(window.out_w, window.out_h, window.crop_pixels(frame))
+    };
+    let Some(hl) = active_highlights else {
+        return Ok(source);
+    };
+    if hl.requires_display_resolution() {
         // Composite hints at display resolution so the page resampler never filters their edges.
         let (width, height) = task.key.display_size;
         let (origin_x, origin_y, pw, ph) = match task.key.source_crop {
@@ -465,11 +458,6 @@ fn prepare_encode_pixels<'a>(task: &'a EncodeTask) -> AppResult<RgbaPixels<'a>> 
                 page_width,
                 page_height,
             } => (x, y, page_width, page_height),
-        };
-        let source = if window.is_full_frame(frame) {
-            RgbaPixels::borrowed(frame.width, frame.height, &frame.pixels)
-        } else {
-            RgbaPixels::owned(window.out_w, window.out_h, window.crop_pixels(frame))
         };
         let mut pixels = crate::terminal::graphics::resize_rgba_to(source, width, height)?;
         HighlightCanvas {
@@ -484,14 +472,8 @@ fn prepare_encode_pixels<'a>(task: &'a EncodeTask) -> AppResult<RgbaPixels<'a>> 
         .draw(hl);
         return Ok(RgbaPixels::owned(width, height, pixels));
     }
-    let mut pixels = if window.is_full_frame(frame) {
-        frame.pixels.clone()
-    } else {
-        window.crop_pixels(frame)
-    };
-    if let Some(hl) = active_highlights {
-        HighlightCanvas::new(&mut pixels, &window, frame, task.page_pt).draw(hl);
-    }
+    let mut pixels = source.pixels.into_owned();
+    HighlightCanvas::new(&mut pixels, &window, frame, task.page_pt).draw(hl);
     Ok(RgbaPixels::owned(window.out_w, window.out_h, pixels))
 }
 
@@ -618,8 +600,8 @@ impl<'a> HighlightCanvas<'a> {
         }
     }
 
-    fn draw_rect(&mut self, rect: PdfRect, style: crate::search::highlight::HighlightStyle) {
-        use crate::search::highlight::HighlightStyle;
+    fn draw_rect(&mut self, rect: PdfRect, style: crate::render::highlight::HighlightStyle) {
+        use crate::render::highlight::HighlightStyle;
         let x0 = ((rect.x0 * self.scale_x).floor() - self.origin_x as f32)
             .clamp(0.0, self.width as f32) as usize;
         let y0 = ((rect.y0 * self.scale_y).floor() - self.origin_y as f32)
@@ -929,9 +911,9 @@ mod tests {
         use ratatui::layout::Rect;
 
         use crate::pdf::{PdfRect, RgbaFrame};
+        use crate::render::highlight::PageHighlight;
+        use crate::render::highlight::{HighlightSpan, HighlightStyle};
         use crate::render::scene::CropRect;
-        use crate::search::PageHighlight;
-        use crate::search::highlight::{HighlightSpan, HighlightStyle};
         use crate::terminal::{GraphicsContext, HorizontalAlign};
 
         use super::{EncodeTask, SlotEncodeKey, prepare_encode_pixels};

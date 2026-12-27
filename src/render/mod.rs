@@ -1,4 +1,5 @@
 pub mod cache;
+pub mod highlight;
 pub mod pool;
 pub mod scene;
 
@@ -276,7 +277,7 @@ impl RenderEngine {
         }
 
         let mut scene = self.current_scene(viewer, viewer_area);
-        if let crate::hints::Hints::Active(hints) = &viewer.hints {
+        if let crate::viewer::Overlay::Links(hints) = &viewer.overlay {
             for slot in scene.slots.iter_mut() {
                 crate::hints::paint(slot, hints);
             }
